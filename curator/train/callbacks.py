@@ -131,6 +131,7 @@ class ExponentialMovingAverage(Callback):
         else:
             # Lightning replaced the fitted parameters with checkpoint weights.
             self._model_ref = None
+            self.ema = None
 
     def on_test_start(self, trainer, pl_module):
         self._use_in_memory_average(trainer, pl_module)
