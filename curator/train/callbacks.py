@@ -124,8 +124,13 @@ class ExponentialMovingAverage(Callback):
         self._restore_weights()
 
     def _use_in_memory_average(self, trainer, pl_module):
-        if trainer.ckpt_path is None and self._model_ref is not None and self._model_ref() is pl_module.model:
+        if self._model_ref is None or self._model_ref() is not pl_module.model:
+            return
+        if trainer.ckpt_path is None:
             self._use_average()
+        else:
+            # Lightning replaced the fitted parameters with checkpoint weights.
+            self._model_ref = None
 
     def on_test_start(self, trainer, pl_module):
         self._use_in_memory_average(trainer, pl_module)

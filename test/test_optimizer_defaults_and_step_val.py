@@ -147,18 +147,19 @@ def test_ema_tracks_raw_updates_and_checkpoints_the_evaluated_weights(tmp_path, 
     assert best["global_step"] == cadence
     last, _, _ = load_and_check_ema_checkpoint(checkpoint.last_model_path, probe.ema)
     assert last["global_step"] == cadence * 3
+
+    trainer.test(task, val, ckpt_path=checkpoint.best_model_path, verbose=False)
+    torch.testing.assert_close(probe.test_weights[-1], shadow)
+    torch.testing.assert_close(trainer.predict(task, val)[0], shadow)
+
     # Main's epoch-based scheduling is still owned by Lightning. Its scheduler
     # updates after the epoch checkpoint. Resume parity below targets step mode.
     if not isinstance(interval, int):
         assert last["lr_schedulers"][0]["last_epoch"] == 2
         return
     assert last["optimizer_states"][0]["param_groups"][0]["lr"] == pytest.approx(0.025)
-    assert last["callbacks"][next(cb.state_key for cb in trainer.callbacks if isinstance(cb, ValidationScheduler))][
-        "scheduler"
-    ]["last_epoch"] == 3
-
-    trainer.test(task, val, ckpt_path=checkpoint.best_model_path, verbose=False)
-    torch.testing.assert_close(probe.test_weights[-1], shadow)
+    scheduler = next(cb for cb in trainer.callbacks if isinstance(cb, ValidationScheduler))
+    assert last["callbacks"][scheduler.state_key]["scheduler"]["last_epoch"] == 3
 
     resumed, resumed_task, resumed_probe, resumed_stop, resumed_checkpoint = make_fit(
         tmp_path / "resumed", interval, cadence * 3, raw=raw.item(), shadow=shadow.item(),
