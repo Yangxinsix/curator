@@ -1,5 +1,6 @@
 import torch
 import os
+import sys
 from torch import nn
 from typing import List, Optional, Dict, Type, Any, Union, Tuple
 from curator.data import properties
@@ -8,6 +9,7 @@ import warnings
 import pytorch_lightning as pl
 from omegaconf import DictConfig
 import logging
+from time import strftime
 from collections import OrderedDict
 from ase.data import atomic_numbers, chemical_symbols
 
@@ -79,14 +81,11 @@ class LitNNP(pl.LightningModule):
         self.metric_names_initialized = False          # for first batch
         self.metric_names_logged = False               # for first batch logging
         self.metric_names = None                       # for epoches
+        self._train_header_pending = False
         self._debug_rescale_logged = {"train": False, "val": False, "test": False}
-        self._col_widths = {
-            "epoch": 8,
-            "batch": 12,
-            "domain": 10,
-            "metric": 16,
-            "stage": 12,
-        }
+        self._last_train_batches = {}
+        self._train_epoch_rows = []
+        self._evaluation_loaders = set()
 
     def setup(self, stage: Optional[str]=None) -> None:
         if stage == "fit":
@@ -214,6 +213,8 @@ class LitNNP(pl.LightningModule):
         return None
 
     def on_train_start(self):
+        self._train_epoch_rows = []
+        self._last_train_batches.clear()
         self._write_log_only("\n")
         logger.debug("Start training model")
         logger.info(f"{self.optimizers()}")
@@ -226,27 +227,32 @@ class LitNNP(pl.LightningModule):
         logger.debug("Start testing model")
 
     def on_train_epoch_start(self):
-        self._write_log_only("\n")
-        self._write_log_and_console("Training", level=logging.DEBUG, progress=False)
+        self._last_train_batches.clear()
         self._debug_rescale_logged["train"] = False
+        self._write_training_header()
+
+    def _write_training_header(self):
+        self._section("Training")
         if self.metric_names is not None:
-            self._write_log_only(self._format_header(include_loader=True))
-        
+            self._write_log_only(self._batch_line("train"))
+        self._train_header_pending = False
+
     def on_validation_epoch_start(self):
         torch.set_grad_enabled(True)
-        self._write_log_only("\n")
-        self._write_log_and_console("Validation", level=logging.DEBUG, progress=False)
+        self._evaluation_loaders.clear()
+        self._section("Validation (sanity check)" if self.trainer.sanity_checking else "Validation")
         self._debug_rescale_logged["val"] = False
         if self.metric_names is not None:
-            self._write_log_only(self._format_header(include_loader=True))
-    
+            self._write_log_only(self._batch_line("val"))
+
     def on_test_epoch_start(self):
         torch.set_grad_enabled(True)
-        self._write_log_only("\n")
-        self._write_log_only("Testing")
+        self._evaluation_loaders.clear()
+        self._section("Testing")
         self._debug_rescale_logged["test"] = False
-        self._write_log_only(self._format_header(include_loader=True))
-    
+        if self.metric_names is not None:
+            self._write_log_only(self._batch_line("test"))
+
     def training_step(self, batch: Dict, batch_idx: List[int]) -> torch.Tensor:
         if self._is_combined_batch(batch):
             total_loss = torch.tensor(0.0, device=self.device)
@@ -273,12 +279,7 @@ class LitNNP(pl.LightningModule):
                 log_metrics = {f"{k}/dataloader_idx_{idx}": v for k, v in batch_metrics.items()}
                 self.log_dict(log_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True, add_dataloader_idx=False)
 
-                display_loss = dict(loss_dict)
-                display_metrics = dict(batch_metrics)
-                self.log_head(display_loss, display_metrics, "train")
-                if batch_idx % self.trainer.log_every_n_steps == 0:
-                    values = self._format_metric_values("train", display_loss, display_metrics)
-                    self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(idx), values))
+                self._log_training_batch(loss_dict, batch_metrics, batch_idx, idx)
 
             self.log(
                 "train_total_loss",
@@ -305,11 +306,7 @@ class LitNNP(pl.LightningModule):
             )
         self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
 
-        self.log_head(loss_dict, batch_metrics, 'train')
-
-        if batch_idx % self.trainer.log_every_n_steps == 0:
-            values = self._format_metric_values("train", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(0), values))
+        self._log_training_batch(loss_dict, batch_metrics, batch_idx, 0)
 
         return loss_dict['train_total_loss']
 
@@ -344,6 +341,7 @@ class LitNNP(pl.LightningModule):
     # no combined helper; keep training_step logic inline for clarity
 
     def validation_step(self, batch: Dict, batch_idx: List[int], dataloader_idx: int = 0) -> torch.Tensor:
+        self._evaluation_loaders.add(dataloader_idx)
         pred = self.model(batch)
         pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
 
@@ -382,13 +380,14 @@ class LitNNP(pl.LightningModule):
         self.log_head(loss_dict, batch_metrics, 'val')
         
         # logging metrics to console
-        if batch_idx % self.trainer.log_every_n_steps == 0:
+        if self.trainer.log_every_n_steps > 0 and batch_idx % self.trainer.log_every_n_steps == 0:
             values = self._format_metric_values("val", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(dataloader_idx), values))
+            self._write_log_only(self._batch_line("val", dataloader_idx, batch_idx, values))
         
         return loss_dict['val_total_loss']
     
     def test_step(self, batch: Dict, batch_idx: List[int], dataloader_idx: int = 0) -> torch.Tensor:
+        self._evaluation_loaders.add(dataloader_idx)
         pred = self.model(batch)
         pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
 
@@ -423,15 +422,40 @@ class LitNNP(pl.LightningModule):
         self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
         
         # logging metrics to console
-        if batch_idx % self.trainer.log_every_n_steps == 0:
+        if self.trainer.log_every_n_steps > 0 and batch_idx % self.trainer.log_every_n_steps == 0:
             values = self._format_metric_values("test", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(dataloader_idx), values))
+            self._write_log_only(self._batch_line("test", dataloader_idx, batch_idx, values))
         
         return loss_dict['test_loss']
     
     def on_train_epoch_end(self):
-        pass
-    
+        # Lightning has published this epoch's reductions when this hook runs.
+        metrics = self.trainer.callback_metrics
+        self._train_epoch_rows = [
+            (f"Train (epoch {self.current_epoch})", self._domain("train", idx),
+             self._logged_values(metrics, "train", idx, "epoch"))
+            for idx in self._last_train_batches
+        ]
+
+    def _validation_progress(self) -> str:
+        if self.trainer.state.fn != "fit":
+            return ""
+
+        completed = self.trainer.fit_loop.epoch_loop.batch_progress.current.completed
+        total = self.trainer.num_training_batches
+        step = self._progress(self.global_step, self.trainer.max_steps)
+        groups = self.trainer.optimizers[0].param_groups
+        rates = [float(group["lr"]) for group in groups]
+        if len(set(rates)) == 1:
+            lr = f"{rates[0]:.2e}"
+        else:
+            lr = ", ".join(
+                f"{group.get('name', f'group_{i}')}={rate:.2e}"
+                for i, (group, rate) in enumerate(zip(groups, rates))
+            )
+        return (f"          Step {step}     Epoch {self.current_epoch}     "
+                f"Train batch {self._progress(completed, total)}     LR {lr}")
+
     def on_validation_epoch_end(self):
         if self.trainer.sanity_checking:
             return
@@ -460,36 +484,20 @@ class LitNNP(pl.LightningModule):
             if weight_sum > 0:
                 self.log("val_total_loss", total / weight_sum, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
         
-        self._write_log_only("\n")
-        self._write_log_and_console("Epoch summary", level=logging.DEBUG, progress=False)
-        header = self._format_epoch_header()
-        self._write_log_only(header)
-        self._write_console(header)
-        train_loader_indices = sorted(self._collect_dataloader_indices("train"))
-        if train_loader_indices:
-            for loader_idx in train_loader_indices:
-                values = self._format_epoch_metric_values("train", loader_idx)
-                row = self._format_epoch_row("Train", self.current_epoch, self._loader_label(loader_idx), values)
-                self._write_log_only(row)
-                self._write_console(row)
-        else:
-            values = self._format_epoch_metric_values("train", 0)
-            row = self._format_epoch_row("Train", self.current_epoch, self._loader_label(0), values)
-            self._write_log_only(row)
-            self._write_console(row)
-
-        loader_indices = sorted(self._collect_dataloader_indices("val"))
-        if loader_indices:
-            for loader_idx in loader_indices:
-                values = self._format_epoch_metric_values("val", loader_idx)
-                row = self._format_epoch_row("Validation", self.current_epoch, self._loader_label(loader_idx), values)
-                self._write_log_only(row)
-                self._write_console(row)
-        else:
-            values = self._format_epoch_metric_values("val", 0)
-            row = self._format_epoch_row("Validation", self.current_epoch, self._loader_label(0), values)
-            self._write_log_only(row)
-            self._write_console(row)
+        self._section("Validation summary")
+        progress = self._validation_progress()
+        rows = []
+        metrics = self.trainer.callback_metrics
+        if progress:
+            self._write_log_and_console(progress)
+            rows = list(self._train_epoch_rows)
+            if not rows:
+                for idx, batch in self._last_train_batches.items():
+                    position = self._progress(batch, self.trainer.num_training_batches)
+                    label = f"Train (epoch {self.current_epoch}, batch {position})"
+                    rows.append((label, self._domain("train", idx), self._logged_values(metrics, "train", idx, "step")))
+        self._summary_table(rows, "val", metrics)
+        self._train_header_pending = True
 
         for output in self.outputs:
             output.reset_metrics(subset='train')
@@ -501,23 +509,8 @@ class LitNNP(pl.LightningModule):
     def on_test_epoch_end(self):
         if self.trainer.sanity_checking:
             return
-        self._write_log_only("\n")
-        self._write_log_and_console("Epoch summary", level=logging.DEBUG, progress=False)
-        header = self._format_epoch_header()
-        self._write_log_only(header)
-        self._write_console(header)
-        loader_indices = sorted(self._collect_dataloader_indices("test"))
-        if loader_indices:
-            for loader_idx in loader_indices:
-                values = self._format_epoch_metric_values("test", loader_idx)
-                row = self._format_epoch_row("Test", self.current_epoch, self._loader_label(loader_idx), values)
-                self._write_log_only(row)
-                self._write_console(row)
-        else:
-            values = self._format_epoch_metric_values("test", 0)
-            row = self._format_epoch_row("Test", self.current_epoch, self._loader_label(0), values)
-            self._write_log_only(row)
-            self._write_console(row)
+        self._section("Test summary")
+        self._summary_table([], "test", self.trainer.callback_metrics)
         for output in self.outputs:
             output.reset_metrics(subset='test')
         self._write_console("")
@@ -804,11 +797,20 @@ class LitNNP(pl.LightningModule):
         self,
         message: str,
         level: int = logging.INFO,
-        progress: bool = False,
+        progress: bool = True,
     ) -> None:
         # Keep a log record and echo to the terminal.
         self._write_log_only(message, level=level, progress=progress)
         self._write_console(message)
+
+    def _log_training_batch(self, loss_dict, batch_metrics, batch_idx, loader_idx):
+        self._last_train_batches[loader_idx] = batch_idx + 1
+        self.log_head(loss_dict, batch_metrics, "train")
+        if self.trainer.log_every_n_steps > 0 and batch_idx % self.trainer.log_every_n_steps == 0:
+            if self._train_header_pending:
+                self._write_training_header()
+            values = self._format_metric_values("train", loss_dict, batch_metrics)
+            self._write_log_only(self._batch_line("train", loader_idx, batch_idx, values))
 
     def log_head(self, loss_dict, metrics_dict, stage='train'):
         # get metric names for first epoch
@@ -825,130 +827,108 @@ class LitNNP(pl.LightningModule):
                         self.metric_names.append(name)
 
             if not self.metric_names_logged:
-                self._write_log_only(self._format_header(include_loader=True))
+                self._write_log_only(self._batch_line(stage))
                 self.metric_names_logged = True
 
     def _format_metric_values(self, stage: str, loss_dict: Dict, metrics_dict: Dict) -> List[float]:
-        combined = {}
-        combined.update(loss_dict or {})
-        combined.update(metrics_dict or {})
-        values: List[float] = []
+        combined = {**loss_dict, **metrics_dict}
+        return [combined.get(f"{stage}_{name}") for name in self.metric_names or []]
+
+    def _section(self, title):
+        self._write_log_only("")
+        clock = strftime("%H:%M:%S")
+        self._write_log_only(f"{clock}  {title}")
+        if title == "Validation summary" and sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb":
+            title = f"\033[1m{title}\033[0m"
+        self._write_console(f"{clock}  {title}")
+
+    @staticmethod
+    def _progress(count, total):
+        if total is None or total <= 0:
+            return str(count)
+        return f"{count}/{total if total != float('inf') else '?'}"
+
+    def _domains(self, stage):
+        modules = getattr(self.trainer.datamodule, "domain_modules", {})
+        if len(modules) > 1:
+            return [name for name, dm in modules.items() if getattr(dm, f"{stage}_dataset") is not None]
+        if stage != "train":
+            count = len(getattr(self.trainer, f"num_{stage}_batches"))
+            if count > 1:
+                return [str(i) for i in range(count)]
+        return []
+
+    def _domain(self, stage, idx):
+        names = self._domains(stage)
+        return names[idx] if names else ""
+
+    def _logged_values(self, metrics, stage, idx, scope):
+        # Combined training loaders are named by LitNNP; Lightning appends the
+        # loader index itself for evaluation. Never borrow another domain's loss.
+        values = []
         for name in self.metric_names or []:
             key = f"{stage}_{name}"
-            if key in combined:
-                val = combined[key]
+            if stage == "train" and getattr(self.trainer.datamodule, "domain_modules", None):
+                key = f"{key}/dataloader_idx_{idx}_{scope}"
+            elif stage != "train" and len(getattr(self.trainer, f"num_{stage}_batches")) > 1:
+                key = f"{key}_{scope}/dataloader_idx_{idx}"
             else:
-                val = combined.get(name, 0.0)
-            if torch.is_tensor(val):
-                val = val.detach().cpu()
-                val = val.mean().item() if val.numel() > 1 else val.item()
-            values.append(float(val))
+                key = f"{key}_{scope}"
+            values.append(metrics.get(key))
         return values
 
-    def _metric_column_widths(self) -> List[int]:
-        base_width = self._col_widths["metric"]
-        return [max(base_width, len(str(name)) + 2) for name in self.metric_names or []]
-
-    def _format_header(self, include_loader: bool) -> str:
-        parts = [
-            f'{"# epoch":>{self._col_widths["epoch"]}s}',
-            f'{"batch":>{self._col_widths["batch"]}s}',
-        ]
-        if include_loader:
-            parts.append(f'{"domain":>{self._col_widths["domain"]}s}')
-        parts.extend(
-            f'{name:>{width}s}'
-            for name, width in zip(self.metric_names or [], self._metric_column_widths())
-        )
-        return "".join(parts)
-
-    def _format_row(self, epoch: int, batch: int, loader: Optional[str], values: List[float]) -> str:
-        parts = [
-            f'{epoch:>{self._col_widths["epoch"]}d}',
-            f'{batch:>{self._col_widths["batch"]}d}',
-        ]
-        if loader is not None:
-            parts.append(f'{loader:>{self._col_widths["domain"]}s}')
-        parts.extend(
-            f'{value:>{width}.3g}'
-            for value, width in zip(values, self._metric_column_widths())
-        )
-        return "".join(parts)
-
-    def _format_epoch_header(self) -> str:
-        parts = [
-            f'{"stage":>{self._col_widths["stage"]}s}',
-            f'{"epoch":>{self._col_widths["epoch"]}s}',
-            f'{"domain":>{self._col_widths["domain"]}s}',
-        ]
-        parts.extend(
-            f'{name:>{width}s}'
-            for name, width in zip(self.metric_names or [], self._metric_column_widths())
-        )
-        return "".join(parts)
-
-    def _format_epoch_row(self, stage_label: str, epoch: int, loader: Optional[str], values: List[float]) -> str:
-        loader_str = "" if loader is None else str(loader)
-        parts = [
-            f'{stage_label:>{self._col_widths["stage"]}s}',
-            f'{epoch:>{self._col_widths["epoch"]}d}',
-            f'{loader_str:>{self._col_widths["domain"]}s}',
-        ]
-        parts.extend(
-            f'{value:>{width}.3g}'
-            for value, width in zip(values, self._metric_column_widths())
-        )
-        return "".join(parts)
-
-    def _loader_label(self, loader_idx: Optional[int]) -> Optional[str]:
-        if loader_idx is None:
-            return None
-        dm = getattr(self.trainer, "datamodule", None)
-        if dm is not None and hasattr(dm, "id_to_domain"):
-            return str(dm.id_to_domain.get(int(loader_idx), loader_idx))
-        return str(loader_idx)
-
-    def _collect_dataloader_indices(self, stage: str) -> List[int]:
-        indices = set()
-        for key in self.trainer.callback_metrics.keys():
-            key_str = str(key)
-            marker = "dataloader_idx_"
-            if stage in key_str and marker in key_str:
-                try:
-                    idx = int(key_str.split(marker, 1)[1].split()[0].strip())
-                    indices.add(idx)
-                except ValueError:
-                    continue
-        return sorted(indices)
-
-    def _format_epoch_metric_values(self, stage: str, loader_idx: Optional[int]) -> List[float]:
-        values: List[float] = []
-        metrics = self.trainer.callback_metrics
-        for name in self.metric_names or []:
-            base = f"{stage}_{name}"
-            key_epoch = f"{base}_epoch"
-            key_step = f"{base}"
-            if loader_idx is not None:
-                key_epoch_idx = f"{key_epoch}/dataloader_idx_{loader_idx}"
-                key_step_idx = f"{key_step}/dataloader_idx_{loader_idx}"
+    def _metric_cells(self, values=None):
+        titles = {"total_loss": "Loss", "energy_loss": "Energy loss", "forces_loss": "Force loss",
+                  "energy_mae": "Energy MAE/eV", "energy_rmse": "Energy RMSE/eV",
+                  "forces_mae": "Force MAE/(eV/Å)", "forces_rmse": "Force RMSE/(eV/Å)"}
+        cells = []
+        for i, name in enumerate(self.metric_names or []):
+            title = titles.get(name, name)
+            if values is None:
+                cell = title
             else:
-                key_epoch_idx = None
-                key_step_idx = None
-            if key_epoch_idx is not None and key_epoch_idx in metrics:
-                val = metrics[key_epoch_idx]
-            elif key_step_idx is not None and key_step_idx in metrics:
-                val = metrics[key_step_idx]
-            elif key_epoch in metrics:
-                val = metrics[key_epoch]
-            elif key_step in metrics:
-                val = metrics[key_step]
-            else:
-                val = 0.0
-            if torch.is_tensor(val):
-                val = val.detach().cpu()
-                val = val.mean().item() if val.numel() > 1 else val.item()
-            values.append(float(val))
-        return values
+                value = values[i]
+                if torch.is_tensor(value):
+                    value = value.detach().mean().item() if value.numel() > 1 else value.item()
+                cell = "--" if value is None else f"{value:.3g}"
+            cells.append(f"{cell:>{max(8, len(title))}}")
+        return "  ".join(cells)
+
+    def _batch_line(self, stage, idx=0, batch_idx=None, values=None):
+        epoch, batch, domain = "Epoch", "Batch", "Domain"
+        if batch_idx is not None:
+            total = (self.trainer.num_training_batches if stage == "train"
+                     else getattr(self.trainer, f"num_{stage}_batches")[idx])
+            if stage == "val" and self.trainer.sanity_checking:
+                total = self.trainer.num_sanity_val_batches[idx]
+            epoch, batch = str(self.current_epoch), self._progress(batch_idx + 1, total)
+            domain = self._domain(stage, idx)
+        prefix = f"  {epoch:>5}  {batch:>9}"
+        names = self._domains(stage)
+        if names:
+            width = max(len("Domain"), max(map(len, names)))
+            prefix += f"  {domain:<{width}}"
+        return f"{prefix}  {self._metric_cells(values)}"
+
+    def _summary_table(self, rows, stage, metrics):
+        for idx in sorted(self._evaluation_loaders):
+            label = "Validation" if stage == "val" else "Test"
+            rows.append((label, self._domain(stage, idx), self._logged_values(metrics, stage, idx, "epoch")))
+        width = max((len(label) for label, _, _ in rows), default=len("Stage"))
+        domain_width = max((len(domain) for _, domain, _ in rows), default=0)
+
+        def line(label, domain, values=None):
+            prefix = f"  {label:<{width}}"
+            if domain_width:
+                prefix += f"  {domain:<{max(6, domain_width)}}"
+            return f"{prefix}  {self._metric_cells(values)}"
+
+        header = line("Stage", "Domain")
+        self._write_log_and_console("")
+        self._write_log_and_console(header)
+        self._write_log_and_console("  " + "─" * (len(header) - 2))
+        for label, domain, values in rows:
+            self._write_log_and_console(line(label, domain, values))
 
     def _should_debug_rescale(self, stage: str) -> bool:
         if not self._debug_rescale:
