@@ -2,6 +2,7 @@ import pytorch_lightning as pl
 from pytorch_lightning.callbacks import Callback
 from torch_ema import ExponentialMovingAverage as EMA
 import logging
+from weakref import ref
 
 logger = logging.getLogger(__name__)
 
@@ -58,41 +59,101 @@ class ExponentialMovingAverage(Callback):
         self.ema = None
         self.use_num_updates = use_num_updates
         self._to_load = None
+        self._model_ref = None
 
-    def on_fit_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule"):
-        if self.ema is None:
-            self.ema = EMA(pl_module.model.parameters(), decay=self.decay, use_num_updates=self.use_num_updates)
-        if self._to_load is not None:
-            self.ema.load_state_dict(self._to_load)
+    def setup(self, trainer, pl_module, stage):
+        if stage == "fit":
             self._to_load = None
 
-        # load average parameters, to have same starting point as after validation
+    def on_fit_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule"):
+        self._model_ref = ref(pl_module.model)
+        self.ema = EMA(pl_module.model.parameters(), decay=self.decay, use_num_updates=self.use_num_updates)
+        self._load_fit_state(pl_module)
+
+    def _load_fit_state(self, pl_module):
+        if self._to_load is None:
+            return
+        self.ema.load_state_dict(self._to_load)
+        self._to_load = None
+        # Validation checkpoints hold the averaged model and the raw optimizer
+        # weights here. Older raw checkpoints can carry a stale backup.
+        if self.ema.collected_params is not None and all(
+            param.equal(shadow)
+            for param, shadow in zip(pl_module.model.parameters(), self.ema.shadow_params)
+        ):
+            self.ema.restore()
+        self.ema.collected_params = None
+
+    def _use_average(self):
+        self._restore_weights()
         self.ema.store()
         self.ema.copy_to()
 
-    def on_train_epoch_start(
-        self, trainer: "pl.Trainer", pl_module: "pl.LightningModule"
-    ) -> None:
-        self.ema.restore()
+    def _restore_weights(self):
+        if self.ema is not None and self.ema.collected_params is not None:
+            self.ema.restore()
+            self.ema.collected_params = None
+
+    def on_train_start(self, trainer, pl_module):
+        # Some strategies restore callbacks after on_fit_start.
+        self._load_fit_state(pl_module)
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        self._restore_weights()
+
+    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+        self._restore_weights()
 
     def on_train_batch_end(self, trainer, pl_module, *args, **kwargs):
         self.ema.update()
 
-    def on_validation_epoch_start(
-        self, trainer: "pl.Trainer", pl_module, *args, **kwargs
-    ):
-        self.ema.store()
-        self.ema.copy_to()
+    def on_validation_epoch_start(self, trainer, pl_module):
+        if trainer.state.fn == "fit":
+            self._load_fit_state(pl_module)
+            self._use_average()
+        else:
+            self._use_in_memory_average(trainer, pl_module)
+
+    def on_validation_end(self, trainer, pl_module):
+        # Fitting checkpoints can run at validation end or train epoch end.
+        # Keep the evaluated weights until all checkpoint hooks have run.
+        if trainer.sanity_checking or trainer.state.fn != "fit":
+            self._restore_weights()
+
+    def on_fit_end(self, trainer, pl_module):
+        self._restore_weights()
+
+    def _use_in_memory_average(self, trainer, pl_module):
+        if self._model_ref is None or self._model_ref() is not pl_module.model:
+            return
+        if trainer.ckpt_path is None:
+            self._use_average()
+        else:
+            # Lightning replaced the fitted parameters with checkpoint weights.
+            self._model_ref = None
+            self.ema = None
+
+    def on_test_start(self, trainer, pl_module):
+        self._use_in_memory_average(trainer, pl_module)
+
+    def on_test_end(self, trainer, pl_module):
+        self._restore_weights()
+
+    def on_predict_start(self, trainer, pl_module):
+        self._use_in_memory_average(trainer, pl_module)
+
+    def on_predict_end(self, trainer, pl_module):
+        self._restore_weights()
+
+    def on_exception(self, trainer, pl_module, exception):
+        self._restore_weights()
 
     def load_state_dict(self, state_dict):
-        if "ema" in state_dict:
-            if self.ema is None:
-                self._to_load = state_dict["ema"]
-            else:
-                self.ema.load_state_dict(state_dict["ema"])
+        self._to_load = state_dict.get("ema")
 
     def state_dict(self):
-        return {"ema": self.ema.state_dict() if self.ema is not None else None}
+        state = self.ema.state_dict() if self.ema is not None else self._to_load
+        return {"ema": state}
 
 
 class FreezeSchedule(Callback):

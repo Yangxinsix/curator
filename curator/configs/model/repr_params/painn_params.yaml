@@ -2,6 +2,7 @@
 task:
   optimizer:
     lr: 0.0005           # recommended learning rate for PAINN
+    weight_decay: 0.0
 
 data:
   batch_size: 16         # batch size tuned for PAINN

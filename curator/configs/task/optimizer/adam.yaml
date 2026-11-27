@@ -3,4 +3,4 @@ _partial_: True
 lr: 0.005
 eps: 1.0e-8
 betas: [0.9, 0.999]
-weight_decay: 0.01
+weight_decay: 0.0
