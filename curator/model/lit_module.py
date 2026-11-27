@@ -3,6 +3,7 @@ import os
 from torch import nn
 from typing import List, Optional, Dict, Type, Any, Union, Tuple
 from curator.data import properties
+from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
 import warnings
 import pytorch_lightning as pl
@@ -59,6 +60,7 @@ class LitNNP(pl.LightningModule):
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.scheduler_monitor = scheduler_monitor
+        self._validation_scheduler = None
         self.warmup_steps = warmup_steps
         self.save_entire_model = save_entire_model
         self.optimizer_groups = dict(optimizer_groups or {})
@@ -593,6 +595,18 @@ class LitNNP(pl.LightningModule):
             param_groups.append(optimizer_group)
         return param_groups
     
+    def _uses_cross_epoch_validation(self) -> bool:
+        return (
+            self._trainer is not None
+            and self.trainer.check_val_every_n_epoch is None
+            and isinstance(self.trainer.val_check_interval, int)
+        )
+
+    def configure_callbacks(self):
+        if self.scheduler is not None and self._uses_cross_epoch_validation():
+            return [ValidationScheduler(self.scheduler_monitor)]
+        return []
+
     def configure_optimizers(self) -> Type[torch.optim.Optimizer]:
         param_groups = self._build_optimizer_param_groups()
         default_lr = self._resolve_optimizer_default_lr()
@@ -615,8 +629,16 @@ class LitNNP(pl.LightningModule):
             logger.info("Frozen groups: %s", ", ".join(frozen_groups))
 
         optimizer = self.optimizer(params=param_groups)
+        self._validation_scheduler = None
         if self.scheduler is not None:
             scheduler = self.scheduler(optimizer=optimizer)
+            if self._uses_cross_epoch_validation() and isinstance(
+                scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
+            ):
+                if not self.scheduler_monitor:
+                    raise ValueError("ReduceLROnPlateau requires scheduler_monitor")
+                self._validation_scheduler = scheduler
+                return optimizer
             lr_scheduler = {"scheduler": scheduler}
             if self.scheduler_monitor:
                 lr_scheduler["monitor"] = self.scheduler_monitor
