@@ -29,7 +29,10 @@ def test_mliap_conversion_matches_energy_and_forces():
     cutoff = float(find_layer_by_name_recursive(original_model, "cutoff"))
     reader = AseDataReader(cutoff, compute_neighbor_list=True)
     inputs = reader(atoms)
-    inputs = {k: v.to(device) for k, v in inputs.items()}
+    inputs = {
+        k: v.to(device) for k, v in inputs.items()
+        if k not in {properties.energy, properties.forces}
+    }
 
     original_inputs = {k: v.clone() for k, v in inputs.items()}
     original_output = original_model(original_inputs)
@@ -39,14 +42,19 @@ def test_mliap_conversion_matches_energy_and_forces():
     converted_model = copy.deepcopy(original_model)
     LAMMPS_MLIAP._convert_model(converted_model)
 
-    converted_inputs = {k: v.clone() for k, v in inputs.items()}
+    # LAMMPS provides an already built graph. Compare both models on the
+    # same graph, including the original checkpoint's periodic edge vectors.
+    original_graph = {k: v.clone() for k, v in inputs.items()}
+    for module in original_model.input_modules:
+        original_graph = module(original_graph)
+    converted_inputs = {k: v.detach().clone() for k, v in original_graph.items()}
     converted_output = converted_model(converted_inputs)
     atomic_energy = converted_output[properties.atomic_energy]
     edge_forces = converted_output[properties.edge_forces]
 
     n_atoms = inputs[properties.n_atoms].item()
     converted_energy = atomic_energy[:n_atoms].sum().reshape_as(original_energy)
-    converted_forces = _aggregate_forces(edge_forces, inputs[properties.edge_idx], n_atoms)
+    converted_forces = _aggregate_forces(edge_forces, original_graph[properties.edge_idx], n_atoms)
 
     print(f'Original energy: {original_energy}')
     print(f'Converted energy: {converted_energy}')

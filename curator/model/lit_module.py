@@ -24,6 +24,7 @@ from curator.model.base import (
     ParameterGroup,
     collect_unique_parameters,
 )
+from curator.layer._painn_update import PainnUpdate
 from curator.layer.wrappers import collect_adapter_parameter_groups, get_model_wrapper_config
 
 class LitNNP(pl.LightningModule):
@@ -517,6 +518,22 @@ class LitNNP(pl.LightningModule):
 
     def save_configuration(self, config: DictConfig):
         self.config = config
+
+    def on_load_checkpoint(self, checkpoint):
+        if self._trainer is None or self.trainer.state.fn != "fit":
+            return
+        state_dict = checkpoint.get("state_dict", {})
+        for name, module in self.model.named_modules():
+            if isinstance(module, PainnUpdate) and (
+                f"model.{name}.update_U.bias" in state_dict
+                or f"model.{name}.update_V.bias" in state_dict
+            ):
+                raise ValueError(
+                    "This legacy PaiNN checkpoint contains Cartesian update biases. "
+                    "Use model_path.mode=weights to start with the migrated weights "
+                    "and fresh optimizer and EMA state, or use the original Curator "
+                    "version to resume the historical trajectory."
+                )
         
     def on_save_checkpoint(self, checkpoint):
         checkpoint['data_params'] = self.config.data
