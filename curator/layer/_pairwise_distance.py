@@ -37,7 +37,11 @@ class PairwiseDistance(torch.nn.Module):
         # TODO: instantiate neighbor list
         if self.compute_neighbor_list:
             assert isinstance(cutoff, float), "Valid cutoff value must be provided for computing neighbor list!"
-            self.batch_nl = BatchNeighborList(cutoff) if batch_neighbor_list is None else batch_neighbor_list
+            self.batch_nl = (
+                BatchNeighborList(cutoff, return_cell_displacements=compute_distance_from_R)
+                if batch_neighbor_list is None
+                else batch_neighbor_list
+            )
     
     def forward(self, data: properties.Type) -> properties.Type:
         if self.batch_nl is not None:

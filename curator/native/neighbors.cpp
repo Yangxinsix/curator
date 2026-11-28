@@ -2,6 +2,7 @@
 #include <Python.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -49,9 +50,9 @@ struct BinKeyHash {
 struct PairRecord {
     int32_t i;
     int32_t j;
-    int8_t sx;
-    int8_t sy;
-    int8_t sz;
+    int64_t sx;
+    int64_t sy;
+    int64_t sz;
     double distance;
 };
 
@@ -314,12 +315,12 @@ PyObject* make_bytearray_int32(const std::vector<PairRecord>& records, int field
     return obj;
 }
 
-PyObject* make_bytearray_int8(const std::vector<PairRecord>& records, int field) {
-    PyObject* obj = PyByteArray_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(records.size() * sizeof(int8_t)));
+PyObject* make_offset_bytearray(const std::vector<PairRecord>& records, int field) {
+    PyObject* obj = PyByteArray_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(records.size() * sizeof(int64_t)));
     if (obj == nullptr) {
         return nullptr;
     }
-    auto* data = reinterpret_cast<int8_t*>(PyByteArray_AS_STRING(obj));
+    auto* data = reinterpret_cast<int64_t*>(PyByteArray_AS_STRING(obj));
     for (std::size_t index = 0; index < records.size(); ++index) {
         data[index] = field == 0 ? records[index].sx : (field == 1 ? records[index].sy : records[index].sz);
     }
@@ -459,22 +460,29 @@ PyObject* py_neighbor_pairs(PyObject*, PyObject* args, PyObject* kwargs) {
         }
 
         std::vector<Vec3> positions(static_cast<std::size_t>(count));
+        std::vector<std::array<int64_t, 3>> images(static_cast<std::size_t>(count));
         Vec3 bounds_min{0.0, 0.0, 0.0};
         Vec3 bounds_max{0.0, 0.0, 0.0};
         for (Py_ssize_t index = 0; index < count; ++index) {
             Vec3 p{pos_data[index * 3], pos_data[index * 3 + 1], pos_data[index * 3 + 2]};
             if (any_pbc) {
-                Vec3 frac = matmul_row(p, inv_cell);
-                if (pbc[0]) {
-                    frac.x -= std::floor(frac.x);
+                const Vec3 frac = matmul_row(p, inv_cell);
+                const Vec3 image{
+                    pbc[0] ? std::floor(frac.x) : 0.0,
+                    pbc[1] ? std::floor(frac.y) : 0.0,
+                    pbc[2] ? std::floor(frac.z) : 0.0,
+                };
+                constexpr double max_image = 4503599627370496.0;
+                if (!(std::abs(image.x) <= max_image && std::abs(image.y) <= max_image &&
+                        std::abs(image.z) <= max_image)) {
+                    throw std::runtime_error("periodic image index is outside the exact floating-point range");
                 }
-                if (pbc[1]) {
-                    frac.y -= std::floor(frac.y);
-                }
-                if (pbc[2]) {
-                    frac.z -= std::floor(frac.z);
-                }
-                p = matmul_row(frac, cell);
+                images[static_cast<std::size_t>(index)] = {
+                    static_cast<int64_t>(image.x),
+                    static_cast<int64_t>(image.y),
+                    static_cast<int64_t>(image.z),
+                };
+                p = sub(p, matmul_row(image, cell));
             }
             positions[static_cast<std::size_t>(index)] = p;
             if (index == 0) {
@@ -509,10 +517,11 @@ PyObject* py_neighbor_pairs(PyObject*, PyObject* args, PyObject* kwargs) {
             if (height <= 1.0e-14) {
                 throw std::runtime_error("periodic cell axis is singular");
             }
-            max_offsets[axis] = std::max(1, static_cast<int>(std::ceil(cutoff / height)));
-            if (max_offsets[axis] > 127) {
-                throw std::runtime_error("periodic offset exceeds int8 range");
+            const double search_images = std::ceil(cutoff / height);
+            if (search_images > 127) {
+                throw std::runtime_error("periodic search exceeds 127 images along one axis");
             }
+            max_offsets[axis] = std::max(1, static_cast<int>(search_images));
         }
 
         std::vector<std::tuple<int, int, int>> offsets;
@@ -602,12 +611,15 @@ PyObject* py_neighbor_pairs(PyObject*, PyObject* args, PyObject* kwargs) {
                                 const double d2 = dot(delta, delta);
                                 const double local_cutoff2 = local_cutoff * local_cutoff;
                                 if (d2 <= local_cutoff2 + 1.0e-12 && d2 > 1.0e-24) {
+                                    // Convert the search shift back to the caller's coordinates.
+                                    const auto& i_image = images[static_cast<std::size_t>(i_index)];
+                                    const auto& j_image = images[static_cast<std::size_t>(j_index)];
                                     records.push_back(PairRecord{
                                         i_index,
                                         static_cast<int32_t>(j_index),
-                                        static_cast<int8_t>(sx),
-                                        static_cast<int8_t>(sy),
-                                        static_cast<int8_t>(sz),
+                                        sx + i_image[0] - j_image[0],
+                                        sy + i_image[1] - j_image[1],
+                                        sz + i_image[2] - j_image[2],
                                         std::sqrt(d2),
                                     });
                                 }
@@ -662,9 +674,9 @@ PyObject* py_neighbor_pairs(PyObject*, PyObject* args, PyObject* kwargs) {
         if (
             add_dict_item(out, "i", make_bytearray_int32(records, 0)) < 0 ||
             add_dict_item(out, "j", make_bytearray_int32(records, 1)) < 0 ||
-            add_dict_item(out, "sx", make_bytearray_int8(records, 0)) < 0 ||
-            add_dict_item(out, "sy", make_bytearray_int8(records, 1)) < 0 ||
-            add_dict_item(out, "sz", make_bytearray_int8(records, 2)) < 0 ||
+            add_dict_item(out, "sx", make_offset_bytearray(records, 0)) < 0 ||
+            add_dict_item(out, "sy", make_offset_bytearray(records, 1)) < 0 ||
+            add_dict_item(out, "sz", make_offset_bytearray(records, 2)) < 0 ||
             add_dict_item(out, "distance", make_bytearray_float64(records)) < 0) {
             Py_DECREF(out);
             return nullptr;
@@ -681,7 +693,7 @@ PyMethodDef methods[] = {
         "neighbor_pairs",
         reinterpret_cast<PyCFunction>(py_neighbor_pairs),
         METH_VARARGS | METH_KEYWORDS,
-        "Find neighbor pairs with optional periodic offsets.",
+        "Find neighbor pairs with integer offsets relative to the input positions.",
     },
     {nullptr, nullptr, 0, nullptr},
 };

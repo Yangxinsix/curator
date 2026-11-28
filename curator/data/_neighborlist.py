@@ -7,6 +7,7 @@ from . import properties
 from ._transform import Transform
 import sys, warnings
 from ase import Atoms
+from ase.cell import Cell
 try:
     import asap3
 except ModuleNotFoundError:
@@ -38,6 +39,7 @@ class NeighborListTransform(Transform):
         self.cutoff = cutoff
         self.requires_grad = requires_grad
         self.return_distance = return_distance
+        self.return_cell_displacements = False
         self.max_neighbors = None if max_neighbors is None else int(max_neighbors)
         if self.max_neighbors is not None and self.max_neighbors <= 0:
             raise ValueError("max_neighbors must be positive when provided.")
@@ -46,6 +48,8 @@ class NeighborListTransform(Transform):
         super().__setstate__(state)
         if not hasattr(self, "max_neighbors"):
             self.max_neighbors = None
+        if not hasattr(self, "return_cell_displacements"):
+            self.return_cell_displacements = False
 
     def _limit_neighbors(self, edge_info: properties.Type) -> properties.Type:
         if self.max_neighbors is None:
@@ -77,8 +81,9 @@ class NeighborListTransform(Transform):
         }
     
     def forward(self, data: properties.Type) -> properties.Type:
-        if properties.cell in data:
-            edge_info = self._build_neighbor_list(data[properties.positions], data[properties.cell])
+        pbc = data.get(properties.pbc)
+        if properties.cell in data and (pbc is None or bool(pbc.any())):
+            edge_info = self._build_neighbor_list_with_pbc(data[properties.positions], data[properties.cell], pbc)
         else:
             edge_info = self._simple_neighbor_list(data[properties.positions])
         edge_info = self._limit_neighbors(edge_info)
@@ -89,11 +94,18 @@ class NeighborListTransform(Transform):
             data[properties.edge_diff].requires_grad_()
         if self.return_distance and properties.edge_dist not in data:
             data[properties.edge_dist] = torch.linalg.norm(data[properties.edge_diff], dim=1)
+        if self.return_cell_displacements and properties.cell_displacements not in edge_info:
+            data[properties.cell_displacements] = torch.zeros_like(edge_info[properties.edge_diff])
         return data
     
     @abstractmethod
-    def _build_neighbor_list(self, pos: torch.Tensor, cell: torch.Tensor):
+    def _build_neighbor_list(self, pos: torch.Tensor, cell: torch.Tensor) -> properties.Type:
         raise NotImplementedError
+
+    def _build_neighbor_list_with_pbc(
+        self, pos: torch.Tensor, cell: torch.Tensor, pbc: Optional[torch.Tensor]
+    ) -> properties.Type:
+        return self._build_neighbor_list(pos, cell)
     
     def _simple_neighbor_list(
         self,
@@ -112,12 +124,20 @@ class NeighborListTransform(Transform):
 
 
 def wrap_positions(positions: torch.Tensor, cell: torch.Tensor, eps: float=1e-7) -> torch.Tensor:
-    """Wrap positions into the unit cell"""
-    # wrap atoms outside of the box
+    """Wrap positions into the unit cell."""
     scaled_pos = positions @ torch.linalg.inv(cell) + eps
     scaled_pos %= 1.0
     scaled_pos -= eps
     return scaled_pos @ cell
+
+
+def _complete_partial_cell(cell: torch.Tensor, pbc: Optional[torch.Tensor]):
+    if pbc is None or bool(pbc.all()):
+        return cell
+    lattice = cell.detach().cpu().numpy().copy()
+    lattice[~pbc.reshape(3).detach().cpu().numpy().astype(bool)] = 0.0
+    return Cell(lattice).complete()
+
 
 class TorchNeighborList(NeighborListTransform):
     """Neighbor list implemented via PyTorch. The correctness is verified by comparing results to ASE and asap3.
@@ -146,20 +166,28 @@ class TorchNeighborList(NeighborListTransform):
         self.return_cell_displacements = return_cell_displacements
         self.register_buffer('disp_mat', disp_mat, persistent=False)
     
-    def _build_neighbor_list(self, positions: torch.Tensor, cell: torch.Tensor) -> properties.Type:
-        # calculate padding size. It is useful for all kinds of cells
+    def _build_neighbor_list(
+        self, positions: torch.Tensor, cell: torch.Tensor, pbc: Optional[torch.Tensor] = None
+    ) -> properties.Type:
         if self.requires_grad:
             positions.requires_grad_()
-        wrapped_pos = wrap_positions(positions, cell) if self.wrap_atoms else positions
-        norm_a = cell[1].cross(cell[2], dim=-1).norm()
-        norm_b = cell[2].cross(cell[0], dim=-1).norm()
-        norm_c = cell[0].cross(cell[1], dim=-1).norm()
-        volume = torch.sum(cell[0] * cell[1].cross(cell[2], dim=-1))
-
-        # get padding size and padding matrix to generate padded atoms. Use minimal image convention
-        padding_a = torch.ceil(self.cutoff * norm_a / volume).long()
-        padding_b = torch.ceil(self.cutoff * norm_b / volume).long()
-        padding_c = torch.ceil(self.cutoff * norm_c / volume).long()
+        axes = torch.ones(3, dtype=torch.bool, device=cell.device)
+        if pbc is not None:
+            axes = pbc.to(device=cell.device, dtype=torch.bool).reshape(3)
+        # A partial cell only needs its periodic vectors to span the lattice.
+        if bool(axes.all()):
+            reciprocal = torch.linalg.inv(cell.detach())
+        else:
+            periodic_cell = torch.where(axes.unsqueeze(1), cell.detach(), torch.zeros_like(cell))
+            reciprocal = torch.linalg.pinv(periodic_cell)
+        images = torch.zeros_like(positions)
+        if self.wrap_atoms:
+            images = torch.floor(positions.detach() @ reciprocal + 1e-7)
+            images = torch.where(axes, images, torch.zeros_like(images))
+        wrapped_pos = positions - images @ cell
+        padding = torch.ceil(self.cutoff * torch.linalg.vector_norm(reciprocal, dim=0)).long()
+        padding = torch.where(axes, padding, torch.zeros_like(padding))
+        padding_a, padding_b, padding_c = padding.unbind()
 
         padding_mat = torch.cartesian_prod(
             torch.arange(-padding_a, padding_a+1, device=padding_a.device),
@@ -190,6 +218,8 @@ class TorchNeighborList(NeighborListTransform):
         # atom neighbors' cell position and index
         atom_cnpos = atom_cpos.unsqueeze(1) + self.disp_mat
         atom_cnind = torch.sum(atom_cnpos * count_vec, dim=-1)
+        valid_cell = ((atom_cnpos >= 0) & (atom_cnpos < c_pos_shap)).all(dim=-1)
+        atom_cnind = torch.where(valid_cell, atom_cnind, torch.zeros_like(atom_cnind))
         
         # construct a C x N matrix to store the cell atom list, this is the most expensive part.
         padded_cind_sorted, padded_cind_args = torch.sort(padded_cind, stable=True)
@@ -206,7 +236,7 @@ class TorchNeighborList(NeighborListTransform):
 
         # masking
         atom_nind = global_cell_ind[atom_cnind]
-        pair_i, neigh, j = torch.where(atom_nind[:, :, :, 0])
+        pair_i, neigh, j = torch.where((atom_nind[:, :, :, 0] != 0) & valid_cell.unsqueeze(-1))
         pair_j = atom_nind[pair_i, neigh, j, 1]
         pair_j_padded = atom_nind[pair_i, neigh, j, 0] - 1          # remember global index of padded atoms starts from 1
         pair_diff = padded_pos[pair_j_padded] - wrapped_pos[pair_i]
@@ -224,18 +254,24 @@ class TorchNeighborList(NeighborListTransform):
             outputs[properties.edge_dist] = pair_dist[mask]
 
         if self.return_cell_displacements:
-            # base positions for j consistent with how we built padded_pos
-            base_pos_j = wrapped_pos  # (if you choose not to wrap, use positions instead)
-            cell_displacements = padded_pos[pair_j_padded] - base_pos_j[pair_j]
-            outputs[properties.cell_displacements] = cell_displacements[mask]
+            # Translate the search images back to the original positions.
+            offsets = padding_mat[pair_j_padded % padding_size] + images[pair_i] - images[pair_j]
+            outputs[properties.cell_displacements] = offsets[mask] @ cell
 
         return outputs
+
+    def _build_neighbor_list_with_pbc(
+        self, pos: torch.Tensor, cell: torch.Tensor, pbc: Optional[torch.Tensor]
+    ) -> properties.Type:
+        return self._build_neighbor_list(pos, cell, pbc)
 
 class NativeNeighborList(NeighborListTransform):
     """Neighbor list backed by CURATOR's native C++ cell-list kernel.
 
     ``num_threads=0`` uses a bounded automatic policy. Positive values set an
     upper bound on worker threads, which may be reduced for small workloads.
+    The kernel wraps periodic search coordinates internally and reports shifts
+    relative to the original positions. ``wrap_atoms`` is kept for compatibility.
     """
     def __init__(
         self,
@@ -264,29 +300,32 @@ class NativeNeighborList(NeighborListTransform):
         self,
         pos: torch.Tensor,
         cell: torch.Tensor,
+        pbc: Optional[torch.Tensor] = None,
     ) -> properties.Type:
-        return self._build_native_neighbor_list(pos, cell=cell)
+        return self._build_native_neighbor_list(pos, cell=cell, pbc=pbc)
+
+    def _build_neighbor_list_with_pbc(
+        self, pos: torch.Tensor, cell: torch.Tensor, pbc: Optional[torch.Tensor]
+    ) -> properties.Type:
+        return self._build_neighbor_list(pos, cell, pbc)
 
     def _build_native_neighbor_list(
         self,
         pos: torch.Tensor,
         cell: Union[torch.Tensor, None],
+        pbc: Optional[torch.Tensor] = None,
     ) -> properties.Type:
-        if cell is not None and self.wrap_atoms:
-            search_pos = wrap_positions(pos, cell)
-        else:
-            search_pos = pos
-
-        search_pos_np = search_pos.detach().to(device="cpu", dtype=torch.float64).numpy()
+        search_pos_np = pos.detach().to(device="cpu", dtype=torch.float64).numpy()
         cell_np = None if cell is None else cell.detach().to(device="cpu", dtype=torch.float64).numpy()
+        periodic = pbc.reshape(3).tolist() if pbc is not None else [True, True, True]
         result = native_neighbor_pairs(
             search_pos_np,
             self.cutoff,
             cell=cell_np,
-            pbc=None if cell is None else [True, True, True],
+            pbc=None if cell is None else periodic,
             num_threads=self.num_threads,
         )
-        return self._native_pairs_to_curator_edges(result, search_pos, cell)
+        return self._native_pairs_to_curator_edges(result, pos, cell)
 
     def _native_pairs_to_curator_edges(
         self,
@@ -320,13 +359,16 @@ class NativeNeighborList(NeighborListTransform):
 
         if cell is None:
             shifts = torch.zeros((count, 3), dtype=dtype, device=device)
+            forward_diff = pos[pair_j] - pos[pair_i]
         else:
-            offsets = torch.as_tensor(result.offsets, dtype=dtype, device=device)
-            shifts = offsets @ cell.to(device=device, dtype=dtype)
-
-        forward_diff = pos[pair_j] + shifts - pos[pair_i]
-        reverse_diff = pos[pair_i] - shifts - pos[pair_j]
-        edge_diff = torch.cat((forward_diff, reverse_diff), dim=0)
+            # Large input translations can cancel in the difference. Match
+            # the search precision before casting the resulting vectors.
+            offsets = torch.as_tensor(result.offsets, dtype=torch.float64, device=device)
+            shifts = offsets @ cell.to(device=device, dtype=torch.float64)
+            forward_diff = (
+                pos[pair_j].to(torch.float64) - pos[pair_i].to(torch.float64) + shifts
+            ).to(dtype)
+        edge_diff = torch.cat((forward_diff, -forward_diff), dim=0)
         edge_order = torch.argsort(edge_idx[:, 0], stable=True)
         edge_idx = edge_idx[edge_order]
         edge_diff = edge_diff[edge_order]
@@ -340,7 +382,7 @@ class NativeNeighborList(NeighborListTransform):
             outputs[properties.edge_dist] = torch.cat((distance, distance), dim=0)[edge_order]
 
         if self.return_cell_displacements:
-            outputs[properties.cell_displacements] = torch.cat((shifts, -shifts), dim=0)[edge_order]
+            outputs[properties.cell_displacements] = torch.cat((shifts, -shifts), dim=0)[edge_order].to(dtype)
 
         return outputs
 
@@ -364,8 +406,10 @@ class Asap3NeighborList(NeighborListTransform):
         self, 
         pos: torch.Tensor, 
         cell: torch.Tensor, 
+        pbc: Optional[torch.Tensor] = None,
     ) -> properties.Type:
-        atoms = Atoms(positions=pos, pbc=True, cell=cell)
+        periodic = pbc.reshape(3).tolist() if pbc is not None else True
+        atoms = Atoms(positions=pos, pbc=periodic, cell=_complete_partial_cell(cell, pbc))
         self.nblist.check_and_update(atoms)
         pair_i_idx = []
         pair_j_idx = []
@@ -407,6 +451,11 @@ class Asap3NeighborList(NeighborListTransform):
         if self.return_cell_displacements:
             outputs[properties.cell_displacements] = cell_displacements   
         return outputs
+
+    def _build_neighbor_list_with_pbc(
+        self, pos: torch.Tensor, cell: torch.Tensor, pbc: Optional[torch.Tensor]
+    ) -> properties.Type:
+        return self._build_neighbor_list(pos, cell, pbc)
     
     def __repr__(self):
         return f"{self.__class__.__name__}(cutoff={self.cutoff}, return_distance={self.return_distance}, return_cell_displacements={self.return_cell_displacements})"
@@ -427,13 +476,15 @@ class MatScipyNeighborList(NeighborListTransform):
         self, 
         pos: torch.Tensor, 
         cell: torch.Tensor, 
+        pbc: Optional[torch.Tensor] = None,
     ) -> properties.Type:
+        periodic = pbc.reshape(3).tolist() if pbc is not None else (True, True, True)
         i, j, D, S = neighbour_list(
             quantities="ijDS",
-            cell=cell,
+            cell=_complete_partial_cell(cell, pbc),
             positions=pos,
             cutoff=self.cutoff,
-            pbc=(True, True, True),
+            pbc=periodic,
         )
         
         outputs = {
@@ -444,6 +495,11 @@ class MatScipyNeighborList(NeighborListTransform):
         if self.return_cell_displacements:
             outputs[properties.cell_displacements] = torch.as_tensor(S.dot(cell), dtype=pos.dtype)
         return outputs
+
+    def _build_neighbor_list_with_pbc(
+        self, pos: torch.Tensor, cell: torch.Tensor, pbc: Optional[torch.Tensor]
+    ) -> properties.Type:
+        return self._build_neighbor_list(pos, cell, pbc)
     
     def __repr__(self):
         return f"{self.__class__.__name__}(cutoff={self.cutoff}, return_distance={self.return_distance}, return_cell_displacements={self.return_cell_displacements})"
@@ -457,6 +513,7 @@ class BatchNeighborList(nn.Module):
         requires_grad: bool=False, 
         return_distance: bool=False,
         neighbor_list: Union[NeighborListTransform, Literal["MatScipy", "Torch", "Asap3", "Native"]] = 'Native',
+        return_cell_displacements: bool = False,
     ) -> None:
         """Batch neighbor list
         
@@ -468,16 +525,20 @@ class BatchNeighborList(nn.Module):
         super().__init__()
         self.requires_grad = requires_grad
         self.return_distance = return_distance
-        self.neighbor_list = neighbor_list
         if isinstance(neighbor_list, str):
+            options = {
+                "requires_grad": requires_grad,
+                "return_distance": return_distance,
+                "return_cell_displacements": return_cell_displacements,
+            }
             if neighbor_list == 'MatScipy':
-                self.neighbor_list = MatScipyNeighborList(cutoff, requires_grad=requires_grad, return_distance=return_distance)
+                self.neighbor_list = MatScipyNeighborList(cutoff, **options)
             elif neighbor_list == 'Torch':
-                self.neighbor_list = TorchNeighborList(cutoff, requires_grad=requires_grad, return_distance=return_distance, wrap_atoms=True)
+                self.neighbor_list = TorchNeighborList(cutoff, **options)
             elif neighbor_list == 'Asap3':
-                self.neighbor_list = Asap3NeighborList(cutoff, requires_grad=requires_grad, return_distance=return_distance)
+                self.neighbor_list = Asap3NeighborList(cutoff, **options)
             elif neighbor_list == 'Native':
-                self.neighbor_list = NativeNeighborList(cutoff, requires_grad=requires_grad, return_distance=return_distance)
+                self.neighbor_list = NativeNeighborList(cutoff, **options)
             else:
                 raise ValueError(f"Unknown neighbor list method: {neighbor_list}")
         else:
@@ -489,22 +550,28 @@ class BatchNeighborList(nn.Module):
         num_offset = torch.zeros_like(data[properties.n_atoms])
         num_offset[1:] = data[properties.n_atoms][:-1]
         num_offset = torch.cumsum(num_offset, dim=0)
-        batch_pairs, batch_pair_diff, batch_pair_dist = [], [], []
+        batch_pairs, batch_pair_diff, batch_pair_dist, batch_shifts = [], [], [], []
         for i, num_atoms in enumerate(data[properties.n_atoms]):
             atoms_dict = {
                 properties.R: data[properties.positions][num_offset[i]:num_offset[i]+num_atoms],
             }
             if properties.cell in data:
                 atoms_dict[properties.cell] = data[properties.cell][i*3: (i+1)*3]
+            if properties.pbc in data:
+                atoms_dict[properties.pbc] = data[properties.pbc].reshape(-1, 3)[i]
             atoms_dict = self.neighbor_list(atoms_dict)
             batch_pairs.append(atoms_dict[properties.edge_idx] + num_offset[i])
             batch_pair_diff.append(atoms_dict[properties.edge_diff])
             if self.return_distance:
                 batch_pair_dist.append(atoms_dict[properties.edge_dist])
+            if self.neighbor_list.return_cell_displacements:
+                batch_shifts.append(atoms_dict[properties.cell_displacements])
 
         data[properties.edge_idx] = torch.cat(batch_pairs)
         data[properties.edge_diff] = torch.cat(batch_pair_diff)
         if self.return_distance:
             data[properties.edge_dist] = torch.cat(batch_pair_dist)
+        if self.neighbor_list.return_cell_displacements:
+            data[properties.cell_displacements] = torch.cat(batch_shifts)
         
         return data
