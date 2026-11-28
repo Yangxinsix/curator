@@ -42,6 +42,11 @@ class NeighborListTransform(Transform):
         if self.max_neighbors is not None and self.max_neighbors <= 0:
             raise ValueError("max_neighbors must be positive when provided.")
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if not hasattr(self, "max_neighbors"):
+            self.max_neighbors = None
+
     def _limit_neighbors(self, edge_info: properties.Type) -> properties.Type:
         if self.max_neighbors is None:
             return edge_info

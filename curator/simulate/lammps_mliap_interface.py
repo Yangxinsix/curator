@@ -178,36 +178,24 @@ class LAMMPS_MLIAP(MLIAPUnified):
                     projector.to(device)
         
     @staticmethod
-    def _retarget_rescale_module(module):
-        if not all(hasattr(module, attr) for attr in ("heads", "scales", "shifts", "atomic_shifts")):
-            return
-
+    def _retarget_rescale_module(module: GlobalRescaleShift):
         for i, head in enumerate(module.heads):
-            if head.key == properties.energy:
-                new_key = properties.atomic_energy
-                head.key = new_key
-                if hasattr(head, "atomwise_key"):
-                    head.atomwise_key = properties.atomic_energy
-                if hasattr(head, "atomwise_shift"):
-                    head.atomwise_shift = True
-                if hasattr(head, "atomwise_normalization"):
-                    head.atomwise_normalization = False
-            elif head.key == properties.forces:
-                new_key = properties.edge_forces
-                head.key = new_key
-                if hasattr(head, "atomwise_key"):
-                    head.atomwise_key = properties.edge_forces
-            else:
+            transforms = (module.scales[i], module.shifts[i], module.atomic_scales[i], module.atomic_shifts[i])
+            if head.key == properties.forces:
+                head.key = properties.edge_forces
+                head.atomwise_key = properties.edge_forces
+                for transform in transforms:
+                    transform.key = properties.edge_forces
+                    transform.data_key = properties.edge_forces
                 continue
-
-            module.scales[i].key = new_key
-            module.shifts[i].key = new_key
-            module.atomic_shifts[i].key = new_key
-
-            if new_key == properties.atomic_energy and hasattr(module.shifts[i], "atomwise_shift"):
-                module.shifts[i].atomwise_shift = True
-            if new_key == properties.atomic_energy and hasattr(module.shifts[i], "atomwise_normalization"):
-                module.shifts[i].atomwise_normalization = False
+            if head.key != properties.energy:
+                continue
+            head.atomwise_key = properties.atomic_energy
+            for transform in transforms:
+                transform.data_key = properties.atomic_energy
+            if hasattr(module.shifts[i], "atomwise_data_key"):
+                module.shifts[i].atomwise_data_key = True
+            module.atomic_shifts[i].atomwise_data_key = True
 
     @staticmethod
     def _convert_model(model):
@@ -247,15 +235,10 @@ class LAMMPS_MLIAP(MLIAPUnified):
                 m.compute_edge_forces = True
                 m.compute_edge_forces_only = True
                 m.model_outputs = [properties.forces, properties.edge_forces]
-            elif isinstance(m, GlobalRescaleShift):
-                m.atomwise_shift = True
-                m.scale_keys = [properties.atomic_energy, properties.edge_forces]
-                m.shift_keys = [properties.atomic_energy]
-                m.model_outputs = [properties.atomic_energy, properties.edge_forces]
-            elif hasattr(m, "domain_modules") and hasattr(m, "heads"):
-                LAMMPS_MLIAP._retarget_rescale_module(m)
-                for submodule in m.domain_modules.values():
-                    LAMMPS_MLIAP._retarget_rescale_module(submodule)
+
+        for module in model.output_modules.modules():
+            if isinstance(module, GlobalRescaleShift):
+                LAMMPS_MLIAP._retarget_rescale_module(module)
 
         # LAMMPS unified interface already provides edge index and edge vectors.
         for m in model.input_modules:
