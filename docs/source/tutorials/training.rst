@@ -10,7 +10,7 @@ Training Machine Learning Potentials
 ====================================
 
 CURATOR trains PaiNN_ with Torch and `PyTorch Lightning`_ by default
-(``training_backend=torch``). For single-domain PaiNN training, you can
+(``training_backend=torch``). For native JAX training,
 select ``training_backend=jax``. See :doc:`jax` for setup, evaluation and
 checkpoint recovery with JAX. The examples below use the Torch backend.
 

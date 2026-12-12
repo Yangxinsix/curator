@@ -1,10 +1,10 @@
-Training PaiNN with JAX
-=======================
+Training Curator models with JAX
+================================
 
-Set ``training_backend: jax`` to train PaiNN on energies and conservative
-forces with JAX and Optax. The same ``curator-train`` command defaults to
-Torch. The JAX backend supports one device, one domain and one energy head.
-The examples below run on CPU.
+Set ``training_backend: jax`` in a YAML file or add ``training_backend=jax``
+to the command line. The default backend remains Torch. This tutorial
+covers model selection, physical targets, fine-tuning, distillation,
+multiple domains, local devices, restart and evaluation.
 
 Run the LiFePO₄ example
 -----------------------
@@ -68,7 +68,7 @@ The output directory is ``runs/jax-painn`` under the checkout root.
 Train on your own trajectory
 -----------------------------
 
-Use ``jax_custom.yaml`` with one ASE-readable file. Replace the input path
+Use ``jax_custom.yaml`` with an ASE-readable file or Curator SQLite file. Replace the input path
 and choose a fresh output directory.
 
 .. code-block:: bash
@@ -99,13 +99,190 @@ the energy shift and the scale shared by energy and forces.
   directed edges for the whole batch. Reduce ``data.batch_size`` or set
   ``data.max_atoms_per_batch`` and ``data.max_edges_per_batch`` to reduce
   batch size. Changing ``data.max_neighbors`` changes the physical graph.
-- **Model.** Defaults are three interactions, 128 features, 20 radial
+- **Model.** PaiNN defaults are three interactions, 128 features, 20 radial
   basis functions and a 5 Å cutoff. When changing the cutoff, set both
   ``data.cutoff`` and ``model.representation.cutoff`` to the same value.
   Use ``jax.dtype=float64`` for a precision check.
 - **Memory.** Selected frames and their directed graphs remain in host
   memory. The reader indexes ``.traj`` files, while other ASE formats
   are read in full. Try a small split before scaling up.
+
+Choose a representation
+-----------------------
+
+The same training command accepts seven native JAX representations. Set
+``model/representation`` to ``painn``, ``mace``, ``nequip``, ``mtp``, ``nep``,
+``allegro`` or ``esen``. For example, the following commands train MACE
+and NequIP on the same 16 training structures.
+
+.. code-block:: bash
+
+   curator-train cfg=jax_mace.yaml
+   curator-train cfg=jax.yaml model/representation=nequip run_path=../../runs/jax-nequip
+
+.. literalinclude:: ../../../example/train/jax_mace.yaml
+   :language: yaml
+   :caption: example/train/jax_mace.yaml
+
+MACE uses symmetric products with ``lmax`` up to 3 and correlation order up
+to 3. NequIP uses equivariant node messages. MTP supports rank up to 2
+and correlation up to 3. For NEP, make sure ``data.cutoff`` covers both
+the radial and angular cutoffs. The native Allegro and eSEN implementations
+use strictly local edge products and smooth edge-axis convolutions,
+respectively. These selectors train JAX models with their own weights.
+They cannot load external Torch backbones, hooks or FairChem weights.
+
+Train stress, virial and charges
+--------------------------------
+
+The bundled LiFePO₄ file has no reference stress. Use labeled structures
+with finite cell volumes to train stress. The expected ASE convention is
+eV/Å³ in Voigt order ``xx, yy, zz, yz, xz, xy``. Virial in eV defaults
+to minus volume times stress. Check ``stress_count`` or ``virial_count``
+in ``train.log`` to verify that the labels contributed.
+
+.. code-block:: bash
+
+   curator-train cfg=jax_stress.yaml data.datapath=/path/to/stress.traj
+   curator-train cfg=jax_custom.yaml data.datapath=/path/to/stress.traj \
+       task/outputs=energy_force_virial_per_species run_path=../../runs/jax-virial
+   curator-evaluate --training-backend jax --model ../../runs/jax-virial \
+       --data /path/to/test.traj --properties energy forces stress virial \
+       --save-data --out ../../runs/jax-virial/eval
+
+.. literalinclude:: ../../../example/train/jax_stress.yaml
+   :language: yaml
+   :caption: example/train/jax_stress.yaml
+
+Use ``model=qeq task/outputs=energy_force_residual`` for a PaiNN trunk with
+charge equilibration and a residual force penalty. Provide the total charge
+in ``atoms.info["total_charge"]`` or leave it at zero. JAX QEq solves a
+constrained Gaussian-charge problem. Its weights and energy differ from
+the legacy Torch point-charge model. Use isolated structures or fully
+periodic 3D cells. Start with ``data.batch_size=1`` because the dense solve
+scales cubically in padded atom count. Check periodic convergence with
+``++model.representation.qeq_reciprocal_shell=8`` and larger values.
+Use ``--properties energy forces atomic_charge`` to save predicted charges.
+
+Fine-tune a checkpoint
+----------------------
+
+A plain ``model_path`` loads the architecture, calibration and EMA weights
+and starts a fresh optimizer. The following commands use the PaiNN run
+above. Choose ``full`` for all parameters, ``head_only`` for the readout or
+``lora`` for low-rank adapters on declared linear maps. By default, LoRA
+freezes each selected base weight and bias. Other parameters keep their
+optimizer group settings. Use ``wrapper.lora_target_groups`` for a subset.
+
+.. code-block:: bash
+
+   curator-train cfg=jax.yaml model_path=../../runs/jax-painn \
+       finetune=head_only run_path=../../runs/jax-head
+   curator-train cfg=jax.yaml model_path=../../runs/jax-painn \
+       finetune=lora wrapper.lora_rank=4 run_path=../../runs/jax-lora
+
+For fresh calibration from the destination data, use a matching
+architecture and species order and set the following fields in your YAML.
+
+.. code-block:: yaml
+
+   model_path:
+     mode: weights
+     path: ../../runs/jax-painn
+   finetune: full
+
+Distill a teacher
+-----------------
+
+After running ``cfg=jax.yaml``, train a smaller student with the teacher's
+energy and force predictions. For a different teacher, supply
+``++task.distill.teacher_model_path=/path/to/run`` with this YAML.
+
+.. code-block:: bash
+
+   curator-train cfg=jax_distill.yaml
+
+.. literalinclude:: ../../../example/train/jax_distill.yaml
+   :language: yaml
+   :caption: example/train/jax_distill.yaml
+
+Select ``task/distill=offline`` to materialize labels or
+``task/distill=online`` to recompute them before each update. Both modes
+support the following ``task/outputs`` presets.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 54 46
+
+   * - Preset
+     - Teacher signal
+   * - ``energy_force_distill``
+     - Energy and forces
+   * - ``energy_force_hessian_distill`` or
+       ``energy_force_teacher_hessian_distill``
+     - Rows sampled with ``task.hessian_num_samples``
+   * - ``energy_force_projected_hessian_distill`` or
+       ``energy_force_teacher_projected_hessian_distill``
+     - Fixed projections with shared probe vectors
+   * - ``energy_force_teacher_dynamic_projected_hessian_distill``
+     - Fresh probes keyed by frame and update
+
+.. code-block:: bash
+
+   curator-train cfg=jax.yaml task/outputs=energy_force_distill task/distill=offline \
+       task.distill.teacher_model_path=../../runs/jax-painn \
+       model.representation.num_features=32 run_path=../../runs/jax-offline
+
+Teacher and student can have different architectures. Use a graph cutoff
+large enough for both and matching neighbor limits. The JAX online path
+uses Hessian-vector products for sampled and projected labels. Offline
+sampling and dynamic projection require dense teacher Hessians. Start
+with ``task.distill.batch_size=1``. The default offline cache stores the
+requested frame IDs in ``distill_dataset/dataset.npz``. Use
+``task.distill.resume=true`` to add missing rows, or specify
+``task.distill.teacher_labels_path`` for existing NPZ or Curator SQLite labels.
+
+Train multiple domains
+----------------------
+
+A mapping of dataset names to paths creates one shared trunk and a readout
+and calibration per domain. The example uses disjoint slices of one
+trajectory. Replace each path with a file, a list of shards or a mapping
+that contains ``datapath`` and per-domain overrides. A training position
+takes one batch from each domain. Shorter domains cycle until the longest
+has finished. Validation visits each structure once.
+
+.. code-block:: bash
+
+   curator-train cfg=jax_multi_domain.yaml
+   curator-evaluate --training-backend jax --domain target --model ../../runs/jax-domains \
+       --data '../LiFePO4.traj@18:20' --save-data --out ../../runs/jax-domains/eval
+
+.. literalinclude:: ../../../example/train/jax_multi_domain.yaml
+   :language: yaml
+   :caption: example/train/jax_multi_domain.yaml
+
+Domain weights and per-structure weights multiply the numerator of the
+loss. Multi-domain losses default to physical scaling. Use
+``task.normalize_domain_loss=false`` for standardized errors. Independent
+train and validation files work with ``data.datapath=null``,
+``data.train_path`` and ``data.val_path``. Setting ``data.cache_dir`` enables
+training statistics reuse. Add ``data.cache_topology=true`` to cache graphs.
+
+Use local devices and gradient accumulation
+-------------------------------------------
+
+.. code-block:: bash
+
+   JAX_NUM_CPU_DEVICES=2 curator-train cfg=jax.yaml trainer.devices=2 \
+       trainer.accumulate_grad_batches=2 run_path=../../runs/jax-two-cpus
+
+The example uses two logical CPU devices. Two structures per device and
+two accumulation rounds give eight structures per full update per domain.
+Uneven tails use the count of valid observations. Gradient clipping, AdamW
+and EMA run once per update. Multi-host execution is unsupported.
+Use ``device=gpu`` only in a JAX environment with a GPU backend and visible
+devices. The CPU example above explicitly hides accelerators.
 
 Resume from a checkpoint
 ------------------------
@@ -187,12 +364,24 @@ shape from the LiFePO₄ example, use the Hydra form of the same command.
        "datapath=$run/validation.traj" "run_path=$run/eval-fixed" evaluator.batch_size=2 \
        evaluator.save_data=true 'jax.buckets=[{graphs:3,atoms:64,edges:2560}]'
 
-Backend limits
---------------
+Convert standard PaiNN weights
+-------------------------------
 
-JAX uses ``jax.jit`` automatically. Leave ``compile`` and ``deploy_model``
-disabled, ``wrapper.backend`` unset and ``trainer.accumulate_grad_batches``
-at 1. Switch to :doc:`Torch <training>` for other representations,
-stress training, distributed training, adapters, distillation and
-TorchScript or ML-IAP exports. JAX NPZ and Lightning checkpoints use
-different formats. Resuming across backends is unsupported.
+JAX uses JIT automatically. Keep ``compile`` and ``deploy_model`` disabled
+and ``wrapper.backend`` unset. JAX v2 checkpoints contain portable arrays
+and model metadata. Earlier JAX PaiNN v1 checkpoints are readable.
+Resume uses the same backend. For standard single-domain PaiNN with
+version-1 calibration the converter supports Torch weights, TorchScript
+and ML-IAP export. Choose new output paths.
+
+.. code-block:: bash
+
+   python -m curator.backends.jax.interop to-torch ../../runs/jax-painn painn-weights.pt
+   python -m curator.backends.jax.interop from-torch painn-weights.pt converted.npz
+   python -m curator.backends.jax.interop to-torch ../../runs/jax-painn deployed.pt --format torchscript
+
+The converter defaults to EMA and merges active JAX LoRA updates. Supply
+``--raw`` for raw weights. A bare Torch state dictionary requires
+``--cutoff``. Only allow pickle loading with ``--trusted`` for a full Torch
+model from a trusted source. Use ``--format mliap --element-types Li Fe P O``
+to specify species order for ML-IAP.

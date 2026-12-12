@@ -1,10 +1,10 @@
-# Training PaiNN with JAX
+# Training Curator models with JAX
 
 Use `training_backend: jax` in the input YAML or `training_backend=jax` on the
-training command line. Torch remains the default. The JAX backend trains
-single-domain PaiNN on energies and conservative forces using JAX autodiff
-and Optax. It supports one device and one energy head. CURATOR retains its
-Torch dependency, and JAX training runs independently of Lightning.
+training command line. Torch remains the default. The optional extra installs JAX, Optax and e3nn-jax.
+The training loop handles seven model families, QEq, multiple domains,
+local devices and teacher supervision. CURATOR retains its Torch dependency.
+JAX training runs independently of Lightning.
 
 ## First run on CPU
 
@@ -51,6 +51,110 @@ must contain disjoint zero-based frame IDs. If adapting the LiFePO₄ example
 directly, reset both `data.split_file=null` and `'jax.buckets=[]'` for the
 new trajectory.
 
+## Select a model
+
+Use `model/representation` to choose a native JAX representation. All examples in this section run from `example/train` after installing the JAX extra. Each command writes to a separate directory.
+
+```bash
+curator-train cfg=jax_mace.yaml
+curator-train cfg=jax.yaml model/representation=nequip run_path=../../runs/jax-nequip
+curator-train cfg=jax.yaml model/representation=mtp run_path=../../runs/jax-mtp
+curator-train cfg=jax.yaml model/representation=nep run_path=../../runs/jax-nep
+curator-train cfg=jax.yaml model/representation=allegro run_path=../../runs/jax-allegro
+curator-train cfg=jax.yaml model/representation=esen run_path=../../runs/jax-esen
+```
+
+| Selector | JAX implementation and limits |
+|---|---|
+| `painn` | Scalar and vector messages with a summed atomic energy readout. The standard single-domain variant supports the conversion CLI below. |
+| `mace` | Symmetric products in the e3nn-jax basis. Supported `lmax` values are 0 through 3 and correlation orders are 1 through 3. See [jax_mace.yaml](../example/train/jax_mace.yaml). |
+| `nequip` | Equivariant node messages, Clebsch–Gordan paths and gated tensor features with native parameter layout. |
+| `mtp` | Linear moment tensor potential with rank up to 2 and correlation up to 3. The fitted coefficients belong to the readout. |
+| `nep` | Radial and angular descriptors, shared or typewise readout. Set `data.cutoff` to cover both `cutoff` and `angular_cutoff`. |
+| `allegro` | Native strictly local edge model. Neighbors contribute to their center's environment. |
+| `esen` | Native eSEN-style smooth edge-axis convolutions with `lmax=1` or `2`. Set a graph neighbor limit with `data.max_neighbors`. |
+
+Use the corresponding JAX checkpoint for each model. MACE and NequIP use their own parameter layouts. The Allegro and eSEN selectors train native implementations from scratch and accept JAX weights. External Torch backbones, hooks, FairChem weights and third-party checkpoints are unsupported. Set `jax.dtype=float64` for precision checks. Leave `wrapper.backend`, `compile` and `deploy_model` at their JAX defaults.
+
+## Train stress, virial or charges
+
+The bundled LiFePO₄ trajectory has energy and force labels only. For stress use [jax_stress.yaml](../example/train/jax_stress.yaml) with a labeled dataset and a nonzero cell volume. Supply ASE stress in eV/Å³ with Voigt order `xx, yy, zz, yz, xz, xy`. The reader derives virial in eV as minus volume times stress unless the file supplies virial directly.
+
+```bash
+curator-train cfg=jax_stress.yaml data.datapath=/path/to/stress.traj
+curator-train cfg=jax_custom.yaml data.datapath=/path/to/stress.traj \
+    task/outputs=energy_force_virial_per_species run_path=../../runs/jax-virial
+curator-evaluate --training-backend jax --model ../../runs/jax-virial \
+    --data /path/to/test.traj --properties energy forces stress virial \
+    --out ../../runs/jax-virial/eval --save-data
+```
+
+The `energy_force`, `energy_force_pa`, `energy_force_per_species`, `energy_force_virial`, `energy_force_virial_pa`, `energy_force_virial_per_species` and `energy_force_stress` presets share the same optimizer. The `_pa` and `_per_species` presets request additional reporting. A species-balanced loss requires an explicit `reduction: per_species` on the force output. Check the target counts in `train.log` to confirm that each requested label contributed.
+
+For charge equilibration, select the model and residual penalty together.
+
+```bash
+curator-train cfg=jax_custom.yaml model=qeq task/outputs=energy_force_residual \
+    data.datapath=/path/to/charged.traj data.batch_size=1 run_path=../../runs/jax-qeq
+curator-evaluate --training-backend jax --model ../../runs/jax-qeq \
+    --data /path/to/test.traj --properties energy forces atomic_charge \
+    --batch-size 1 --save-data --out ../../runs/jax-qeq/eval
+```
+
+JAX QEq minimizes a Gaussian-charge energy under each structure's total charge from `atoms.info["total_charge"]` (default zero). It supports isolated structures and nonsingular fully periodic 3D cells. Forces differentiate the full energy. The residual penalty uses the derivative of the local electronegativity and hardness terms. This differs from the older Torch projected-charge and point-charge Ewald model. The dense solve scales cubically in padded atom count. For periodic cells check convergence with `++model.representation.qeq_reciprocal_shell=8` and larger values. The default Gaussian width is 0.8 Å.
+
+## Fine-tuning
+
+Run `cfg=jax.yaml` first. The following examples reuse its best EMA weights. A plain `model_path` or `mode: model` carries over the architecture and calibration. For `mode: weights`, define a matching model and species order in the destination config to use new training statistics. Both start a new optimizer. Use `jax.resume` for an interrupted run.
+
+```bash
+curator-train cfg=jax.yaml model_path=../../runs/jax-painn \
+    finetune=head_only run_path=../../runs/jax-head
+curator-train cfg=jax.yaml model_path=../../runs/jax-painn \
+    finetune=lora wrapper.lora_rank=4 run_path=../../runs/jax-lora
+```
+
+`finetune=full` updates all trainable parameters. `head_only` updates the readout. LoRA applies to the model's declared linear maps. With `wrapper.lora_freeze_base=true`, the selected weights and biases freeze while unselected parameters retain their optimizer settings. Use `wrapper.lora_target_groups` to restrict the selection and `task.optimizer_groups` to assign group learning rates or weight decay. For example, set the base optimizer rate to zero and the `adapter` group rate to a positive value for adapter-only updates.
+
+## Distill a JAX teacher
+
+The [student example](../example/train/jax_distill.yaml) uses the PaiNN run above as an online teacher for a smaller network. The teacher and student can use different native architectures. Keep the teacher species and neighbor list compatible with the student graph. The data cutoff must cover both models.
+
+```bash
+curator-train cfg=jax_distill.yaml
+curator-train cfg=jax.yaml task/outputs=energy_force_distill task/distill=offline \
+    task.distill.teacher_model_path=../../runs/jax-painn \
+    model.representation.num_features=32 run_path=../../runs/jax-offline
+curator-train cfg=jax.yaml task/outputs=energy_force_teacher_dynamic_projected_hessian_distill \
+    task/distill=online task.distill.teacher_model_path=../../runs/jax-painn \
+    model.representation.num_features=32 run_path=../../runs/jax-hvp
+```
+
+When using `cfg=jax_distill.yaml`, override the path with `++task.distill.teacher_model_path=/path/to/run` so Hydra can add the key before the YAML defaults are composed.
+
+| `task/outputs` | Additional training signals |
+|---|---|
+| `energy_force_distill` | Teacher energy and forces alongside observed labels |
+| `energy_force_hessian_distill` or `energy_force_teacher_hessian_distill` | Sampled Hessian rows, controlled by `task.hessian_num_samples` |
+| `energy_force_projected_hessian_distill` or `energy_force_teacher_projected_hessian_distill` | Fixed projections with shared probe vectors |
+| `energy_force_teacher_dynamic_projected_hessian_distill` | Probes regenerated by frame and update, controlled by `task.projected_hessian.num_probes` |
+
+Online sampling and projections use Hessian-vector products. For offline sampling and dynamic projection, budget for the full teacher Hessian, whose storage grows quadratically with atom count. Set `task.distill.batch_size=1` for generation. The default offline cache stores requested source IDs in `distill_dataset/dataset.npz`. Use `task.distill.resume=true` to add missing rows. To consume existing labels, omit the teacher and set `task.distill.teacher_labels_path` to a compatible NPZ or Curator SQLite file. Validation skips targets marked `only_train`.
+
+## Train multiple domains and use multiple devices
+
+The [two-domain example](../example/train/jax_multi_domain.yaml) uses disjoint slices of the included file. Replace the slices with paths to your own datasets. Each domain has its own split, calibration and readout, and the trunk is shared. Each training position contributes one batch per domain. Shorter domains cycle to the length of the longest. Domain and structure weights multiply loss numerators. The default multi-domain loss applies the physical scale per domain. Use `task.normalize_domain_loss=false` for standardized errors.
+
+```bash
+curator-train cfg=jax_multi_domain.yaml
+curator-evaluate --training-backend jax --domain target --model ../../runs/jax-domains \
+    --data '../LiFePO4.traj@18:20' --save-data --out ../../runs/jax-domains/eval
+JAX_NUM_CPU_DEVICES=2 curator-train cfg=jax.yaml trainer.devices=2 \
+    trainer.accumulate_grad_batches=2 run_path=../../runs/jax-two-cpus
+```
+
+The last command uses two logical CPU devices to exercise local data parallelism. With `data.batch_size=2`, two devices and two accumulation rounds, a full update covers eight structures per domain. Only real labels contribute to the reduction, including in the tail. The runner clips and updates AdamW and EMA once per window. Multi-host training is unsupported. For hardware acceleration, select `device=gpu` in a JAX environment with a GPU backend and visible devices. The CPU settings at the top of this page deliberately hide accelerators.
+
 ## Resume a run
 
 This example uses a separate output directory. It trains to step 10 and
@@ -94,7 +198,7 @@ floating-point differences from a change in padded shape.
 
 ## Data and objectives
 
-Use a single ASE-readable file with energy in eV, coordinates in Å and forces in eV/Å. The reader indexes `.traj` frames individually and loads other formats with ASE. This version keeps the selected frames and their fixed directed topology in host memory. Use `data.max_neighbors` only for a deliberate physical neighborhood limit. `data.max_atoms_per_batch` and `data.max_edges_per_batch` limit batch size without changing any graph.
+Use an ASE-readable file, ordered shard list, Curator SQLite file or a domain mapping. For independent splits, set `data.datapath=null` and provide `data.train_path` and `data.val_path`. Supply energy in eV, coordinates in Å and forces in eV/Å. The reader indexes `.traj` frames individually and loads other ASE formats in full. Set `data.cache_dir` to reuse statistics and `data.cache_topology=true` to cache the graph. This version keeps the selected frames and their fixed directed topology in host memory. Use `data.max_neighbors` only for a deliberate physical neighborhood limit. `data.max_atoms_per_batch` and `data.max_edges_per_batch` limit batch size without changing any graph.
 
 Each `jax.buckets` item gives the total graph, atom and directed-edge capacities. Reserve one dummy graph and one atom for safe edge endpoints. A smaller final batch uses the same shape. If the list is empty, one capacity is inferred from the selected frames and batch size. A frame exceeding all capacities raises an error before that frame can be trained. The manifest records the effective capacities and counts of real graphs, atoms, edges and steps by shape.
 
@@ -107,9 +211,19 @@ By default the per-atom energy shift and force RMS are computed on training labe
 - `checkpoints/last.npz` stores raw and EMA weights, optimizer moments, plateau and early-stop state, and partial epoch totals. Resume with the same data, split, model, optimization and batching settings. Increase the epoch or step limit. Keep `best.npz` alongside it to carry forward the previous best model. A mid-epoch step limit saves progress without advancing validation callbacks.
 - Evaluation writes `metrics.json` and `evaluation.json`. With `--save-data`, `results.npz` keeps predictions in input order. `energy_mask` indexes graphs and `forces_mask` indexes atoms. Use `forces_component_mask` when individual Cartesian labels are missing. Force norm metrics use complete vectors only. Interpret zero-filled targets only where their masks are true.
 
-Use `training_backend=torch` with a Torch model for deployment, adapters, distillation, distributed training, stress prediction, or other representations. JAX checkpoints have their own format. For controlled comparisons, `PaiNN.from_torch` and `Calibration.from_torch` accept matching state dictionaries from the single-head Curator model with version-1 global calibration. The scalar linear weights already have input-by-output layout. No Torch checkpoint is loaded automatically.
+## Exchange standard PaiNN weights with Torch
 
-Run `python -m pytest -q test/test_jax_painn.py test/test_jax_training.py` from the checkout root to check FP32/FP64 forces, parameter gradients, AdamW updates, masking, independent evaluation and restart equivalence.
+JAX uses non-pickled NPZ files. Version 2 stores the model, domains and objectives. Earlier Curator JAX PaiNN v1 checkpoints remain readable. Use a new training run when changing backends. Optimizer states stay with their original backend.
+
+```bash
+python -m curator.backends.jax.interop to-torch ../../runs/jax-painn painn-weights.pt
+python -m curator.backends.jax.interop from-torch painn-weights.pt converted.npz
+python -m curator.backends.jax.interop to-torch ../../runs/jax-painn deployed.pt --format torchscript
+```
+
+The converter handles standard single-domain PaiNN with version-1 global calibration, including merged JAX LoRA updates. Add `--raw` for non-EMA weights. A bare state dictionary needs `--cutoff`. Only pass `--trusted` for a full Torch model from a trusted source. For CPU ML-IAP export, supply `--format mliap --element-types Li Fe P O` in the desired type order. The converter requires a new output path.
+
+Run `python -m pytest -q test/test_jax*.py` from the checkout root for numerical, configuration, checkpoint and training checks.
 
 ## Measure CPU updates and validation
 

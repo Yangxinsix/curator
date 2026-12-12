@@ -51,7 +51,7 @@ To include all acceleration tools:
 Optional JAX backend
 --------------------
 
-For single-device PaiNN training, install the JAX and Optax extra explicitly
+For JAX training, install the extra with JAX, Optax and e3nn-jax
 from a checkout that includes ``example/train/jax.yaml``. The ``all`` extra
 does not include JAX.
 
@@ -59,8 +59,8 @@ does not include JAX.
 
     python -m pip install -e '.[jax]'
 
-See :doc:`tutorials/jax` for the CPU example, custom trajectories,
-checkpoint recovery and evaluation.
+See :doc:`tutorials/jax` for model selection, custom trajectories,
+fine-tuning, distillation, multiple domains and evaluation.
 
 Installing PyTorch with CUDA
 ----------------------------
