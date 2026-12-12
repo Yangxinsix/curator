@@ -4,11 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-import hydra
 from omegaconf import DictConfig, OmegaConf
 
 from .common import (
-    CONFIGS_PATH,
     configure_cli_logger,
     ensure_resolvers,
     log,
@@ -18,6 +16,8 @@ from .common import (
     torch_load_compat,
 )
 from .deploy import deploy
+from .hydra_entrypoints import train, tmp_train, tmptrain
+from ..config_utils import command_config
 
 _ALLOWED_FINETUNE = {None, "full", "head_only", "lora"}
 _CURATOR_MODEL_METADATA = (
@@ -357,10 +357,27 @@ def _prepare_model(
     return model
 
 
-@hydra.main(config_path=CONFIGS_PATH, config_name="train", version_base=None)
-def train(config: DictConfig) -> None:
+def run_train_config(config: DictConfig):
+    return _run(config, temporary=False)
+
+
+def run_tmp_train_config(config: DictConfig):
+    return _run(config, temporary=True)
+
+
+def _run(config: DictConfig, *, temporary: bool):
     prepare_cli_environment()
     ensure_resolvers()
+    config = command_config(config, "train")
+    if config.get("training_backend") == "jax":
+        from ..backends.jax import runner
+
+        runner.validate_config(config)
+        return runner.train(config)
+    return _torch_train(config, temporary=temporary)
+
+
+def _torch_train(config: DictConfig, *, temporary: bool) -> None:
     import torch
     from hydra.utils import instantiate
     from pytorch_lightning import seed_everything
@@ -371,27 +388,13 @@ def train(config: DictConfig) -> None:
     from ..utils import (
         CustomFormatter,
         find_best_model,
-        normalize_config_sequences,
-        prune_config_targets,
-        read_user_config,
         update_config_from_datamodule,
     )
 
-    if config.cfg is not None:
-        config = read_user_config(config.cfg, config_path="configs", config_name="train")
-
-    normalize_config_sequences(config)
-    prune_config_targets(config, logger=log)
     prepare_run_path(config.run_path)
     configure_cli_logger(log, os.path.join(config.run_path, "training.log"), CustomFormatter(), stream=True)
     log_logo(log)
 
-    if hasattr(config, "trainer") and getattr(config.trainer, "accelerator", None) == "cpu":
-        try:
-            torch.cuda.is_available = lambda: False
-            torch.cuda.device_count = lambda: 0
-        except Exception:
-            pass
     if "seed" in config:
         log.debug(f"Seed with <{config.seed}>")
         seed_everything(config.seed, workers=True)
@@ -413,6 +416,8 @@ def train(config: DictConfig) -> None:
     if hasattr(datamodule, "domain_modules") and OmegaConf.select(config, "task.normalize_domain_loss", default=None) is None:
         config.task.normalize_domain_loss = True
         log.info("Enabled task.normalize_domain_loss=True by default for multi-domain training.")
+    if getattr(datamodule, "uses_bucket_sampler", False):
+        config.trainer.use_distributed_sampler = False
     OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
     data_dtype = _resolve_data_dtype(datamodule)
 
@@ -431,6 +436,11 @@ def train(config: DictConfig) -> None:
         datamodule=datamodule,
         data_dtype=data_dtype,
     )
+
+    if temporary:
+        if loaded.resume_from is not None:
+            raise ValueError("Use curator-train for Lightning checkpoint resume.")
+        return _temporary_loop(config, model, datamodule)
 
     log.debug(f"Instantiating task <{config.task._target_}>")
     task: LitNNP = instantiate(config.task, model=model)
@@ -470,52 +480,13 @@ def train(config: DictConfig) -> None:
             log.debug("Deploying compiled model at <%s/compiled_model.pt>", config.run_path)
 
 
-@hydra.main(config_path=CONFIGS_PATH, config_name="train", version_base=None)
-def tmp_train(config: DictConfig):
-    prepare_cli_environment()
-    ensure_resolvers()
-    import torch
+def _temporary_loop(config, model, datamodule):
     from hydra.utils import instantiate
-    from pytorch_lightning import seed_everything
-
-    from ..layer.wrappers.utils import temporary_default_dtype
     from ..train import train as train_loop
-    from ..utils import CustomFormatter, normalize_config_sequences, prune_config_targets, read_user_config
 
-    if config.cfg is not None:
-        config = read_user_config(config.cfg, config_path="configs", config_name="train")
-
-    normalize_config_sequences(config)
-    prune_config_targets(config, logger=log)
-    prepare_run_path(config.run_path)
-    OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
-    log.debug("Running on host: " + str(socket.gethostname()))
-    if "seed" in config:
-        log.debug(f"Seed with <{config.seed}>")
-        seed_everything(config.seed, workers=True)
-    else:
-        log.debug("Seed randomly...")
-
-    configure_cli_logger(log, os.path.join(config.run_path, "training.log"), CustomFormatter(), stream=True)
-    log.debug(f"Instantiating datamodule <{config.data._target_}> from dataset {config.data.datapath or config.data.train_path}")
-    datamodule = hydra.utils.instantiate(config.data)
-    datamodule.setup()
-    if hasattr(datamodule, "domain_modules") and OmegaConf.select(config, "task.normalize_domain_loss", default=None) is None:
-        config.task.normalize_domain_loss = True
-        log.info("Enabled task.normalize_domain_loss=True by default for multi-domain training.")
-    OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
     train_loader = datamodule.train_dataloader()
     val_loader = datamodule.val_dataloader()
     test_loader = datamodule.test_dataloader()
-
-    with temporary_default_dtype(_resolve_data_dtype(datamodule)):
-        model = instantiate(config.model, _convert_="all")
-    model = _prepare_model(
-        LoadedModel(model=model),
-        config=config,
-        datamodule=datamodule,
-        data_dtype=_resolve_data_dtype(datamodule),
-    )
     outputs = instantiate(config.task.outputs)
     optimizer = instantiate(config.task.optimizer)(model.parameters())
     scheduler = instantiate(config.task.scheduler)(optimizer=optimizer)
@@ -547,6 +518,3 @@ def tmp_train(config: DictConfig):
             uncertainty_spec=OmegaConf.select(config, "deploy.uncertainty", default=None),
         )
         log.debug(f"Deploying compiled model at <{config.run_path}/compiled_model.pt>")
-
-
-tmptrain = tmp_train

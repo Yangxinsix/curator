@@ -1,9 +1,10 @@
 """Lightweight config helpers that must not pull in torch at import time."""
 
 import inspect
+import json
 import logging
 from collections import abc
-from pathlib import Path, PosixPath
+from pathlib import Path
 from typing import Any, List, Optional, Union
 
 import hydra
@@ -190,14 +191,15 @@ def prune_config_targets(config: Optional[DictConfig], logger: Optional[logging.
 
 
 def read_user_config(
-    cfg: Union[DictConfig, PosixPath, str, None] = None,
+    cfg: Union[DictConfig, Path, str, None] = None,
     config_path: str = "configs",
     config_name: str = "train.yaml",
     overrides: Optional[Union[str, List[str]]] = None,
 ):
-    if isinstance(cfg, DictConfig):
-        user_cfg = cfg.copy()
-    elif isinstance(cfg, (PosixPath, str)):
+    register_resolvers()
+    if isinstance(cfg, (dict, DictConfig)):
+        user_cfg = OmegaConf.create(cfg)
+    elif isinstance(cfg, (Path, str)):
         user_cfg = OmegaConf.load(cfg)
     else:
         user_cfg = OmegaConf.create()
@@ -232,16 +234,11 @@ def read_user_config(
     for path in sorted(converted_fields):
         override_list.append(f"~{path}")
 
-    deferred_updates = []
-    for k, v in get_all_pairs(user_cfg):
+    # Serialize lists in place so later CLI overrides always win, including
+    # values containing colons, embedded quotes or OmegaConf references.
+    for k, v in get_all_pairs(OmegaConf.to_container(user_cfg, resolve=False)):
         key = ".".join(k)
-        if isinstance(v, (DictConfig, ListConfig, dict, list)):
-            deferred_updates.append((key, v))
-            continue
-        value = str(escape_all(v)).replace("'", "")
-        if value == "None":
-            value = "null"
-        override_list.append(f"++{key}={value}")
+        override_list.append(f"++{key}={_hydra_literal(v)}")
 
     try:
         cli_overrides = hydra.core.hydra_config.HydraConfig.get().overrides.task
@@ -255,22 +252,50 @@ def read_user_config(
             overrides = [overrides]
         override_list.extend(overrides)
 
-    hydra.core.global_hydra.GlobalHydra.instance().clear()
+    global_hydra = hydra.core.global_hydra.GlobalHydra.instance()
+    outer_hydra = global_hydra.hydra
+    global_hydra.clear()
     if use_config_dir:
         context = initialize_config_dir(version_base=None, config_dir=config_path)
     else:
         context = initialize(version_base=None, config_path=config_path)
-    with context:
-        composed_cfg = compose(config_name=config_name, overrides=override_list)
+    try:
+        with context:
+            composed_cfg = compose(config_name=config_name, overrides=override_list)
+    finally:
+        global_hydra.hydra = outer_hydra
+    return finalize_config(composed_cfg)
 
-    OmegaConf.set_struct(composed_cfg, False)
 
-    for key, value in deferred_updates:
-        OmegaConf.update(composed_cfg, key, value, merge=True)
+def _hydra_literal(value: Any) -> str:
+    if isinstance(value, list):
+        return "[" + ",".join(_hydra_literal(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(f"{k}:{_hydra_literal(v)}" for k, v in value.items()) + "}"
+    return json.dumps(value, ensure_ascii=False)
 
-    normalize_config_sequences(composed_cfg)
-    prune_config_targets(composed_cfg)
-    return composed_cfg
+
+def finalize_config(config: DictConfig) -> DictConfig:
+    """Resolve backend defaults after all overrides, before importing model targets."""
+    OmegaConf.set_struct(config, False)
+    backend = config.get("training_backend", "torch")
+    if backend not in ("torch", "jax"):
+        raise ValueError(f"training_backend must be torch or jax, got {backend!r}")
+    if "training_backend" in config:
+        if config.get("device") is None:
+            config.device = "cpu" if backend == "jax" else "cuda"
+        if "deploy_model" in config and config.deploy_model is None:
+            config.deploy_model = backend == "torch"
+    normalize_config_sequences(config)
+    if backend == "torch":
+        prune_config_targets(config)
+    return config
+
+
+def command_config(config: DictConfig, name: str) -> DictConfig:
+    if config.get("cfg") is not None:
+        return read_user_config(config.cfg, config_name=name)
+    return finalize_config(config)
 
 
 def escape_special_characters(value: str) -> str:

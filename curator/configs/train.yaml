@@ -24,7 +24,7 @@ model_path: null                   # null | string path/spec | dict {path, mode,
                                    #         backend: e3nn
                                    #         adapter: lora
 run_path: .                        # root directory for logs, checkpoints, and artifacts
-deploy_model: True                 # export a deployable model after training
+deploy_model: null                 # export a deployable model after training
 deploy:
   uncertainty: null                # optional deploy-time uncertainty spec; keep method extensions under curator.simulate.uncertainty
                                    # structure:
@@ -37,7 +37,7 @@ deploy:
                                    #     regularization: 1e-6
                                    #     streaming: false
 compile: False                     # torch.compile model before training if supported
-device: cuda                       # device identifier for training
+device: null                       # device identifier for training
 wrapper:
   backend: null                    # optional runtime backend override: `e3nn`, `cueq`, or `oeq`
   adapter: null                    # optional runtime adapter override: `lora`
@@ -45,3 +45,12 @@ wrapper:
   lora_alpha: null                 # LoRA alpha override
   lora_freeze_base: null           # whether to freeze base weights for LoRA fine-tuning
   lora_target_groups: null         # optional semantic construction groups to receive LoRA, e.g. [interactions, products]
+
+
+# Independent of wrapper.backend (e3nn, cuEq, OEQ). Null device and deployment
+# settings default to cuda/true on Torch and cpu/false on the JAX preset.
+training_backend: torch
+jax:
+  dtype: float32
+  buckets: []
+  resume: null

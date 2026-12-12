@@ -6,11 +6,9 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-import hydra
 from omegaconf import DictConfig, OmegaConf
 
 from .common import (
-    CONFIGS_PATH,
     argcomplete,
     configure_cli_logger,
     ensure_resolvers,
@@ -19,22 +17,26 @@ from .common import (
     prepare_run_path,
 )
 from .deploy import deploy
+from .hydra_entrypoints import evaluate
+from ..config_utils import command_config
 
 
-@hydra.main(config_path=CONFIGS_PATH, config_name="evaluate", version_base=None)
-def evaluate(config: DictConfig):
+def run_evaluate_config(config: DictConfig):
     prepare_cli_environment()
     ensure_resolvers()
+    config = command_config(config, "evaluate")
+    if config.get("training_backend") == "jax":
+        from ..backends.jax import runner
+
+        runner.validate_config(config, evaluate=True)
+        return runner.evaluate(config)
+
     import torch
     from hydra.utils import instantiate
 
-    from ..config_utils import prune_config_targets, read_user_config
     from ..model import EnsembleModel
     from ..utils import load_models
 
-    if config.cfg is not None:
-        config = read_user_config(config.cfg, config_path="configs", config_name="evaluate")
-    prune_config_targets(config, logger=log)
     if config.model_path is None or config.datapath is None:
         raise RuntimeError("Both model_path and datapath are required for evaluation.")
     prepare_run_path(config.run_path)
@@ -81,7 +83,7 @@ def evaluate_main(argv: Optional[List[str]] = None):
 
     def _is_hydra_args(args: List[str]) -> bool:
         argparse_flags = {
-            "-d", "--data", "-m", "--model", "--device", "--out", "--no-plot",
+            "--training-backend", "-d", "--data", "-m", "--model", "--device", "--out", "--no-plot",
             "--save-data", "--batch-size", "--num-workers", "--pin-memory",
             "--benchmark", "--benchmark-warmup-batches",
         }
@@ -122,7 +124,8 @@ def evaluate_main(argv: Optional[List[str]] = None):
         parser.add_argument("model", nargs="?", help="Model checkpoint/run directory; optional if --model is set")
         parser.add_argument("-d", "--data", dest="datapath", nargs="+", help="Dataset path(s)")
         parser.add_argument("-m", "--model", dest="model_path", nargs="+", help="Model checkpoint or run directory path(s)")
-        parser.add_argument("--device", type=str, default="cuda", help="Device for evaluation (default: cuda)")
+        parser.add_argument("--training-backend", choices=["torch", "jax"], default="torch")
+        parser.add_argument("--device", type=str, default=None, help="Device for evaluation (default: cuda)")
         parser.add_argument("--out", type=str, default="evaluate", help="Base output directory (default: ./evaluate)")
         parser.add_argument("--no-plot", action="store_true", help="Disable plotting")
         parser.add_argument("--save-data", action="store_true", help="Save raw predictions/targets to results.npz")
@@ -142,14 +145,27 @@ def evaluate_main(argv: Optional[List[str]] = None):
     args = _parse_args(argv)
 
     ensure_resolvers()
-    from ..model import EnsembleModel
-    from ..evaluate import Evaluator
-    from ..utils import load_models
 
     datapath = args.datapath or args.dataset
     model_path = args.model_path or args.model
     if datapath is None or model_path is None:
         raise RuntimeError("Both dataset and model are required for evaluation.")
+
+    if args.training_backend == "jax":
+        from ..config_utils import read_user_config
+
+        cfg = read_user_config({
+            "training_backend": "jax", "device": args.device, "run_path": args.out,
+            "datapath": datapath, "model_path": model_path,
+            "evaluator": {"batch_size": args.batch_size, "save_data": args.save_data,
+                          "benchmark": args.benchmark, "plot_figure": False},
+        }, config_name="evaluate")
+        run_evaluate_config(cfg)
+        return
+
+    from ..model import EnsembleModel
+    from ..evaluate import Evaluator
+    from ..utils import load_models
 
     out_base = Path(args.out)
     out_base.mkdir(parents=True, exist_ok=True)
@@ -161,7 +177,7 @@ def evaluate_main(argv: Optional[List[str]] = None):
     )
     log.info("Evaluating datapath=%s", datapath)
     log.info("Evaluating model_path=%s", model_path)
-    device = _normalize_device(args.device) or args.device
+    device = _normalize_device(args.device or "cuda")
 
     models = load_models(model_path, device=device)
     model = EnsembleModel(models) if len(models) > 1 else models[0]

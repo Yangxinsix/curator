@@ -1,30 +1,31 @@
 import torch
-import json
 from ._torch_compat import ensure_torch_safe_globals
 
 ensure_torch_safe_globals()
 
 from e3nn.util.jit import script
 from omegaconf import open_dict, OmegaConf, DictConfig, ListConfig
-from hydra import compose, initialize, initialize_config_dir
-import hydra
-from hydra.utils import instantiate, get_class
-import inspect
+from hydra.utils import instantiate
 from collections import abc
 import logging
 import re
-from ase import units
-from pathlib import Path, PosixPath
+from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union, Dict, Literal
 import numpy as np
 
 from curator.data import properties
-def write_json(path: Union[str, Path], payload: Any, indent: int = 2) -> Path:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as handle:
-        json.dump(payload, handle, indent=indent)
-    return path
+from .commands.common import log_logo
+from .config_utils import (
+    _camel_to_snake, _dictify_field, _dictify_sequence_nodes, _infer_sequence_key,
+    _listify_config_field, ensure_dict, escape_all, escape_special_characters,
+    get_all_pairs, normalize_config_sequences, prune_config_targets, read_user_config,
+    register_resolvers,
+)
+from .core.artifacts import (
+    as_dict, as_list, ensure_dir, error_result, module_available, normalize_model_paths,
+    normalize_string_list, path_status, read_json, safe_label, single_or_list, to_jsonable,
+    utc_now, write_json, write_text,
+)
 
 
 def save_npz(path: Union[str, Path], **payload: Any) -> Path:
@@ -32,12 +33,6 @@ def save_npz(path: Union[str, Path], **payload: Any) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **payload)
     return path
-
-def register_resolvers():
-    OmegaConf.register_new_resolver("multiply", lambda x, y: x * y, replace=True)
-    OmegaConf.register_new_resolver("divide", lambda x, y: x / y, replace=True)
-    OmegaConf.register_new_resolver("multiply_fs", lambda x: x * units.fs, replace=True)
-    OmegaConf.register_new_resolver("divide_by_fs", lambda x: x / units.fs, replace=True)
 
 def split_list(lst, chunk_or_num, by_chunk_size=False):
     if by_chunk_size:
@@ -65,18 +60,6 @@ def _copy_config(config_like: Optional[Union[DictConfig, dict]]) -> Optional[Dic
     if isinstance(config_like, dict):
         return OmegaConf.create(config_like)
     return None
-
-
-def _listify_config_field(config: Optional[DictConfig], field: str) -> None:
-    if config is None or field not in config:
-        return
-    value = config[field]
-    if isinstance(value, DictConfig):
-        config[field] = [value[k] for k in value.keys()]
-    elif isinstance(value, dict):
-        config[field] = list(value.values())
-    elif isinstance(value, ListConfig):
-        config[field] = list(value)
 
 
 def load_trained_model(
@@ -295,35 +278,6 @@ def load_models(
     
     return models
 
-def ensure_dict(value: Any, prefix: str = "item"):
-    """Convert list-style Hydra nodes to dictionaries."""
-
-    if isinstance(value, DictConfig):
-        return value
-    if isinstance(value, (ListConfig, list)):
-        items = {}
-        for idx, entry in enumerate(value):
-            key = _infer_sequence_key(entry, idx, prefix)
-            if key in items:
-                key = f"{key}_{idx}"
-            items[key] = entry
-        return OmegaConf.create(items)
-    return value
-
-def _camel_to_snake(name: str) -> str:
-    import re
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
-
-def _infer_sequence_key(entry: Any, idx: int, prefix: str) -> str:
-    if isinstance(entry, (DictConfig, dict)):
-        name = entry.get("name")
-        if isinstance(name, str) and name:
-            return name
-        target = entry.get("_target_")
-        if isinstance(target, str) and target:
-            return _camel_to_snake(target.split(".")[-1])
-    return f"{prefix}_{idx}"
-
 def find_best_model(run_path: Union[str, Path]) -> Tuple[Path, Optional[float]]:
     """Return an existing file path directly or the best ckpt path under a run directory."""
 
@@ -367,149 +321,6 @@ class CustomFormatter(logging.Formatter):
         return formatter.format(record)
 
 _LOGO_LOGGED = False
-
-
-def log_logo(logger: Optional[logging.Logger] = None) -> None:
-    global _LOGO_LOGGED
-    if _LOGO_LOGGED:
-        return
-    _LOGO_LOGGED = True
-    log = logger or logging.getLogger("curator")
-    logo = [
-        """
-            █████████  █████  █████ ███████████     █████████   ███████████    ███████    ███████████  
-           ███░░░░░███░░███  ░░███ ░░███░░░░░███   ███░░░░░███ ░█░░░███░░░█  ███░░░░░███ ░░███░░░░░███ 
-          ███     ░░░  ░███   ░███  ░███    ░███  ░███    ░███ ░   ░███  ░  ███     ░░███ ░███    ░███ 
-         ░███          ░███   ░███  ░██████████   ░███████████     ░███    ░███      ░███ ░██████████  
-         ░███          ░███   ░███  ░███░░░░░███  ░███░░░░░███     ░███    ░███      ░███ ░███░░░░░███ 
-         ░░███     ███ ░███   ░███  ░███    ░███  ░███    ░███     ░███    ░░███     ███  ░███    ░███ 
-          ░░█████████  ░░████████   █████   █████ █████   █████    █████    ░░░███████░   █████   █████
-           ░░░░░░░░░    ░░░░░░░░   ░░░░░   ░░░░░ ░░░░░   ░░░░░    ░░░░░       ░░░░░░░    ░░░░░   ░░░░░
-
-                           Active learning for machine learning interatomic potentials
-        """,
-    ]
-    display_lines = [line.replace("\\\\", "\\") for line in logo]
-    width = max(max(len(line) for line in display_lines), 80)
-    for line in display_lines:
-        log.info(line.center(width))
-
-# Auxiliary function for parsing config file 
-def get_all_pairs(d, keys=()):
-    if isinstance(d, abc.Mapping):
-         for k in d:
-            for rv in get_all_pairs(d[k], keys + (k, )):
-                yield rv
-    else:
-        yield (keys, d)
-
-def _dictify_field(
-    container: Optional[DictConfig],
-    key: str,
-    prefix: str,
-    path: str,
-    converted: set,
-) -> None:
-    if container is None or key not in container or container[key] is None:
-        return
-
-    new_value = ensure_dict(container[key], prefix)
-    if new_value is container[key]:
-        return
-
-    if isinstance(container, DictConfig):
-        with open_dict(container):
-            container[key] = new_value
-    else:
-        container[key] = new_value
-
-    converted.add(path)
-
-
-def _dictify_sequence_nodes(config: Optional[DictConfig]) -> set:
-    converted = set()
-    if config is None:
-        return converted
-
-    if "trainer" in config:
-        _dictify_field(config.trainer, "callbacks", "callback", "trainer.callbacks", converted)
-
-    if "model" in config:
-        _dictify_field(config.model, "input_modules", "input_module", "model.input_modules", converted)
-        _dictify_field(config.model, "output_modules", "output_module", "model.output_modules", converted)
-
-    if "task" in config:
-        _dictify_field(config.task, "outputs", "output", "task.outputs", converted)
-
-    if "simulator" in config:
-        _dictify_field(config.simulator, "callbacks", "callback", "simulator.callbacks", converted)
-
-    return converted
-
-def normalize_config_sequences(config: Optional[DictConfig]) -> None:
-    """Convert configurable sequence fields to list form for easier consumption."""
-    if config is None:
-        return
-
-    if "trainer" in config:
-        _listify_config_field(config.trainer, "callbacks")
-
-    if "model" in config:
-        _listify_config_field(config.model, "input_modules")
-        _listify_config_field(config.model, "output_modules")
-
-    if "task" in config:
-        _listify_config_field(config.task, "outputs")
-
-    if "simulator" in config:
-        _listify_config_field(config.simulator, "callbacks")
-
-
-def prune_config_targets(config: Optional[DictConfig], logger: Optional[logging.Logger] = None) -> None:
-    """
-    Remove keys from config nodes that specify a _target_ but include arguments
-    not accepted by the target's signature (unless it has **kwargs).
-    Helps prevent stale parameters from other defaults (e.g., switching models/engines).
-    """
-    if config is None:
-        return
-
-    log = logger or logging.getLogger("curator")
-    special_keys = {"_target_", "_partial_", "_recursive_", "_convert_"}
-
-    def _prune(node: DictConfig, path: str = ""):
-        if not isinstance(node, DictConfig):
-            return
-
-        target = node.get("_target_")
-        if target:
-            try:
-                obj = get_class(str(target))
-            except Exception:
-                obj = None
-
-            if obj is not None:
-                sig = inspect.signature(obj.__init__ if inspect.isclass(obj) else obj)
-                params = sig.parameters
-                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    allowed = None
-                else:
-                    allowed = {name for name in params if name != "self"}
-
-                if allowed is not None:
-                    allowed.update(special_keys)
-                    unknown = [k for k in node.keys() if k not in allowed]
-                    if unknown:
-                        with open_dict(node):
-                            for k in unknown:
-                                del node[k]
-                        log.debug(f"Pruned keys {unknown} from config node '{path or '<root>'}' for target {target}")
-
-        for k, v in node.items():
-            if isinstance(v, DictConfig):
-                _prune(v, f"{path}.{k}" if path else k)
-
-    _prune(config)
 
 
 def update_config_from_datamodule(
@@ -714,113 +525,6 @@ def update_config_from_datamodule(
             (logger or logging.getLogger(__name__)).info("%s", summary)
 
 # Ugly workaround for specifying config files outside of the package
-def read_user_config(
-    cfg: Union[DictConfig, PosixPath, str, None]=None,
-    config_path="configs",
-    config_name="train.yaml",
-    overrides: Optional[Union[str, List[str]]] = None,
-):
-    # load cfg
-    if isinstance(cfg, DictConfig):
-        user_cfg = cfg.copy()
-    elif isinstance(cfg, (PosixPath, str)):
-        user_cfg = OmegaConf.load(cfg)
-    else:
-        user_cfg = OmegaConf.create()
-
-    converted_fields = set()
-    if isinstance(user_cfg, DictConfig):
-        converted_fields = _dictify_sequence_nodes(user_cfg)
-
-    config_path_obj = Path(config_path)
-    use_config_dir = config_path_obj.is_absolute()
-    if not use_config_dir:
-        pkg_base = Path(__file__).resolve().parent
-        candidate = (pkg_base / config_path_obj).resolve()
-        if candidate.exists():
-            config_path_obj = candidate
-            use_config_dir = True
-        else:
-            candidate = (Path.cwd() / config_path_obj).resolve()
-            if candidate.exists():
-                config_path_obj = candidate
-                use_config_dir = True
-    config_path = str(config_path_obj)
-
-    override_list = []
-    if "defaults" in user_cfg:
-        default_list = user_cfg.pop("defaults")
-        for d in default_list:
-            if isinstance(d, (dict, DictConfig)):
-                for k, v in d.items():
-                    override_list.append(f"{k}={v}")
-    
-    for path in sorted(converted_fields):
-        override_list.append(f"~{path}")
-
-    deferred_updates = []
-    for k, v in get_all_pairs(user_cfg):
-        key = ".".join(k)
-        if isinstance(v, (DictConfig, ListConfig, dict, list)):
-            deferred_updates.append((key, v))
-            continue
-        # process value
-        value = str(escape_all(v)).replace("'", "")
-        if value == 'None':
-            value = 'null'
-        override_list.append(f'++{key}={value}')
-    
-    # command line overrides
-    try:
-        cli_overrides = hydra.core.hydra_config.HydraConfig.get().overrides.task
-    except:
-        cli_overrides = []
-    finally:
-        override_list.extend(cli_overrides)
-
-    if overrides is not None:
-        if isinstance(overrides, str):
-            overrides = [overrides]
-        override_list.extend(overrides)
-
-    # reload hyperparameters         
-    hydra.core.global_hydra.GlobalHydra.instance().clear()
-    if use_config_dir:
-        context = initialize_config_dir(version_base=None, config_dir=config_path)
-    else:
-        context = initialize(version_base=None, config_path=config_path)
-    with context:
-        composed_cfg = compose(config_name=config_name, overrides=override_list)
-
-    # Allow write access to unknown fields
-    OmegaConf.set_struct(composed_cfg, False)
-
-    for key, value in deferred_updates:
-        OmegaConf.update(composed_cfg, key, value, merge=True)
-
-    normalize_config_sequences(composed_cfg)
-    prune_config_targets(composed_cfg)
-        
-    return composed_cfg
-
-def escape_special_characters(value: str) -> str:
-    special_characters = r"\()[]{}:=,&"
-    for char in special_characters:
-        if char in value:
-            value = f'"{value}"'
-            break
-    return value
-
-def escape_all(data):
-    if isinstance(data, str):
-        return escape_special_characters(data)
-    elif isinstance(data, (dict, DictConfig)):
-        return {k: escape_all(v) for k, v in data.items()}
-    elif isinstance(data, (list, ListConfig)):
-        return [escape_all(item) for item in data]
-    else:
-        return data
-
 def _broadcast(src: torch.Tensor, other: torch.Tensor, dim: int) -> torch.Tensor:
     if dim < 0:
         dim = other.dim() + dim

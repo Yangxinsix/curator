@@ -24,3 +24,18 @@ heads: [energy]                                      # shared default main reado
 rescale_shift_heads: []                               # shared extra properties handled by the rescale/shift module
 transforms: []                                        # optional transforms applied to each domain dataset
 domain_weights: {}                                    # optional train-loss weights per domain, e.g. replay: 0.25
+
+# Opt-in reproducible splits, cache, and variable-cost batches
+split_file: null
+split_seed: null
+cache_dir: null
+cache_topology: false
+max_neighbors: null
+bucket_width: null
+bucket_by_pbc: false
+bucket_seed: 0
+max_atoms_per_batch: null
+max_edges_per_batch: null
+micro_padding: null
+prefetch_factor: null
+persistent_workers: false

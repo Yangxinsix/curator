@@ -2,10 +2,10 @@ import logging
 import os
 import socket
 
-import hydra
 from omegaconf import DictConfig, OmegaConf
 
-from .common import CONFIGS_PATH, configure_cli_logger, ensure_resolvers, log, log_logo, prepare_cli_environment, prepare_run_path
+from .hydra_entrypoints import select
+from .common import configure_cli_logger, ensure_resolvers, log, log_logo, prepare_cli_environment, prepare_run_path
 
 
 def _legacy_variance_normalization(config: DictConfig) -> bool:
@@ -23,8 +23,7 @@ def _legacy_variance_normalization(config: DictConfig) -> bool:
     )
 
 
-@hydra.main(config_path=CONFIGS_PATH, config_name="select", version_base=None)
-def select(config: DictConfig):
+def run_select_config(config: DictConfig):
     prepare_cli_environment()
     ensure_resolvers()
     from hydra.utils import instantiate

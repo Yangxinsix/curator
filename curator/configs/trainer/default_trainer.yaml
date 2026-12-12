@@ -11,6 +11,7 @@ _target_: pytorch_lightning.Trainer                                 # Lightning 
 devices: 1                                                          # number of devices to use
 
 default_root_dir: ${run_path}                                       # base directory for logs/checkpoints
+max_steps: -1
 min_epochs: null                                                    # minimum training epochs
 max_epochs: 1000                                                    # maximum training epochs
 
