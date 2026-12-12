@@ -297,30 +297,61 @@ def load_models(
     
     return models
 
-def find_best_model(run_path: Union[str, Path]) -> Tuple[Path, Optional[float]]:
-    """Return an existing file path directly or the best ckpt path under a run directory."""
-
+def find_best_model(run_path: Union[str, Path]) -> Optional[Tuple[Path, Optional[float]]]:
+    """Select a Torch checkpoint and its monitored score, if known."""
     run_path = Path(run_path)
     if run_path.is_file():
         return run_path, None
 
-    cands = list(run_path.glob("best_model_*.ckpt"))
-    if cands:
-        best_p, best_v = None, float('inf')
-        for p in cands:
-            try:
-                v = float(str(p).split('=')[-1].rstrip('.ckpt'))
-            except Exception:
+    directory = run_path.absolute()
+    run = directory.parent if directory.name == "model_path" else directory
+    root = directory.resolve()
+
+    def is_checkpoint(path):
+        # A copied run may still name an existing checkpoint in its old location.
+        try:
+            return path.suffix == ".ckpt" and path.resolve().is_relative_to(root) and path.is_file()
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    try:
+        manifest = as_dict(read_json(run / "manifest.json"))
+        training = as_dict(manifest.get("training"))
+        source = as_dict(training.get("artifacts")).get("best_checkpoint")
+        schema = training.get("schema")
+        if (
+            manifest.get("backend", "torch") == "torch"
+            and type(schema) is int and schema == 1
+            and isinstance(source, str) and is_checkpoint(run / source)
+        ):
+            monitor = training.get("monitor")
+            best = monitor.get("best") if isinstance(monitor, dict) else None
+            score = float(best) if type(best) in (float, int) else None
+            return run / source, score if score is not None and np.isfinite(score) else None
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        # Older runs may have no manifest or an incomplete training record.
+        pass
+
+    # Keep the legacy preference for files directly in the supplied directory.
+    folders = [run_path] if directory != run else [run_path, run_path / "model_path"]
+    for folder in folders:
+        checkpoints = [p for p in folder.glob("*.ckpt") if is_checkpoint(p)]
+        best_path, best_score = None, float("inf")
+        for path in checkpoints:
+            if not path.name.startswith("best_model_"):
                 continue
-            if v < best_v:
-                best_v, best_p = v, p
-        if best_p is not None:
-            return best_p, best_v
-    
-    # return newest .ckpt if no best_model_*.ckpt is there
-    all_ckpts = sorted(run_path.glob("*.ckpt"), key=lambda x: x.stat().st_mtime, reverse=True)
-    if all_ckpts:
-        return all_ckpts[0], None
+            try:
+                score = float(path.stem.rsplit("=", 1)[-1])
+            except ValueError:
+                continue
+            if score < best_score:
+                best_path, best_score = path, score
+        if best_path is not None:
+            return best_path, best_score
+        if checkpoints:
+            return max(checkpoints, key=lambda p: p.stat().st_mtime), None
+    return None
+
 
 class CustomFormatter(logging.Formatter):
     format = "%(asctime)s: %(message)s"
