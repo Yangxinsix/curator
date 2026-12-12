@@ -17,7 +17,7 @@ from ._neighborlist import (
 from .dataset import AseDataset, NumpyDataset, cat_tensors, collate_atomsdata
 from .atoms_data import AtomsData
 from .collate_atoms_data import collate_atoms_data
-from .datamodule import AtomsDataModule, DataContext
+from curator.core.statistics import DataContext
 from ._type_mapper import TypeMapper
 from ._transform import Transform, UnitTransform
 from .utils import read_trajectory, index_trajectory
@@ -76,3 +76,15 @@ __all__ = [
     "BatchedCellList",
     "index_trajectory",
 ]
+
+
+def __getattr__(name):
+    if name == "AtomsDataModule":
+        from .datamodule import AtomsDataModule
+
+        return AtomsDataModule
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__))

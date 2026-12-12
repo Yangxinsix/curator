@@ -3,13 +3,15 @@ import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, Union
 
 import torch
-from pytorch_lightning import LightningDataModule
 from torch import nn
 
 from curator.data import properties
+
+if TYPE_CHECKING:
+    from pytorch_lightning import LightningDataModule
 
 
 @dataclass
@@ -224,7 +226,7 @@ class NeuralNetworkPotential(nn.Module):
 
         return self.extract_outputs(data)
 
-    def initialize_modules(self, datamodule: LightningDataModule) -> None:
+    def initialize_modules(self, datamodule: "LightningDataModule") -> None:
         for module in self.modules():
             if hasattr(module, "setup_from_datamodule"):
                 module.setup_from_datamodule(datamodule)

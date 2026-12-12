@@ -6,12 +6,12 @@ import os
 import sys
 import time
 from contextlib import contextmanager
-from typing import Dict, Optional, List, Union
+from typing import Dict, Optional, List
 import numpy as np
 from curator.data import properties
 from curator.data._uncertainty import collect_uncertainty_outputs
 from curator.layer import GradientOutput, GlobalRescaleShift, PairwiseDistance
-from curator.model.base import NeuralNetworkPotential, LitNNP
+from curator.model.base import NeuralNetworkPotential
 from curator.model.ensemble import EnsembleModel
 from curator.model.painn import Painn
 
@@ -89,13 +89,18 @@ class LAMMPS_MLIAP(MLIAPUnified):
     """CURATOR integration for LAMMPS using the MLIAP interface."""
     def __init__(
             self, 
-            model: Union[NeuralNetworkPotential, LitNNP],
+            model: torch.nn.Module,
             element_types: Optional[List[str]] = None,
             head: Optional[int] = None,
             **kwargs,
         ):
         super().__init__()
-        base_model = model.model if isinstance(model, LitNNP) else model
+        base_model = model
+        if not isinstance(model, (NeuralNetworkPotential, EnsembleModel)):
+            from curator.model.lit_module import LitNNP
+
+            if isinstance(model, LitNNP):
+                base_model = model.model
         reference_model = base_model.models[0] if isinstance(base_model, EnsembleModel) else base_model
         self.config = CURATORLammpsConfig()
         self.element_types = element_types or reference_model.representation.species

@@ -13,7 +13,7 @@ from .nequip import Nequip
 from .mace import MACE
 
 # Potentials and training
-from .base import NeuralNetworkPotential, LitNNP
+from .base import NeuralNetworkPotential
 from .ensemble import EnsembleModel
 
 # Domain selection and data alignment
@@ -44,3 +44,18 @@ from .adapter import (
 
 # Register historical class names after loading their implementations.
 from . import compat
+
+# Preserve the historical wildcard export while keeping inference imports light.
+__all__ = [name for name in globals() if not name.startswith("_")] + ["LitNNP"]
+
+
+def __getattr__(name):
+    if name == "LitNNP":
+        from .lit_module import LitNNP
+
+        return LitNNP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__))

@@ -2,7 +2,7 @@ from typing import Optional, Dict, Union, List, Any, Tuple
 import torch
 from torch import nn
 from curator.data import properties
-from curator.data.datamodule import DataContext
+from curator.core.statistics import DataContext
 from curator.data.properties import HeadConfig, HEAD_PRESETS, resolve_heads, normalize_head_flag
 
 try:
