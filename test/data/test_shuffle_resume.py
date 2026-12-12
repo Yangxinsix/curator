@@ -54,8 +54,8 @@ def test_uninterrupted_order_matches_torch_and_distributed_loader_is_unchanged(p
     assert order(single.train_dataloader()) == order(stock)
 
 
-@pytest.mark.parametrize("multi", [False, True])
-def test_resume_keeps_each_shuffle_and_short_domain_cycle(tmp_path, path, multi):
+@pytest.mark.parametrize("multi,save_on_epoch_end", [(False, True), (True, True), (True, False)])
+def test_resume_keeps_each_shuffle_and_short_domain_cycle(tmp_path, path, multi, save_on_epoch_end):
     class Probe(pl.LightningModule):
         def __init__(self):
             super().__init__()
@@ -66,6 +66,9 @@ def test_resume_keeps_each_shuffle_and_short_domain_cycle(tmp_path, path, multi)
             parts = list(batch.values()) if multi else [batch]
             self.seen.append(([p["meta"] for p in parts], torch.rand(()).item()))
             return (self.weight - sum(p["energy"].mean() for p in parts)).square()
+
+        def validation_step(self, batch, batch_idx, dataloader_idx=0):
+            return batch["energy"].mean()
 
         def configure_optimizers(self):
             return torch.optim.Adam(self.parameters(), lr=.01)
@@ -78,13 +81,13 @@ def test_resume_keeps_each_shuffle_and_short_domain_cycle(tmp_path, path, multi)
                 filename="step-{step}", auto_insert_metric_name=False,
             ),
             pl.callbacks.ModelCheckpoint(
-                dirpath=tmp_path, every_n_epochs=1, save_top_k=-1,
+                dirpath=tmp_path, every_n_epochs=1, save_top_k=-1, save_on_train_epoch_end=save_on_epoch_end,
                 filename="epoch-{epoch}", auto_insert_metric_name=False,
             ),
         ]
         trainer = pl.Trainer(
             default_root_dir=tmp_path, accelerator="cpu", devices=1, max_epochs=2,
-            enable_progress_bar=False, enable_model_summary=False, logger=False, limit_val_batches=0,
+            enable_progress_bar=False, enable_model_summary=False, logger=False, num_sanity_val_steps=1,
             enable_checkpointing=checkpoint is None, callbacks=callbacks if checkpoint is None else [],
         )
         model = Probe()

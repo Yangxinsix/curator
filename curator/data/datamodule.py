@@ -398,6 +398,7 @@ class AtomsDataModule(pl.LightningDataModule):
             self._pending_loader_state = None
             torch.set_rng_state(state["rng"].cpu())
             self._train_dataloader.load_state_dict(state["loader"])
+            self._train_dataloader.finish_validation = state.get("finish_validation", False)
             if state["validation_workers"] is not None:
                 validation = self.val_dataloader()
                 if isinstance(validation, WorkerSeedLoader):
@@ -441,6 +442,7 @@ class AtomsDataModule(pl.LightningDataModule):
         if isinstance(self._train_dataloader, ReplayLoader):
             return dict(train_idx=self.train_idx, rng=torch.get_rng_state(),
                         loader=self._train_dataloader.state_dict(),
+                        finish_validation=self.trainer.validating and self._train_dataloader.progress.is_last_batch,
                         validation_workers=getattr(self._val_dataloader, "worker_start", None))
         if not self.uses_bucket_sampler or self._train_dataloader is None:
             return {}

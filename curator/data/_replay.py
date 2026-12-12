@@ -60,6 +60,18 @@ class ReplayLoader(WorkerSeedLoader):
         super().__init__(dataset, sampler=_ReplaySampler(source(dataset)), **options)
         self.progress = progress
 
+    finish_validation = False
+
+    def __iter__(self):
+        if self.finish_validation:
+            # A checkpoint from the final validation precedes the epoch-end
+            # hook. Lightning opens an iterator to finish that epoch, then a
+            # second one to train. Ignore seed draws and prefetch in the first.
+            self.finish_validation = False
+            with torch.random.fork_rng(devices=[]):
+                return super().__iter__()
+        return super().__iter__()
+
     def state_dict(self):
         # Lightning can construct the next iterator before incrementing its
         # epoch counter, particularly on full-epoch checkpoints.
