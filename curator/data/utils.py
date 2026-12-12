@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader, Dataset
 import math
 import contextlib
 import numpy as np
-from ase.io import read
+from ase.io import iread, read
 from ase.data import atomic_numbers
 from ._data_reader import Trajectory, CombinedTrajectoryReader
 from ase import Atoms
@@ -18,6 +18,7 @@ import os
 import tarfile
 import zipfile
 import shutil
+import tempfile
 import gzip
 import bz2
 import lzma
@@ -96,49 +97,55 @@ def read_trajectory(ase_db, *args, **kwargs):
         db = _read_trajectory_path(ase_db, *args, **kwargs)
     elif isinstance(ase_db, (list, ListConfig)):
         if all(isinstance(item, Atoms) for item in ase_db):
-            db = ase_db
-        elif all(isinstance(item, (str, PosixPath)) for item in ase_db):
-            readers = []
-            atoms_list: List[Atoms] = []
-            for item in ase_db:
-                item = str(item)
-                base, _ = _split_slice_spec(item)
-                if os.path.getsize(base) == 0:
-                    continue
-                entry = _read_trajectory_path(item, *args, **kwargs)
-                if isinstance(entry, (TrajectoryReader, SlicedTrajectory)):
-                    readers.append(entry)
-                else:
-                    atoms_list.extend(entry)
-            if readers and not atoms_list:
-                if len(readers) == 1:
-                    db = readers[0]
-                else:
-                    db = CombinedTrajectoryReader.from_readers(readers)
+            return ase_db
+        parts = []
+        for item in ase_db:
+            if isinstance(item, Atoms):
+                parts.append([item])
+            elif isinstance(item, (str, os.PathLike)):
+                base, _ = _split_slice_spec(os.fspath(item))
+                if os.path.getsize(base):
+                    parts.append(_read_trajectory_path(os.fspath(item), *args, **kwargs))
             else:
-                for reader in readers:
-                    atoms_list.extend(list(reader))
-                db = atoms_list
-        else:
-            db = []
-            for item in ase_db:
-                if isinstance(item, (str, PosixPath)):
-                    item = str(item)
-                    base, _ = _split_slice_spec(item)
-                    if os.path.getsize(base):
-                        entry = _read_trajectory_path(item, *args, **kwargs)
-                        if isinstance(entry, (TrajectoryReader, SlicedTrajectory)):
-                            db.extend(list(entry))
-                        else:
-                            db.extend(entry)
-                elif isinstance(item, Atoms):
-                    db.append(item)
+                raise TypeError(f"Unsupported trajectory entry: {type(item)}")
+        if len(parts) == 1:
+            return parts[0]
+        if all(isinstance(part, list) for part in parts):
+            return [atom for part in parts for atom in part]
+        return CombinedTrajectoryReader.from_readers(parts)
     elif isinstance(ase_db, TrajectoryReader):
         db = ase_db
     elif isinstance(ase_db, SlicedTrajectory):
         db = ase_db
+    else:
+        raise TypeError(f"Unsupported trajectory source: {type(ase_db)}")
 
     return db
+
+
+def index_trajectory(source, destination, *, format=None) -> int:
+    """Stream an ASE-readable file once into a new indexed .traj file.
+
+    Reuse the result with read_trajectory or AseDataset, including lists of
+    shards and @start:stop:step slices. Existing files are never replaced.
+    """
+    path = Path(destination)
+    if path.suffix != ".traj":
+        raise ValueError("An indexed trajectory must have a .traj suffix")
+    if path.exists():
+        raise FileExistsError(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temporary = os.path.join(directory, "frames.traj")
+        with Trajectory(temporary, "w") as writer:
+            for atoms in iread(source, index=":", format=format, parallel=False):
+                writer.write(atoms)
+                count += 1
+        if not count:
+            raise ValueError(f"No frames read from {source}")
+        os.link(temporary, path)
+    return count
 
 
 def iter_atoms(

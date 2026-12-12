@@ -1,5 +1,9 @@
+from bisect import bisect_right
+from itertools import accumulate
+import operator
+import os
+
 import torch
-import numpy as np
 from typing import Dict, Optional, List
 from ase import Atoms
 from ase.parallel import world
@@ -12,7 +16,6 @@ from . import properties
 from ._neighborlist import NeighborListTransform, NativeNeighborList
 from ._transform import Transform
 import warnings
-import sys
 import abc
 
 try:
@@ -29,35 +32,73 @@ def Trajectory(filenames, mode='r', atoms=None, properties=None, master=None, co
         elif isinstance(filenames, str):
             return CombinedTrajectoryWriter(filenames, mode, atoms, properties, master=master, comm=comm)
 
+class _WorkerTrajectoryReader(TrajectoryReader):
+    """ASE random reads seek a shared file offset. Reopen after fork or spawn."""
+
+    def __init__(self, filename):
+        super().__init__(os.path.abspath(filename))
+        self._pid = os.getpid()
+
+    def __getitem__(self, i):
+        if os.getpid() != self._pid:
+            self.close()
+            super().__init__(self.filename)
+            self._pid = os.getpid()
+        return super().__getitem__(i)
+
+    def __reduce__(self):
+        return type(self), (self.filename,)
+
+
+def worker_reader(reader):
+    """Give externally supplied ASE file readers the same worker semantics."""
+    if isinstance(reader, SlicedTrajectory):
+        source = worker_reader(reader.trajectory)
+        if source is not reader.trajectory:
+            result = SlicedTrajectory(source, slice(None))
+            result.map = reader.map
+            return result
+    if type(reader) is TrajectoryReader and isinstance(reader.filename, (str, os.PathLike)):
+        return _WorkerTrajectoryReader(reader.filename)
+    return reader
+
+
 class CombinedTrajectoryReader(TrajectoryReader):
+    """Random access by cumulative frame counts, including sliced input files."""
+
     def __init__(self, filenames):
-        if isinstance(filenames, str):
+        if isinstance(filenames, (str, os.PathLike)):
             filenames = [filenames]
-        self.readers = [TrajectoryReader(filename) for filename in filenames]
+        self._set_readers([_WorkerTrajectoryReader(filename) for filename in filenames])
+
+    def _set_readers(self, readers):
+        self.readers = readers
+        self._ends = list(accumulate(map(len, self.readers)))
 
     @classmethod
     def from_readers(cls, readers):
         instance = cls([])
-        instance.readers = readers
+        instance._set_readers([worker_reader(reader) for reader in readers])
         return instance
 
     def __len__(self):
-        return sum(len(reader) for reader in self.readers)
+        return self._ends[-1] if self._ends else 0
 
     def __getitem__(self, i):
         if isinstance(i, slice):
             return SlicedTrajectory(self, i)
-        
-        for reader in self.readers:
-            if i < len(reader):
-                return reader[i]
-            i -= len(reader)
-        raise IndexError("Index out of range")
+        i = operator.index(i)
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError("Index out of range")
+        file_index = bisect_right(self._ends, i)
+        start = self._ends[file_index - 1] if file_index else 0
+        return self.readers[file_index][i - start]
 
     def __iter__(self):
         for reader in self.readers:
-            for item in reader:
-                yield item
+            yield from reader
 
     def __add__(self, other):
         if isinstance(other, CombinedTrajectoryReader):
@@ -70,7 +111,10 @@ class CombinedTrajectoryReader(TrajectoryReader):
 
     def close(self):
         for reader in self.readers:
-            reader.close()
+            source = getattr(reader, "trajectory", reader)
+            if hasattr(source, "close"):
+                source.close()
+
 
 class CombinedTrajectoryWriter(TrajectoryWriter):
     def __init__(self, filename, mode='w', *args, **kwargs):
@@ -115,7 +159,7 @@ class AseDataReader(DataReader):
         """ 
         self.cutoff = cutoff
         self.compute_neighbor_list = compute_neighbor_list
-        self.transforms = transforms if transforms is not None else []
+        self.transforms = list(transforms) if transforms is not None else []
         self.default_dtype = default_dtype
         if self.compute_neighbor_list:
             assert isinstance(self.cutoff, float), "Cutoff radius must be given when compute the neighbor list"
@@ -130,8 +174,8 @@ class AseDataReader(DataReader):
         
         atoms_data = {
             properties.n_atoms: torch.tensor([n_atoms], dtype=torch.long),
-            properties.Z: torch.tensor(atomic_numbers, dtype=torch.long),
-            properties.positions: torch.tensor(positions, dtype=self.default_dtype),
+            properties.Z: torch.as_tensor(atomic_numbers, dtype=torch.long),
+            properties.positions: torch.as_tensor(positions, dtype=self.default_dtype),
             properties.pbc: torch.tensor(atoms.pbc, dtype=torch.bool).view(1, 3),
             properties.image_idx: torch.zeros((n_atoms,), dtype=torch.long),                 # used for scatter add
         }
@@ -150,7 +194,7 @@ class AseDataReader(DataReader):
             pass
         
         try: 
-            forces = torch.tensor(atoms.get_forces(apply_constraint=False), dtype=self.default_dtype)
+            forces = torch.as_tensor(atoms.get_forces(apply_constraint=False), dtype=self.default_dtype)
             atoms_data[properties.forces] = forces
         except (AttributeError, RuntimeError):
             pass
