@@ -6,6 +6,7 @@ recursive-include scripts *
 
 # Source installs use the same LAMMPS files as interface/sources.json.
 include interface/install_lammps.py interface/build_patch.py interface/sources.json
+include interface/README.md interface/SPACK_INSTALL_LAMMPS_CURATOR*.md interface/spack/README.md
 include interface/patch_lammps.sh interface/spack/rebuild_curator_pytorch_patch.sh
 include interface/cmake/Curator.cmake interface/patches/lammps-kokkos.patch
 include interface/curator_cdesc.cpp interface/curator_cdesc.h interface/curator_cuda.h

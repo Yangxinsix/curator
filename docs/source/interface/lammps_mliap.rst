@@ -1,111 +1,92 @@
-.. _LAMMPS: https://github.com/lammps/lammps
-.. _CUDA: https://developer.nvidia.com/cuda-11-7-0-download-archive
-.. _cuDNN: https://docs.nvidia.com/deeplearning/cudnn/install-guide/index.html
-.. _KOKKOS: https://github.com/kokkos/kokkos
+ML-IAP execution and uncertainty
+================================
 
-Using CURATOR with LAMMPS ML-IAP package
-========================================
-ML-IAP provided an unified interface for message-passing models and can optimize the performance of these models on GPUs.
-It is possible to run large-scale simulations in LAMMPS with this pacakge.
+Use the :doc:`versioned Curator package <lammps>` with
+``--backend mliap`` for a Python model. The interface uses the host
+or GPU buffers supplied by LAMMPS. The embedded interpreter must import
+Curator, PyTorch and ``lammps.mliap`` from the matching LAMMPS build.
 
-Now models trained with CURATOR can be used in LAMMPS through the original GPU package and ML-IAP interface.
+Host and CUDA runs
+------------------
 
-In the following we will focus on the installation and usage of this new ML-IAP interface, which calls the model directly from python and supports cuEquivariance acceleration, multi-GPU simulation, and atomic virials.
+Compile the Curator interface with ``PKG_ML-IAP``, ``PKG_ML-SNAP``,
+``PKG_PYTHON`` and ``MLIAP_ENABLE_PYTHON`` enabled. Use compatible
+Python development headers, NumPy, Cython, PyTorch and LibTorch.
+The installed Python package must match the patched ML-IAP bindings.
+Keep a separate build directory for each combination of Python and Torch.
 
-Install LAMMPS with ML-IAP package
+.. code-block:: bash
+
+   export PYTHONPATH="$LAMMPS_SRC/python:$PWD:$PYTHONPATH"
+   CUDA_VISIBLE_DEVICES="" lmp -in in.lammps
+
+For host MPI, use a single PaiNN, MTP or NEP with no uncertainty and no
+selected head. Check ``runtime.mpi`` in the manifest. Use brick
+communication. Each rank owns the energies of its local atoms, including
+those with no neighbors. Message passing exchanges halo features and
+returns their gradients to their owners. LAMMPS applies the reverse
+force communication.
+
+.. code-block:: bash
+
+   CUDA_VISIBLE_DEVICES="" mpirun -np 2 lmp -in in.lammps
+
+Use one rank on CUDA. Add Kokkos CUDA and a compatible CUDA array bridge
+to the Python environment. Use the same ``model.json`` and element order.
+
+.. code-block:: bash
+
+   lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in in.lammps
+
+The optional ``CURATOR_PAINN_SINGLE_RANK=1`` uses a local owner map
+for eligible single-model PaiNN runs. ``CURATOR_PAINN_FUSED=1`` requests
+fused message passing on supported inputs. Compare the energies, forces
+and pressure of a moving structure with the reference model before
+timing a new workload.
+
+Ensembles and Mahalanobis distance
 ----------------------------------
 
-Requirements
-~~~~~~~~~~~~~
-In addition to standard CURATOR dependencies, you will also need:
-
-
-Preparing the model for ML-IAP
-------------------------------
-ML-IAP uses atomic energies and pair-wise forces to calculate the energy, forces, and virials of a simulation system. 
-Therefore we need to convert the original model to output atomic energies and pair-wise forces. This can be done with the following command.
+Pass multiple compatible Torch checkpoints for an ensemble. Use
+``--uncertainty mahalanobis --dataset reference.traj`` with a single
+checkpoint for Mahalanobis distance. Keep uncertainty runs on one rank.
 
 .. code-block:: bash
 
-    curator-deploy <path_to_model.ckpt> --lammps --elements <element1> <element2>
+   curator-deploy a.ckpt b.ckpt --target lammps --backend mliap \
+     --uncertainty ensemble --element-types Li O P Fe \
+     --target-path runs/lammps-ensemble
 
-The element list must contain all elements that you will use in your lammps simulation.
-By default, the converted model will be deployed to ``lmp_model.pt`` at current directory. You can also specify the path by using ``--target_path <path_to_lmp_model.pt>``.
+Use the packaged pair style from :doc:`lammps` and request only keys
+listed in ``capabilities.scalar_uncertainty`` and
+``capabilities.per_atom_uncertainty``. For example, an ensemble can
+expose the global force standard deviation and its per-atom values.
 
-Using CURATOR with ML-IAP in LAMMPS
------------------------------------
+.. code-block:: text
 
-LAMMPS input file
-~~~~~~~~~~~~~~~~~
-Your LAMMPS input should begin with standard settings:
+   compute fsd all uncertainty force_sd
+   compute fsda all uncertainty/atom force_sd_per_atom
+   thermo_style custom step pe c_fsd
+   dump uq all custom 10 uq.dump id type x y z c_fsda
 
-.. code-block:: bash
+The local Mahalanobis kernels can supply ``maha_dist_per_atom`` in
+addition to ``maha_dist``. Incompatible models and missing keys fail
+explicitly. The Python uncertainty registry is responsible for fitting
+and evaluating these methods.
 
-    units         metal
-    atom_style    atomic
-    atom_modify   map yes
-    newton        on
+Existing raw ML-IAP files
+-------------------------
 
-Then define the ML-IAP pair style with your converted model:
+The older ``curator-deploy --mliap`` output uses the direct ML-IAP syntax.
+This route bypasses the Curator manifest checks. Set ``newton on`` before
+reading the data file, then specify the model and element order.
 
-.. code-block:: bash
+.. code-block:: text
 
-    pair_style      mliap unified lmp_model.pt 0
-    pair_coeff      * * C H O N
+   pair_style mliap unified raw.pt 0
+   pair_coeff * * Li O P Fe
 
-.. note::
-
-    The 0 after the model filename is a required parameter for the unified ML-IAP interface.
-
-The element list after ``pair_coeff * *`` should be ordered as you want them to appear in LAMMPS, and must be a subset of the elements your model was trained on.
-
-Command line inputs
-~~~~~~~~~~~~~~~~~~~~
-When running LAMMPS with MACE/ML-IAP, use these command line options for GPU acceleration:
-
-.. code-block:: bash
-
-    lmp -k on g 1 -sf kk -pk kokkos newton on neigh half -in your_input.in
-
-This enables 1 GPU with Kokkos. You can change ``g 1`` to use multiple GPUs if your system supports it.
-
-For multi-GPU simulations with MPI, use:
-
-.. code-block:: bash
-
-    mpirun -np 2 lmp -k on g 2 -sf kk -pk kokkos newton on neigh half -in input.in
-
-This example uses 2 MPI processes with 2 GPUs. Adjust the number of processes (``-np``) and GPUs (``g``) based on your hardware.
-
-Example LAMMPS script
-~~~~~~~~~~~~~~~~~~~~~
-Here's a complete example LAMMPS script for using CURATOR models with ML-IAP:
-
-.. code-block:: bash
-
-    # MACE ML-IAP example
-    units         metal
-    atom_style    atomic
-    atom_modify   map yes
-    newton        on
-
-    # Read structure
-    read_data     structure.data
-
-    # Set up MACE potential
-    pair_style    mliap unified lmp_model.pt 0
-    pair_coeff    * * C H O N
-
-    # Run settings
-    timestep      0.0001
-    thermo        100
-
-    # MD run
-    fix           1 all nvt temp 300 300 100
-    run           1000
-
-Run this script with:
-
-.. code-block:: bash
-
-    lmp -k on g 1 -sf kk -pk kokkos newton on neigh half -in input.in
+The final zero requests local centers. The Curator wrapper handles
+periodic images and exchanges features for supported distributed
+models. Raw TorchScript files use a separate mapping described in
+:doc:`lammps`.

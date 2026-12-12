@@ -240,6 +240,15 @@ When using `cfg=jax_distill.yaml`, override the path with `++task.distill.teache
 
 Online sampling and projections use Hessian-vector products. For offline sampling and dynamic projection, budget for the full teacher Hessian, whose storage grows quadratically with atom count. Set `task.distill.batch_size=1` for generation. The default offline cache stores requested source IDs in `distill_dataset/dataset.npz`. Use `task.distill.resume=true` to add missing rows. To consume existing labels, omit the teacher and set `task.distill.teacher_labels_path` to a compatible NPZ or Curator SQLite file. Validation skips targets marked `only_train`.
 
+The teacher packs geometry from the original coordinates in its own checkpoint
+precision. A mixed-precision student reuses the graph and receives labels
+in the student dtype. Generated teacher caches track the geometry policy
+and JAX matrix multiplication precision. If an older cache cannot safely
+accept new rows, select a new path or explicitly regenerate it with
+`task.distill.overwrite=true`. A restart can retain a complete cache
+pinned by the original checkpoint hash. User-provided fixed labels remain
+independent of these generation settings.
+
 ## Train multiple domains and use multiple devices
 
 The [two-domain example](../example/train/jax_multi_domain.yaml) uses disjoint slices of the included file. Replace the slices with paths to your own datasets. Each domain has its own split, calibration and readout, and the trunk is shared. Each training position contributes one batch per domain. Shorter domains cycle to the length of the longest. Domain and structure weights multiply loss numerators. The default multi-domain loss applies the physical scale per domain. Use `task.normalize_domain_loss=false` for standardized errors.
@@ -307,12 +316,47 @@ Each `jax.buckets` item gives the total graph, atom and directed-edge capacities
 
 By default the per-atom energy shift and force RMS are computed on training labels only. The energy scale also scales conservative forces. The loss averages squared per-atom energy errors over valid structures and squared force errors over valid Cartesian components, in standardized units. The default objective weights are 1 and 100. Optional nonnegative `atoms.info["weight"]` multiplies sample contributions to the numerator. Missing targets, non-finite reference components and padding contribute neither error nor count. Batches without active labels leave AdamW and EMA untouched. Use `jax.dtype=float64` for precision checks.
 
+### Periodic coordinates and GPU precision
+
+For FP32 runs the collator folds periodic coordinates in FP64 and adjusts
+the integer image shifts of the same directed edges before casting. This
+keeps a short bond accurate even when atoms have crossed many cell
+boundaries. If a sparse or strongly skewed cell cannot preserve an edge
+at the requested precision, use `jax.dtype=float64`. Supply unrounded
+input positions. Rounding in the source file cannot be recovered.
+
+For an FP32 precision check on GPU, start the training process with
+`JAX_DEFAULT_MATMUL_PRECISION=highest`. Keep that setting the same across
+training, teacher generation, resume and evaluation. The progress record
+includes `jax_default_matmul_precision` and, when relevant, the periodic
+packing version. A change on resume can change the numerical trajectory.
+The default remains the JAX setting of the launching environment.
+
 ## Artifacts and boundaries
 
 - `config.yaml`, `split.json` and `manifest.json` record configuration, sample IDs, data fingerprint, model, calibration and optimizer settings.
 - `train.log` contains JSON lines. `metrics.json` reports the latest EMA validation in physical units, including a standardized `total_loss`.
 - `checkpoints/last.npz` stores raw and EMA weights, optimizer moments, plateau and early-stop state, and partial epoch totals. Resume with the same data, split, model, optimization and batching settings. Increase the epoch or step limit. Keep `best.npz` alongside it to carry forward the previous best model. A mid-epoch step limit saves progress without advancing validation callbacks.
 - Evaluation writes `metrics.json` and `evaluation.json`. With `--save-data`, `results.npz` keeps predictions in input order. `energy_mask` indexes graphs and `forces_mask` indexes atoms. Use `forces_component_mask` when individual Cartesian labels are missing. Force norm metrics use complete vectors only. Interpret zero-filled targets only where their masks are true.
+
+## Run a JAX-trained PaiNN in LAMMPS
+
+With both backends installed, start in `example/train` after the CPU example.
+Export the whole run directory to select the default EMA checkpoint.
+
+```bash
+curator-deploy ../../runs/jax-painn --target lammps \
+    --element-types Li O P Fe --target-path ../../runs/lammps-painn
+(cd ../simulate/lammps && curator-simulate cfg=simulate.yaml)
+```
+
+Use a [Curator-enabled LAMMPS build](../interface/README.md#build-lammps).
+The export converts standard single-domain PaiNN once on CPU, merges
+LoRA adapters and preserves the global scale, shift and element references.
+The default ML-IAP payload and optional `--backend torchscript` payload
+both use Torch at runtime. The LAMMPS package excludes other JAX model
+families, QEq and capped training graphs. The [interface guide](../interface/README.md)
+covers CUDA settings, output checks and the standalone input script.
 
 ## Exchange standard PaiNN weights with Torch
 

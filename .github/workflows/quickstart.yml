@@ -35,6 +35,11 @@ jobs:
           curator-deploy runs/train/model_path --target_path compiled_model.pt
           curator-deploy runs/train/model_path --mliap --element-types Fe Li O P --target_path mliap_model.pt
           test -s mliap_model.pt
+          curator-deploy runs/train/model_path --target lammps --element-types Li O P Fe --target-path runs/lammps-painn
+          python - <<'PY'
+          from curator.simulate.lammps_package import read_manifest
+          assert read_manifest("runs/lammps-painn")["backend"] == "mliap"
+          PY
       - name: Check finite differences and ML-IAP edge forces
         run: python test/mliap/check_exported_forces.py
       - name: Evaluate the checkpoint and exported TorchScript

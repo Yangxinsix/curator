@@ -47,7 +47,7 @@ Every stage can run independently, while [MyQueue](https://myqueue.readthedocs.i
 | **Selection** | **Model-aware data curation.** Build feature space from gradient-based or learned latent features, then collect structures with active learning algorithms like **LCMD** or **DIRECT/BIRCH**,  Max-distance, max-determinant, and CUR.
 | **Labeling** | VASP and GPAW adapters for DFT labeling. |
 | **Evaluation** | Built-in energy/force metrics and diagnostic plots support. |
-| **Deployment** | Produce TorchScript for `pair_style curator` or ML-IAP models for `mliap`; augment a trained model with **uncertainty** (ensemble or Mahalanobis); **cuEquivariance** or **OpenEquivariance** backends. |
+| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript or native MTP/NEP CUDA kernels. ML-IAP supports ensembles and Mahalanobis distance. |
 
 All stages use the same YAML configuration system without requiring the full workflow to run as one monolith.
 
@@ -177,26 +177,29 @@ Installing CURATOR provides the following commands:
 |---|---|
 | `curator-train` | Train, resume, or fine-tune a potential; optionally deploy the best checkpoint. |
 | `curator-tmptrain` | Run the lightweight training loop with the shared model and loss definitions. |
-| `curator-simulate` | Run supported ASE and TorchSim tasks. See the [simulation inventory](docs/selection_and_branch_inventory.md) for engine limits. |
+| `curator-simulate` | Run supported ASE, TorchSim and [LAMMPS](interface/README.md) tasks. See the [simulation inventory](docs/selection_and_branch_inventory.md) for engine limits. |
 | `curator-mcp` | Start the optional MCP server. |
 | `curator-select` | Compute features and select an informative batch from a structure pool. |
 | `curator-label` | Label selected structures with a configured electronic-structure calculator. |
 | `curator-evaluate` | Evaluate checkpoints or ensembles and export metrics, plots, and predictions. |
-| `curator-deploy` | Export TorchScript or LAMMPS ML-IAP models, including uncertainty-aware ensembles. |
+| `curator-deploy` | Export a versioned LAMMPS package, raw TorchScript or an ML-IAP model. |
 | `curator-convert` | Upgrade checkpoints or convert model backends, formats, and domain structure. |
 | `curator-workflow` | Submit the iterative pipeline through MyQueue. |
 
-Two useful post-training commands are:
+After the quick start, export a model package and run three NVE steps using
+a [Curator-enabled LAMMPS build](interface/README.md#build-lammps).
 
 ```bash
-# Export a TorchScript model
-curator-deploy runs/train/model_path --target_path compiled_model.pt
-
-# Export a LAMMPS ML-IAP model
-curator-deploy runs/train/model_path --mliap \
-  --element-types Fe Li O P \
-  --target_path mliap_model.pt
+curator-deploy runs/train/model_path --target lammps \
+  --element-types Li O P Fe --target-path runs/lammps-painn
+(cd example/simulate/lammps && CUDA_VISIBLE_DEVICES="" curator-simulate cfg=simulate.yaml)
 ```
+
+The default executor is ML-IAP. A standard single-domain JAX PaiNN run can
+replace `runs/train/model_path` with `runs/jax-painn`. Use `--backend native_cuda`
+for supported MTP and NEP deployments. The [interface guide](interface/README.md)
+covers the element order, MPI and CUDA limits, virial conventions, uncertainty
+outputs and legacy exports.
 
 Use `--help` with the stage, evaluation, conversion, and deployment commands. The MyQueue workflow entry point reads `user_cfg.yaml` from the working directory. Hydra-driven commands also accept direct overrides such as `device=cpu`, `run_path=runs/train`, or `trainer.max_epochs=10`.
 
