@@ -182,3 +182,53 @@ def test_charge_and_seeded_size_boundary_buckets():
     assert all(len({i % 3 for i in ids}) == 1 for ids in batches)
     assert all(sum(len(frames[i].edges) for i in ids) <= 4 for ids in batches)
     assert sum(plan(frames, 4, buckets), []) == list(range(len(frames)))
+
+
+def test_atomic_charge_with_unlabeled_graph():
+    atoms = structure(-1.)
+    atoms.calc.results["charges"] = np.array([.1, -.1])
+    atoms.info["teacher_atomic_charge"] = [.3, -.3]
+    frames = [Frame.from_atoms(x, 3.) for x in (atoms, Atoms("He"))]
+    batch = collate(frames, [Bucket(3, 4, 4)], "float32")
+    assert batch["masks"]["atomic_charge"].tolist() == [True, False, False]
+    np.testing.assert_allclose(batch["targets"]["atomic_charge"], [.1, -.1, 0., 0.])
+    np.testing.assert_allclose(batch["targets"]["teacher_atomic_charge"], [.3, -.3, 0., 0.])
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_cached_half_pairs_and_statistics_are_replayed(tmp_path, monkeypatch, separate):
+    a, b = shards(tmp_path)
+    data = dict(train_path=a, val_path=b) if separate else dict(datapath=[a, b], num_train=3, num_val=3)
+    data.update(cutoff=4.5, train_val_split="sequential", max_neighbors=3)
+    expected = training_domains(data)["default"]
+    cache = tmp_path / "cache"
+    data.update(cache_dir=cache, cache_topology=True)
+    cold = training_domains(data)["default"]
+    assert len(list(cache.glob("*/index.json"))) == 2
+    assert len(list(cache.glob("statistics-*.json"))) == 1
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A cache hit must reuse topology and training-only statistics")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("curator.native.neighbor_pairs", unexpected)
+        patch.setattr("curator.core.statistics.TrainingStatistics.update", unexpected)
+        warm = training_domains(data)["default"]
+        for loaded in (cold, warm):
+            assert expected.dataset_sha256 == loaded.dataset_sha256
+            assert expected.statistics == loaded.statistics
+            assert expected.calibration == loaded.calibration
+            for frame, ref in zip(loaded.train + loaded.validation, expected.train + expected.validation):
+                assert frame.index == ref.index
+                np.testing.assert_array_equal(frame.edges, ref.edges)
+                np.testing.assert_array_equal(frame.shifts, ref.shifts)
+        # Calibration options may change without rebuilding the raw statistics.
+        calibrated = training_domains(dict(**data, atomic_energies="auto"))["default"]
+        assert "atomic_energies" in calibrated.calibration
+
+    training_domains({**data, "max_neighbors": 1})
+    assert len(list(cache.glob("*/index.json"))) == 4
+    write(a, [structure(99.), structure(99.), structure(99.)])
+    new = training_domains(data)["default"]
+    assert new.dataset_sha256 != expected.dataset_sha256
+    assert new.calibration["shift"] == pytest.approx(49.5)

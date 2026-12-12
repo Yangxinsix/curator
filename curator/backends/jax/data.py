@@ -1,16 +1,19 @@
 """Static host graphs. Only the connectivity is fixed during differentiation."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 from ase.data import atomic_numbers
 
+from curator.core.artifacts import read_json, write_json
 from curator.core.batching import Bucket, pack_batches, smallest_bucket
 from curator.core.splits import resolve_split
 from curator.core.statistics import TrainingStatistics
 from curator.core.topology import native_edges
 from .labels import collate_labels, read_labels
-from .sources import open_sources
+from .sources import dataset_sha256, open_sources
+from .cache import load_cached_frames
 
 
 @dataclass
@@ -58,11 +61,18 @@ class Frame:
 
 
 def read_frames(path, cutoff, max_neighbors=None, *, split_options=None, domain_id=0,
-                domain_weight=1., indices=None):
+                domain_weight=1., indices=None, cache_dir=None, cache_topology=False,
+                source_digest=None, domain_name="default", split_name="evaluation"):
     """Read selected frames in split order. Evaluation keeps the given order."""
+    if cache_topology and not cache_dir:
+        raise ValueError("data.cache_topology requires data.cache_dir")
+    if cache_topology and source_digest is None:
+        source_digest = dataset_sha256(path)
+    make_frame = partial(Frame.from_atoms, cutoff=cutoff, max_neighbors=max_neighbors,
+                         domain_id=domain_id, domain_weight=domain_weight)
     with open_sources(path) as (size, frame_at):
         if split_options is None:
-            splits = {"evaluation": list(range(size)) if indices is None else list(indices)}
+            splits = {"evaluation": list(range(size)) if indices is None else [int(i) for i in indices]}
         else:
             if indices is not None:
                 raise ValueError("Use either evaluation indices or training split options")
@@ -71,11 +81,15 @@ def read_frames(path, cutoff, max_neighbors=None, *, split_options=None, domain_
                 raise ValueError("JAX training needs nonempty train and validation splits")
         frames = {}
         for subset, ids in splits.items():
-            if subset != "test":
-                frames[subset] = [
-                    Frame.from_atoms(frame_at(i), cutoff, max_neighbors, domain_id=domain_id,
-                                     domain_weight=domain_weight, index=int(i)) for i in ids
-                ]
+            if subset == "test":
+                continue
+            if cache_topology:
+                frames[subset] = load_cached_frames(
+                    cache_dir, source_digest, split_name if subset == "evaluation" else subset,
+                    ids, domain_name, dict(cutoff=cutoff, max_neighbors=max_neighbors), frame_at, make_frame,
+                )
+            else:
+                frames[subset] = [make_frame(frame_at(i), index=i) for i in ids]
         return frames, splits
 
 
@@ -103,14 +117,20 @@ def _atomic_references(value, stats):
     return refs
 
 
-def statistics(train_frames, *, normalize, scale_forces, atomic_energies=None):
-    stats = TrainingStatistics()
-    for frame in train_frames:
-        # Teacher targets and Hessians are not observations for energy calibration.
-        targets = {k: v for k, v in frame.targets.items() if k in ("energy", "forces")}
-        stats.update(frame.numbers, targets, len(frame.edges))
+def statistics(train_frames, *, normalize, scale_forces, atomic_energies=None, cache=None):
+    if cache is not None and cache.is_file():
+        summary = read_json(cache)
+        stats = TrainingStatistics.from_dict(summary)
+    else:
+        stats = TrainingStatistics()
+        for frame in train_frames:
+            # Teacher targets and Hessians are not observations for energy calibration.
+            targets = {k: v for k, v in frame.targets.items() if k in ("energy", "forces")}
+            stats.update(frame.numbers, targets, len(frame.edges))
+        summary = stats.to_dict()
+        if cache is not None:
+            write_json(cache, summary, atomic=True)
     refs = _atomic_references(atomic_energies, stats)
-    summary = stats.to_dict()
     shift, scale = 0.0, 1.0
     if normalize:
         if "energy" in summary["moments"]:

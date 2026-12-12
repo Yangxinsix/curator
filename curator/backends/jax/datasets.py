@@ -4,10 +4,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from curator.core.index import file_fingerprint, fingerprint
-
+from .cache import statistics_path
 from .data import Frame, read_frames, statistics, species_number
-from .sources import open_sources, paths
+from .sources import dataset_sha256, open_sources, paths
 
 
 @dataclass
@@ -25,20 +24,6 @@ class DomainData:
     species: list[int]
     avg_num_neighbors: float
     config: dict
-
-
-def dataset_sha256(source):
-    """Preserve the original v1 digest for one unsliced file.
-
-    Ordered shard identities include slices and content, but no local paths.
-    Independent split sources are named to disambiguate their role.
-    """
-    if isinstance(source, dict):
-        return fingerprint({k: dataset_sha256(v) for k, v in source.items() if v is not None})
-    records = file_fingerprint(paths(source), allow_slice=True)
-    if len(records) == 1 and "slice" not in records[0]:
-        return records[0]["sha256"]
-    return fingerprint([{k: v for k, v in row.items() if k != "path"} for row in records])
 
 
 def sqlite_frames(path, indices, cutoff=5., max_neighbors=None):
@@ -68,6 +53,8 @@ def domain_configs(data):
         if not np.isfinite(weight) or weight < 0:
             raise ValueError(f"Domain weight for {name} must be finite and nonnegative")
         config["weight"] = weight
+        if config.get("cache_topology") and not config.get("cache_dir"):
+            raise ValueError("data.cache_topology requires data.cache_dir")
         if config.get("datapath") is not None:
             if any(config.get(k) is not None for k in ("train_path", "val_path", "test_path")):
                 raise ValueError(f"Domain {name} must use either datapath or separate split paths")
@@ -81,8 +68,10 @@ def domain_configs(data):
     return configs
 
 
-def _read_domain(config, index, seed, topology):
-    options = dict(domain_id=index, domain_weight=config["weight"], **topology)
+def _read_domain(config, name, index, seed, topology):
+    options = dict(domain_id=index, domain_weight=config["weight"], domain_name=name,
+                   cache_dir=config.get("cache_dir"), cache_topology=config.get("cache_topology", False),
+                   **topology)
     if config.get("datapath") is not None:
         source = config["datapath"]
         split_seed = config.get("split_seed")
@@ -91,10 +80,12 @@ def _read_domain(config, index, seed, topology):
             mode=config.get("train_val_split", "random"), num_train=config.get("num_train", .9),
             num_val=config.get("num_val", .1), num_test=config.get("num_test"),
         )
-        frames, splits = read_frames(source, **options, split_options=split_options)
-        return frames, splits, dataset_sha256(source)
+        digest = dataset_sha256(source)
+        frames, splits = read_frames(source, **options, split_options=split_options, source_digest=digest)
+        return frames, splits, digest
 
     sources = {"train": config["train_path"], "validation": config["val_path"], "test": config.get("test_path")}
+    digest = dataset_sha256(sources)
     frames, splits = {}, {"test": []}
     for name, source in sources.items():
         if source is None:
@@ -103,11 +94,11 @@ def _read_domain(config, index, seed, topology):
             with open_sources(source) as (size, _):
                 splits[name] = list(range(size))
             continue
-        loaded, ids = read_frames(source, **options)
+        loaded, ids = read_frames(source, **options, source_digest=digest, split_name=name)
         frames[name], splits[name] = loaded["evaluation"], ids["evaluation"]
         if not frames[name]:
             raise ValueError(f"Empty {name} data")
-    return frames, splits, dataset_sha256(sources)
+    return frames, splits, digest
 
 
 def training_domains(data, seed=3407):
@@ -115,11 +106,14 @@ def training_domains(data, seed=3407):
     domains = {}
     for i, (name, config) in enumerate(domain_configs(data).items()):
         topology = dict(cutoff=config.get("cutoff", 5.), max_neighbors=config.get("max_neighbors"))
-        frames, splits, digest = _read_domain(config, i, seed, topology)
+        frames, splits, digest = _read_domain(config, name, i, seed, topology)
+        cache = None
+        if config.get("cache_dir"):
+            cache = statistics_path(config["cache_dir"], digest, splits["train"], name, topology)
         calibration, stats = statistics(
             frames["train"], normalize=config.get("normalization", True),
             scale_forces=config.get("scale_forces", True),
-            atomic_energies=config.get("atomic_energies"),
+            atomic_energies=config.get("atomic_energies"), cache=cache,
         )
         species = config.get("species")
         if species in (None, "auto"):

@@ -12,6 +12,8 @@ from ase import Atoms
 from ase.io import read
 from ase.io.trajectory import TrajectoryReader
 
+from curator.core.index import file_fingerprint, fingerprint
+
 
 def paths(source):
     """Normalize local paths but leave ASE's optional @start:stop:step intact."""
@@ -22,6 +24,20 @@ def paths(source):
     if not all(isinstance(p, (str, Path)) and str(p) for p in source):
         raise ValueError("Invalid dataset path")
     return [str(Path(p).expanduser()) for p in source]
+
+
+def dataset_sha256(source):
+    """Preserve the original v1 digest for one unsliced file.
+
+    Ordered shard identities include slices and content, but no local paths.
+    Independent split sources are named to disambiguate their role.
+    """
+    if isinstance(source, dict):
+        return fingerprint({k: dataset_sha256(v) for k, v in source.items() if v is not None})
+    records = file_fingerprint(paths(source), allow_slice=True)
+    if len(records) == 1 and "slice" not in records[0]:
+        return records[0]["sha256"]
+    return fingerprint([{k: v for k, v in row.items() if k != "path"} for row in records])
 
 
 class _SQLite:
