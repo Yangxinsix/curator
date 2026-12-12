@@ -235,3 +235,69 @@ def test_separate_domain_splits_and_checkpoint_protection(tmp_path):
     with pytest.raises(ValueError, match="must not overwrite"):
         distill.prepare(cfg, _frames(), load_teacher=_teacher)
     assert (tmp_path / "teacher.npz").read_bytes() == b"synthetic"
+
+
+def test_fp32_periodic_cache_versions_and_fixed_labels(tmp_path):
+    import json
+
+    def periodic():
+        frames = _frames()
+        frames["train"][0].pbc[0] = True
+        return frames
+
+    cfg = _config(tmp_path)
+    path = tmp_path / "distill_dataset" / "dataset.npz"
+    distill.prepare(cfg, periodic(), load_teacher=_teacher)
+    with np.load(path, allow_pickle=False) as archive:
+        saved = dict(archive)
+    metadata = json.loads(str(saved["metadata"]))
+    assert metadata.pop("periodic_packing") == 2
+    # Legacy archives already contained the same exact source geometry digest.
+    saved["metadata"] = json.dumps(metadata)
+    np.savez(path, **saved)
+    original = path.read_bytes()
+
+    def no_teacher(_):
+        pytest.fail("unexpected regeneration")
+
+    with pytest.raises(ValueError, match="FP32 periodic packing changed.*overwrite"):
+        distill.prepare(cfg, periodic(), load_teacher=no_teacher)
+
+    fixed = _config(tmp_path)
+    fixed["task"]["distill"] = {"teacher_labels_path": str(path)}
+    frames = periodic()
+    distill.prepare(fixed, frames, load_teacher=no_teacher)
+    first = frames["train"][0]
+    assert first.targets["teacher_energy"] == saved["teacher_energy"][saved["frame_index"] == first.index].item()
+
+    cfg["jax"] = {"resume": "last.npz"}
+    with pytest.warns(RuntimeWarning, match="cached teacher labels"):
+        distill.prepare(cfg, periodic(), load_teacher=no_teacher)
+    # An old run can keep its hash-pinned file, but cannot generate mixed rows.
+    cfg["task"]["distill"]["resume"] = True
+    missing = periodic()
+    missing["train"][0].index = 25
+    with pytest.raises(ValueError, match="FP32 periodic packing changed"):
+        distill.prepare(cfg, missing, load_teacher=no_teacher)
+    assert path.read_bytes() == original
+
+    fresh = _config(tmp_path)
+    fresh["task"]["distill"]["overwrite"] = True
+    distill.prepare(fresh, periodic(), load_teacher=_teacher)
+    distill.prepare(_config(tmp_path), periodic(), load_teacher=no_teacher)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_isolated_legacy_teacher_cache_remains_usable(tmp_path, dtype):
+    import json
+
+    cfg = dict(_config(tmp_path), jax={"dtype": dtype})
+    distill.prepare(cfg, _frames(), load_teacher=_teacher)
+    path = tmp_path / "distill_dataset" / "dataset.npz"
+    with np.load(path, allow_pickle=False) as archive:
+        saved = dict(archive)
+    metadata = json.loads(str(saved["metadata"]))
+    assert metadata.pop("periodic_packing", None) == (2 if dtype == "float32" else None)
+    saved["metadata"] = json.dumps(metadata)
+    np.savez(path, **saved)
+    distill.prepare(cfg, _frames(), load_teacher=lambda _: pytest.fail("unexpected teacher call"))

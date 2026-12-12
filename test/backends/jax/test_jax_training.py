@@ -186,3 +186,63 @@ def test_resume_checks_min_epochs_and_rejects_unrelated_best(tmp_path):
         assert not destination.exists()
     assert checkpoint.carry_best(source, destination, identity, progress)
     assert destination.read_bytes() == source.read_bytes()
+
+
+def test_fp32_periodic_packing_warns_and_resumes_legacy_progress(tmp_path):
+    pytest.importorskip("jax")
+    pytest.importorskip("optax")
+    from curator.backends.jax import checkpoint
+
+    frames = []
+    for index in range(3):
+        distance = .7 + .05 * index
+        atoms = Atoms("H2", positions=[[0., 0., 0.], [0., 0., distance]],
+                      cell=[5.] * 3, pbc=[True, False, False])
+        atoms.calc = SinglePointCalculator(atoms, energy=distance**2,
+                                           forces=[[0., 0., distance], [0., 0., -distance]])
+        frames.append(atoms)
+    dataset = tmp_path / "periodic.traj"
+    write(dataset, frames)
+
+    def train(name, steps, resume=None):
+        return runner.train({
+            "device": "cpu", "run_path": str(tmp_path / name),
+            "data": {"datapath": str(dataset), "num_train": 2, "num_val": 1, "batch_size": 1},
+            "model": {"representation": {"num_interactions": 1, "num_features": 4, "num_basis": 3}},
+            "jax": {"dtype": "float32", "resume": resume},
+            "trainer": {"max_epochs": 1, "max_steps": steps},
+        })
+
+    first = train("first", 1)
+    with np.load(first["last_model_path"], allow_pickle=False) as archive:
+        saved = dict(archive)
+    metadata = json.loads(str(saved["metadata"]))
+    assert metadata["progress"].pop("periodic_packing") == 2
+    saved["metadata"] = json.dumps(metadata)
+    legacy = tmp_path / "legacy.npz"
+    np.savez(legacy, **saved)
+    with pytest.warns(RuntimeWarning, match="Resuming with FP32 periodic packing v2"):
+        resumed = train("resumed", 2, str(legacy))
+    progress = checkpoint.metadata(resumed["last_model_path"])["progress"]
+    assert progress["step"] == 2 and progress["periodic_packing"] == 2
+
+
+@pytest.mark.parametrize("dtype, pbc, version", [
+    ("float64", True, None), ("float32", False, None), ("float32", True, 2),
+])
+def test_packing_warnings_only_for_affected_runs(dtype, pbc, version):
+    import warnings
+    from types import SimpleNamespace
+
+    pytest.importorskip("jax")
+    pytest.importorskip("optax")
+    from curator.backends.jax.train.engine import _record_periodic_packing
+
+    frame = SimpleNamespace(pbc=np.array([False, pbc, False]))
+    domains = {"replay": SimpleNamespace(train=[], validation=[]),
+               "main": SimpleNamespace(train=[], validation=[frame])}
+    progress = {} if version is None else {"periodic_packing": version}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _record_periodic_packing(progress, domains, dtype, resuming=True)
+    assert progress.get("periodic_packing") == version

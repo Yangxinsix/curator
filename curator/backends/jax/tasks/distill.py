@@ -12,11 +12,13 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+import warnings
 
 import numpy as np
 
 from curator.core.index import file_fingerprint
 
+from ..data.frames import PERIODIC_PACKING_VERSION
 from ..data.labels import ATOM_SHAPES, GRAPH_SHAPES, HESSIAN, PROBES, PROJECTED, SUPPORTED
 
 SAMPLED = HESSIAN + "_sampled"
@@ -325,14 +327,18 @@ def _read_sqlite(path, frames, columns, split):
 
 
 def _read_npz(path, columns, expected):
-    """Return {source id: (atom count, geometry digest, label mapping)}.
+    """Read indexed teacher labels and the optional generation policy version.
 
     Flat atom axes allow ragged structures without pickled object arrays.
     A full Hessian stores only its per-frame blocks, concatenated in C order.
     """
+    packing = None
     with np.load(path, allow_pickle=False) as archive:
         if expected is not None:
-            if "metadata" not in archive or json.loads(str(archive["metadata"])) != expected:
+            saved = json.loads(str(archive["metadata"])) if "metadata" in archive else None
+            if isinstance(saved, dict):
+                packing = saved.pop("periodic_packing", None)
+            if saved != expected:
                 raise ValueError(f"Stale teacher metadata in {path}. Use task.distill.overwrite=true to regenerate.")
         counts = np.asarray(archive["n_atoms"])
         ids = archive.get("frame_index", np.arange(len(counts)))
@@ -364,7 +370,7 @@ def _read_npz(path, columns, expected):
                 values = array.reshape(len(ids), *tail)
             for (_, _, labels), value in zip(records, values, strict=True):
                 labels[column] = value
-    return dict(zip(map(int, ids), records))
+    return dict(zip(map(int, ids), records)), packing
 
 
 def _write_npz(path, rows, columns, metadata, *, replace):
@@ -397,7 +403,7 @@ def _write_npz(path, rows, columns, metadata, *, replace):
             temp.unlink(missing_ok=True)
 
 
-def _offline(path, frames, plan, generate, options, *, split):
+def _offline(path, frames, plan, generate, options, *, split, resuming=False):
     columns = sorted({target.column for target in plan.targets})
     if path.suffix == ".sqlite":
         if generate:
@@ -415,10 +421,27 @@ def _offline(path, frames, plan, generate, options, *, split):
         metadata.update(seed=plan.identity["seed"], probes=plan.identity["probes"])
     replace = bool(generate and options.get("overwrite"))
     rows = {}
+    packing = PERIODIC_PACKING_VERSION if generate and metadata["dtype"] == "float32" else None
     if path.exists() and not replace:
-        rows = _read_npz(path, columns, metadata if generate else None)
+        rows, previous = _read_npz(path, columns, metadata if generate else None)
+        if packing is not None and previous != packing:
+            # A checkpoint pins the entire teacher file by hash. Keep a complete
+            # cache for that run, but never append periodic labels across policies.
+            if any(f.pbc.any() for f in frames):
+                if not resuming or any(f.index not in rows for f in frames):
+                    raise ValueError(
+                        f"Stale teacher metadata in {path} because FP32 periodic packing changed. "
+                        "Use task.distill.overwrite=true to regenerate."
+                    )
+                warnings.warn("Resuming with cached teacher labels from a different FP32 periodic "
+                              f"packing policy in {path}. Keeping the checkpoint's original labels.",
+                              RuntimeWarning, stacklevel=2)
+            # Appending isolated frames must preserve the policy of existing rows.
+            packing = previous
     elif not generate:
         raise FileNotFoundError(path)
+    if packing is not None:
+        metadata["periodic_packing"] = packing
 
     missing = {}
     for frame in frames:
@@ -517,7 +540,8 @@ def prepare(cfg, frames, *, load_teacher=None, domain=None):
                 raise ValueError("Teacher labels must not overwrite the teacher checkpoint")
             if any(frame.index < 0 for frame in group):
                 raise ValueError("Offline JAX label files require nonnegative source frame indices")
-            _offline(path, group, plan, generate if teacher else None, options, split=split)
+            _offline(path, group, plan, generate if teacher else None, options, split=split,
+                     resuming=bool(cfg.get("jax", {}).get("resume")))
             identity["files"].append(file_fingerprint(path)[0]["sha256"])
 
     for target in targets:

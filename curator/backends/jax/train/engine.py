@@ -4,6 +4,7 @@ import json
 import logging
 import math
 from dataclasses import asdict
+import warnings
 
 import jax
 import numpy as np
@@ -15,6 +16,7 @@ from curator.core.training import TrainingState, Validation, decide, training_re
 from curator.core.validation import summarize
 from .. import checkpoint, models
 from ..data import capacities, datasets, plan, read_frames
+from ..data.frames import PERIODIC_PACKING_VERSION
 from ..models import finetune
 from ..tasks import objectives, torchmetrics
 from ..tasks.metrics import evaluator, measure_batches, reported_loss
@@ -30,6 +32,20 @@ def _count_usage(usage, batch):
     counts["steps"] += 1
     for name, mask in zip(("graphs", "atoms", "edges"), masks):
         counts[name] += int(mask.sum())
+
+
+def _record_periodic_packing(progress, domains, dtype, *, resuming):
+    frames = (frame for domain in domains.values() for split in (domain.train, domain.validation)
+              for frame in split)
+    if dtype != "float32" or not any(frame.pbc.any() for frame in frames):
+        return
+    if resuming and progress.get("periodic_packing") != PERIODIC_PACKING_VERSION:
+        warnings.warn(
+            f"Resuming with FP32 periodic packing v{PERIODIC_PACKING_VERSION}. The checkpoint used "
+            "a different or unrecorded policy. Periodic predictions and training may differ from "
+            "an uninterrupted run.", RuntimeWarning, stacklevel=2,
+        )
+    progress["periodic_packing"] = PERIODIC_PACKING_VERSION
 
 
 def _accumulate(totals, parts):
@@ -128,6 +144,7 @@ def _train(cfg, devices):
             train_totals={}, bucket_usage={},
         )
     del initial
+    _record_periodic_packing(progress, domains, dtype, resuming=bool(resume))
     info = dict(
         **identity, pretrained_model=(saved.get("pretrained_model", False) if saved else
                                       (cfg.get("model_path") or {}).get("mode") == "model"),

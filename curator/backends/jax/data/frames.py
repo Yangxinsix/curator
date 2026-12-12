@@ -16,6 +16,11 @@ from .sources import check_geometry, dataset_sha256, open_sources
 from .cache import load_cached_frames
 
 
+# FP32 periodic coordinates are packed in a nearby image before casting.
+# Keep this independent of the raw geometry and integer topology cache.
+PERIODIC_PACKING_VERSION = 2
+
+
 @dataclass
 class Frame:
     numbers: np.ndarray
