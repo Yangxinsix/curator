@@ -48,9 +48,12 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
     runtime = entry.get("runtime")
     if not isinstance(runtime, dict) or type(runtime.get("mpi")) is not bool:
         raise ValueError("LAMMPS runtime must declare MPI support.")
-    for key in ("kokkos_required", "mpi_requires_kokkos_halo", "mpi_host_only", "uncertainty_bridge_required"):
+    for key in ("kokkos_required", "mpi_requires_kokkos_halo", "mpi_host_only",
+                "mpi_single_node", "uncertainty_bridge_required"):
         if key in runtime and type(runtime[key]) is not bool:
             raise ValueError(f"LAMMPS runtime flag {key} must be boolean.")
+    if runtime.get("mpi_single_node", False) != (runtime["mpi"] and backend == "native_cuda"):
+        raise ValueError("Only single-node MPI is supported for native Curator CUDA models.")
     if runtime.get("newton", "on") != "on":
         raise ValueError("Unified Curator model packages require newton on.")
     payload = entry.get("payload")

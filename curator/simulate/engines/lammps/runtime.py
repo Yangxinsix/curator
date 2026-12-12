@@ -26,7 +26,7 @@ def _commands(script: str) -> dict[str, list[list[str]]]:
     return commands
 
 
-def _validate_kokkos_options(args: list[str]) -> list[str]:
+def _validate_kokkos_options(args: list[str], *, native_mpi: bool = False) -> list[str]:
     # The accelerated executor asks for its own full list. Kokkos must still
     # use global half storage to allow Newton pair on.
     missing = []
@@ -37,6 +37,17 @@ def _validate_kokkos_options(args: list[str]) -> list[str]:
         i = args.index(key)
         if args.count(key) != 1 or args[i + 1:i + 2] != [expected]:
             raise ValueError(f"Curator requires Kokkos {key} {expected}.")
+    if native_mpi:
+        # gpu/aware off makes LAMMPS use the classic (host-staged)
+        # exchange and reverse communication paths. "comm host" is distinct.
+        aware = [i for i, arg in enumerate(args) if arg in ("gpu/aware", "cuda/aware")]
+        if not aware:
+            missing.extend(["gpu/aware", "off"])
+        elif len(aware) != 1 or args[aware[0] + 1:aware[0] + 2] not in (["off"], ["no"], ["0"]):
+            raise ValueError("Native multi-GPU Curator requires Kokkos gpu/aware off.")
+        for i, key in enumerate(args):
+            if key in ("comm", "comm/exchange", "comm/forward", "comm/reverse") and args[i + 1:i + 2] == ["host"]:
+                raise ValueError("Native multi-GPU Curator requires classic communication (comm no).")
     return missing
 
 
@@ -138,8 +149,9 @@ def package_command(command: list[str], manifest: dict, kokkos_requested: bool) 
     _, suffix = flags.get("suffix", (0, []))
     pk_end, pk_args = flags.get("package", (0, []))
     kokkos = kokkos_requested or k_args[:1] == ["on"] or suffix == ["kk"] or bool(pk_args)
+    ranks = _mpi_ranks(command)
     validate_capabilities(
-        manifest, mpi_ranks=_mpi_ranks(command), kokkos=kokkos,
+        manifest, mpi_ranks=ranks, kokkos=kokkos,
         use_fallback=manifest["backend"] == "native_cuda" and not kokkos,
     )
     if not kokkos:
@@ -147,21 +159,25 @@ def package_command(command: list[str], manifest: dict, kokkos_requested: bool) 
     if (k_args and k_args[0] != "on") or (suffix and suffix != ["kk"]):
         raise ValueError("Conflicting Kokkos options. Curator requires -k on and -sf kk.")
 
+    native_mpi = manifest["backend"] == "native_cuda" and ranks > 1
+    # All devices visible per rank is the default. A launcher that masks to
+    # one device per rank can explicitly pass "-k on g 1".
+    gpus = str(ranks) if native_mpi else "1"
     result = list(command)
     additions = []
     if not k_args:
-        result.extend(["-k", "on", "g", "1"])
+        result.extend(["-k", "on", "g", gpus])
     else:
         gpu_options = [i for i, arg in enumerate(k_args) if arg in ("g", "gpus")]
         if not gpu_options:
-            additions.append((k_end, ["g", "1"]))
+            additions.append((k_end, ["g", gpus]))
         else:
             i = gpu_options[0] + 1
             if len(gpu_options) > 1 or i >= len(k_args) or not k_args[i].isdecimal() or int(k_args[i]) < 1:
                 raise ValueError("Expected one positive Kokkos GPU count after g.")
     if not suffix:
         result.extend(["-sf", "kk"])
-    missing = _validate_kokkos_options(pk_args)
+    missing = _validate_kokkos_options(pk_args, native_mpi=native_mpi)
     if pk_args:
         additions.append((pk_end, missing))
     else:

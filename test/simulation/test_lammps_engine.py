@@ -205,6 +205,31 @@ def test_package_respects_single_rank_fallback(package, system, tmp_path, comman
         engine.setup(system)
 
 
+@pytest.mark.parametrize("flags,expected", [
+    ("-sf kk", "-sf kk -k on g 2 -pk kokkos neigh half newton on gpu/aware off"),
+    ("-k on", "-k on g 2 -sf kk -pk kokkos neigh half newton on gpu/aware off"),
+    ("-k on g 1 -pk kokkos gpu/aware off", "-k on g 1 -pk kokkos gpu/aware off neigh half newton on -sf kk"),
+])
+def test_native_mpi_device_visibility_and_host_staging(package, system, tmp_path, flags, expected):
+    path = package("native_cuda")
+    doc = json.loads(path.read_text())
+    doc["runtime"].update(mpi=True, mpi_single_node=True, kokkos_required=True)
+    path.write_text(json.dumps(doc))
+    engine = LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}, command=f"mpirun -n 2 lmp {flags}")
+    engine.setup(system)
+    assert engine._build_command()[:-4] == f"mpirun -n 2 lmp {expected}".split()
+
+
+@pytest.mark.parametrize("flags", ["gpu/aware on", "cuda/aware yes", "comm host", "comm/reverse host"])
+def test_native_mpi_unsupported_kokkos_flags(package, flags):
+    from curator.simulate.engines.lammps.runtime import package_command
+
+    doc = json.loads(package("native_cuda").read_text())
+    doc["runtime"].update(mpi=True, mpi_single_node=True, kokkos_required=True)
+    with pytest.raises(ValueError, match="multi-GPU"):
+        package_command(f"srun --ntasks=2 lmp -pk kokkos {flags}".split(), doc, True)
+
+
 def test_native_package_requires_kokkos_or_fallback(package, system, tmp_path):
     engine = LammpsEngine(model_path=package("native_cuda"), outputs={"raw_dir": tmp_path})
     with pytest.raises(ValueError, match="fallback"):

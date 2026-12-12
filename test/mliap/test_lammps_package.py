@@ -246,6 +246,12 @@ def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
     path = export_lammps_package(source, tmp_path, species=["O", "H"], backend="native")
     info = read_manifest(path)
     assert info["backend"] == "native_cuda" and info["runtime"]["kokkos_required"]
+    assert info["runtime"]["mpi"] and info["runtime"]["mpi_single_node"]
+    validate_capabilities(info, mpi_ranks=2, kokkos=True)
+    with pytest.raises(ValueError, match="requires Kokkos"):
+        validate_capabilities(info, mpi_ranks=2, kokkos=False)
+    with pytest.raises(ValueError, match="host brick"):
+        validate_capabilities(info, mpi_ranks=2, kokkos=True, use_fallback=True)
     assert info["model_species"] == ["H", "O"] and info["species"] == ["O", "H"]
     assert info["cutoff"] == (4. if family == "mtp" else 5.)
     assert (tmp_path / info["payload"]["path"]).read_bytes().startswith(b"CDESC")

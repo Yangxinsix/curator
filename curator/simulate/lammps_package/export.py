@@ -212,7 +212,8 @@ def _runtime(backend, metadata):
     if native:
         packages.append("KOKKOS")
     return dict(
-        mpi=mpi_host, mpi_host_only=mpi_host, newton="on", kokkos_required=native,
+        mpi=mpi_host or native, mpi_host_only=mpi_host, mpi_single_node=native,
+        newton="on", kokkos_required=native,
         ghost_semantics="local_periodic_fold" if backend == "torchscript" else "owned_energy_ghost_reverse",
         python_required=python, libtorch_required=True, required_lammps_packages=packages,
         uncertainty_bridge_required=uncertainty,

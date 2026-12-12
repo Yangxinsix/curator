@@ -4,6 +4,7 @@
 #include "atom.h"
 #include "comm.h"
 #include "error.h"
+#include "exceptions.h"
 #include "force.h"
 #include "memory.h"
 #include "neighbor.h"
@@ -18,6 +19,7 @@
 #ifdef CURATOR_NATIVE_CUDA
 #include "pair_curator_desc_kokkos.h"
 #endif
+#include <array>
 #include <cstring>
 #include <cmath>
 #include <stdexcept>
@@ -75,10 +77,25 @@ void PairCurator::coeff(int narg, char **arg)
       if (!settings_.empty())
         throw std::runtime_error("Curator model packages declare uncertainty in model.json");
     }
-    if (comm->nprocs > 1 && (!model_.mpi || model_.backend == "torchscript"))
-      throw std::runtime_error("This Curator deployment supports one MPI rank");
+    if (comm->nprocs > 1) {
+      if (!model_.mpi || model_.backend == "torchscript")
+        throw std::runtime_error("This Curator deployment supports one MPI rank");
+      // Different files on different ranks must not dispatch into different
+      // executor collectives. The loader has already verified the 64 hex digits.
+      std::array<char, 65> key{};
+      key[0] = model_.backend == "native_cuda";
+      std::memcpy(key.data() + 1, model_.payload_sha256.data(), 64);
+      auto root_key = key;
+      MPI_Bcast(root_key.data(), root_key.size(), MPI_CHAR, 0, world);
+      if (key != root_key)
+        throw std::runtime_error("MPI ranks selected different Curator executors or payloads");
+    }
     create_executor();
+  } catch (const LAMMPSException &) {
+    throw;
   } catch (const std::exception &e) {
+    if (comm->nprocs > 1)
+      error->one(FLERR, "Could not load Curator deployment: {}", e.what());
     error->all(FLERR, "Could not load Curator deployment: {}", e.what());
   }
   if (comm->me == 0)
