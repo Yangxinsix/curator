@@ -336,33 +336,41 @@
        return pack_forward_comm(nv,idx_v,fill,int2,intp,std::get<float*>(copy_to));
 --- a/src/comm_brick.cpp
 +++ b/src/comm_brick.cpp
-@@ -1000,6 +1000,13 @@
+@@ -1000,6 +1000,17 @@
    if (size) nsize = size;
    else nsize = pair->comm_forward;
 
 +  // ML-IAP feature widths can be set after init()/borders(), particularly
 +  // when the public pair dispatches to an internal executor. Reserve using
 +  // the current width before any pack callback writes into these buffers.
-+  maxforward = MAX(maxforward,nsize);
-+  if (nsize*smax > maxsend) grow_send(nsize*smax,0);
-+  if (nsize*rmax > maxrecv) grow_recv(nsize*rmax);
++  if (nsize > maxforward) {
++    // Leave room for the allocator growth factor and extra border slots.
++    if (1LL*nsize*MAX(smax,rmax) > MAXSMALLINT/2)
++      error->one(FLERR,"Dynamic pair forward communication buffer is too large");
++    if (nsize*smax > maxsend) grow_send(nsize*smax,0);
++    if (nsize*rmax > maxrecv) grow_recv(nsize*rmax);
++  }
 +
    for (iswap = 0; iswap < nswap; iswap++) {
 
      // pack buffer
-@@ -1041,6 +1048,12 @@
-
+@@ -1042,6 +1053,16 @@
    if (size) nsize = size;
    else nsize = MAX(pair->comm_reverse,pair->comm_reverse_off);
-+
+
 +  // Reverse swaps send ghost rows and receive owned rows, so the buffer
 +  // bounds use rmax/smax in the opposite order to forward communication.
-+  maxreverse = MAX(maxreverse,nsize);
-+  if (nsize*rmax > maxsend) grow_send(nsize*rmax,0);
-+  if (nsize*smax > maxrecv) grow_recv(nsize*smax);
-
++  if (nsize > maxreverse) {
++    // Leave room for the allocator growth factor and extra border slots.
++    if (1LL*nsize*MAX(smax,rmax) > MAXSMALLINT/2)
++      error->one(FLERR,"Dynamic pair reverse communication buffer is too large");
++    if (nsize*rmax > maxsend) grow_send(nsize*rmax,0);
++    if (nsize*smax > maxrecv) grow_recv(nsize*smax);
++  }
++
    for (iswap = nswap-1; iswap >= 0; iswap--) {
 
+     // pack buffer
 --- a/src/KOKKOS/comm_kokkos.cpp
 +++ b/src/KOKKOS/comm_kokkos.cpp
 @@ -31,6 +31,9 @@
@@ -437,3 +445,14 @@
        if (sendnum[iswap])
          MPI_Irecv(buf_recv_pair,nsize*sendnum[iswap],MPI_DOUBLE,sendproc[iswap],0,world,&request);
        if (recvnum[iswap])
+@@ -1167,7 +1181,9 @@
+
+ template<class DeviceType>
+ void CommKokkos::borders_device() {
+-  int i,n,itype,iswap,dim,ineed,twoneed,smax,rmax;
++  // Preserve the border maxima for subsequent CommBrick pair exchanges
++  // when Kokkos builds borders but the pair communicates on the host.
++  int i,n,itype,iswap,dim,ineed,twoneed;
+   int nsend,nrecv,sendflag,nfirst,nlast,ngroup;
+   double lo,hi;
+   int *type;
