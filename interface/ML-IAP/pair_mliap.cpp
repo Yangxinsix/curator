@@ -95,6 +95,9 @@ void PairMLIAP::compute(int eflag, int vflag)
 
   ev_init(eflag, vflag);
   data->generate_neighdata(list, eflag, vflag);
+  data->energy = 0.0;
+  if (eflag_atom)
+    for (int ii = 0; ii < data->nlistatoms; ++ii) data->eatoms[ii] = 0.0;
 
   // compute descriptors, if needed
 

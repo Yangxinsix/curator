@@ -1,59 +1,40 @@
-/* ----------------------------------------------------------------------
-References:
-
-   .. [#pair_nequip] https://github.com/mir-group/pair_nequip
-   .. [#lammps] https://github.com/lammps/lammps
-
-------------------------------------------------------------------------- */
-
+/* Curator single-rank TorchScript pair style.
+   References: https://github.com/mir-group/pair_nequip and LAMMPS. */
 #ifdef PAIR_CLASS
-
 PairStyle(curator,PairCurator)
-
 #else
-
 #ifndef LMP_PAIR_CURATOR_H
 #define LMP_PAIR_CURATOR_H
 
 #include "pair.h"
-
+#include <torch/script.h>
 #include <string>
 #include <unordered_map>
-
-#include <torch/torch.h>
-#include <torch/script.h>
+#include <vector>
 
 namespace LAMMPS_NS {
-    
+
 class PairCurator : public Pair {
  public:
-  PairCurator(class LAMMPS *);
-  virtual ~PairCurator();
-  virtual void compute(int, int);
-  void settings(int, char **);
-  virtual void coeff(int, char **);
-  virtual double init_one(int, int);
-  virtual void init_style();
+  explicit PairCurator(class LAMMPS *);
+  ~PairCurator() override;
+  void compute(int, int) override;
+  void settings(int, char **) override;
+  void coeff(int, char **) override;
+  double init_one(int, int) override { return cutoff; }
+  void init_style() override;
   void *extract(const char *, int &) override;
-  void allocate();
-  double cutoff;
-  torch::jit::script::Module model;
-  torch::Device device = torch::kCPU;
-  // Method to access uncertainties
-  double get_uncertainty(const std::string &name) const;
-  // Uncertainty storage
-  std::unordered_map<std::string, double> uncertainties;
+  double get_uncertainty(const std::string &) const;
 
  private:
-  int debug_mode;
-  int compute_uncertainty;
-
- protected:
-  int * type_mapper;
-
+  double cutoff = 0.0;
+  torch::jit::Module model;
+  torch::Device device = torch::kCPU;
+  c10::ScalarType precision = torch::kFloat32;
+  std::vector<int> type_mapper;
+  std::unordered_map<std::string, double> uncertainties;
+  c10::Dict<std::string, torch::Tensor> graph();
 };
-
 }
-
 #endif
 #endif

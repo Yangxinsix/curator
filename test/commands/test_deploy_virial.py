@@ -1,4 +1,4 @@
-"""The pair_style curator input has edge vectors but no positions, cell or image index."""
+"""Exercise the minimal edge-only contract accepted by the pair style."""
 
 import pytest
 import torch

@@ -1,13 +1,8 @@
-/* ----------------------------------------------------------------------
-References:
-
-   .. [#pair_nequip] https://github.com/mir-group/pair_nequip
-   .. [#lammps] https://github.com/lammps/lammps
-
-------------------------------------------------------------------------- */
-
-#include <pair_curator.h>
+/* Curator single-rank TorchScript pair style.
+   References: https://github.com/mir-group/pair_nequip and LAMMPS. */
+#include "pair_curator.h"
 #include "compute_uncertainty_atom.h"
+
 #include "atom.h"
 #include "comm.h"
 #include "domain.h"
@@ -15,382 +10,194 @@ References:
 #include "force.h"
 #include "memory.h"
 #include "neigh_list.h"
-#include "neigh_request.h"
 #include "neighbor.h"
-
-#include <cassert>
-#include <cstdint>
+#include "update.h"
+#include "utils.h"
+#include <torch/cuda.h>
 #include <cmath>
-#include <cstring>
 #include <cstdlib>
-#include <iostream>
-#include <numeric>
-#include <string>
-#include <unordered_map>
-#include <vector>
-#include <torch/torch.h>
-#include <torch/script.h>
-#include <torch/csrc/jit/runtime/graph_executor.h>
-
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
-PairCurator::PairCurator(LAMMPS *lmp) : Pair(lmp) {
+PairCurator::PairCurator(LAMMPS *lmp) : Pair(lmp)
+{
   restartinfo = 0;
   manybody_flag = 1;
-  compute_uncertainty = 0;
-  debug_mode = 0;
-
-  if(torch::cuda::is_available()){
-    device = torch::kCUDA;
-  }
-  else {
-    device = torch::kCPU;
-  }
-
-  if (comm->me == 0) {
-    std::cout << "CURATOR is using device: " << device << std::endl;
-  }
-
-  if(const char* env_p = std::getenv("CURATOR_DEBUG")){
-    if (comm->me == 0) {
-      std::cout << "PairCurator is in DEBUG mode, since CURATOR_DEBUG is set in the environment" << std::endl;
-    }
-    debug_mode = 1;
-  }
+  single_enable = 0;
+  // A ghost has already contributed to its owner. Owner positions alone
+  // cannot reconstruct the periodic part of the virial from the folded forces.
+  no_virial_fdotr_compute = 1;
+  if (!std::getenv("CURATOR_FORCE_CPU") && torch::cuda::is_available()) device = torch::kCUDA;
 }
 
-PairCurator::~PairCurator(){
+PairCurator::~PairCurator()
+{
+  clear_pair_uncertainty_arrays(this);
   if (allocated) {
     memory->destroy(setflag);
     memory->destroy(cutsq);
-    memory->destroy(type_mapper);
   }
 }
 
-void PairCurator::init_style(){
-  if (atom->tag_enable == 0)
-    error->all(FLERR,"Pair style curator requires atom IDs");
-
-  // need a full neighbor list
+void PairCurator::init_style()
+{
+  if (comm->nprocs != 1)
+    error->all(FLERR, "Curator TorchScript requires one MPI rank");
+  if (!atom->tag_enable) error->all(FLERR, "Curator TorchScript requires atom IDs");
+  if (force->newton_pair) error->all(FLERR, "Raw Curator TorchScript requires newton pair off");
+  if (strcmp(update->unit_style, "metal") != 0)
+    error->all(FLERR, "Curator requires units metal");
   neighbor->add_request(this, NeighConst::REQ_FULL);
-
-  // TODO: I think Newton should be off, enforce this.
-  // The network should just directly compute the total forces
-  // on the "real" atoms, with no need for reverse "communication".
-  // May not matter, since f[j] will be 0 for the ghost atoms anyways.
-  if (force->newton_pair == 1)
-    error->all(FLERR,"Pair style curator requires newton pair off");
 }
 
-double PairCurator::init_one(int i, int j)
+void PairCurator::settings(int narg, char **arg)
 {
-  return cutoff;
+  uncertainties.clear();
+  if (narg == 0) return;
+  if (strcmp(arg[0], "uncertainty") != 0)
+    error->all(FLERR, "Unknown Curator pair_style keyword {}", arg[0]);
+  if (narg == 1) uncertainties["force_sd"] = 0.0;
+  for (int k = 1; k < narg; ++k) uncertainties[arg[k]] = 0.0;
 }
 
-void PairCurator::allocate()
+void PairCurator::coeff(int narg, char **arg)
 {
-  allocated = 1;
-  int n = atom->ntypes;
-
-  memory->create(setflag,n+1,n+1,"pair:setflag");
-  memory->create(cutsq,n+1,n+1,"pair:cutsq");
-  memory->create(type_mapper, n+1, "pair:type_mapper");
-
+  const int n = atom->ntypes;
+  if (narg != n+3 || strcmp(arg[0], "*") || strcmp(arg[1], "*"))
+    error->all(FLERR, "Expected pair_coeff * * file.pt followed by one atomic number per type");
+  if (!allocated) {
+    memory->create(setflag, n+1, n+1, "curator:setflag");
+    memory->create(cutsq, n+1, n+1, "curator:cutsq");
+    allocated = 1;
+  }
+  type_mapper.resize(n+1);
+  for (int i = 1; i <= n; ++i) {
+    int z = utils::inumeric(FLERR, arg[i+2], false, lmp);
+    if (z < 1 || z > 118) error->all(FLERR, "Invalid atomic number {}", z);
+    type_mapper[i] = z;
+    for (int j = i; j <= n; ++j) setflag[i][j] = 1;
+  }
+  torch::jit::ExtraFilesMap metadata{{"cutoff", ""}};
+  try {
+    model = torch::jit::load(arg[2], device, metadata);
+    model.eval();
+    cutoff = std::stod(metadata["cutoff"]);
+  } catch (const std::exception &e) {
+    error->all(FLERR, "Cannot load Curator TorchScript model and cutoff: {}", e.what());
+  }
+  if (!std::isfinite(cutoff) || cutoff <= 0.0)
+    error->all(FLERR, "Invalid Curator model cutoff");
+  for (const auto &p : model.parameters()) {
+    if (p.is_floating_point()) {
+      precision = p.scalar_type();
+      break;
+    }
+  }
+  if (precision != torch::kFloat32 && precision != torch::kFloat64)
+    error->all(FLERR, "Curator TorchScript requires FP32 or FP64 parameters");
+  if (comm->me == 0) utils::logmesg(lmp, "Curator TorchScript on {} (cutoff {})\n", device.str(), cutoff);
 }
 
-void PairCurator::settings(int narg, char **arg) {
-  // "uncertainty" should be after "pair_style" in the input file if you want to calculate uncertainty.
-  if (narg > 0) {
-    if (strcmp(arg[0], "uncertainty") == 0) {
-      compute_uncertainty = 1;
-      uncertainties.clear();
-      if (narg == 1) uncertainties["force_sd"] = 0.0;      // default is to extract force standard deviation
-      else {
-        for (int i = 1; i < narg; ++i) {
-          uncertainties[std::string(arg[i])] = 0.0;
-        }
+c10::Dict<std::string, torch::Tensor> PairCurator::graph()
+{
+  const int n = atom->nlocal;
+  if (list->inum != n) error->all(FLERR, "Curator requires a full neighbor list for all local atoms");
+  std::unordered_map<tagint, int> owners;
+  owners.reserve(n);
+  auto numbers = torch::empty({n}, torch::kInt64);
+  auto z = numbers.accessor<int64_t, 1>();
+  int64_t capacity = 0;
+  for (int i = 0; i < n; ++i) {
+    if (atom->tag[i] <= 0 || !owners.emplace(atom->tag[i], i).second)
+      error->all(FLERR, "Curator requires unique positive owned atom IDs");
+    z[i] = type_mapper[atom->type[i]];
+    capacity += list->numneigh[i];
+  }
+  auto indices = torch::empty({capacity, 2}, torch::kInt64);
+  auto vectors = torch::empty({capacity, 3}, torch::kFloat64);
+  auto edge = indices.accessor<int64_t, 2>();
+  auto diff = vectors.accessor<double, 2>();
+  int64_t count = 0;
+  for (int ii = 0; ii < list->inum; ++ii) {
+    const int i = list->ilist[ii];
+    for (int jj = 0; jj < list->numneigh[i]; ++jj) {
+      const int j = list->firstneigh[i][jj] & NEIGHMASK;
+      double rsq = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        double dx = atom->x[j][k] - atom->x[i][k];
+        diff[count][k] = dx;
+        rsq += dx*dx;
       }
-    }
-    else {
-      error->all(FLERR, "Illegal pair_style command: unknown keyword");
-    }
-  }
-}
-
-void PairCurator::coeff(int narg, char **arg) {
-
-  if (!allocated)
-    allocate();
-
-  int ntypes = atom->ntypes;
-
-  // Should be exactly 3 arguments following "pair_coeff" in the input file.
-  if (narg != (3+ntypes))
-    error->all(FLERR, "Incorrect args for pair coefficients");
-
-  // Ensure I,J args are "* *".
-  if (strcmp(arg[0], "*") != 0 || strcmp(arg[1], "*") != 0)
-    error->all(FLERR, "Incorrect args for pair coefficients");
-
-  for (int i = 1; i <= ntypes; i++)
-    for (int j = i; j <= ntypes; j++)
-      setflag[i][j] = 0;
-
-  // Initiate type mapper
-  for (int i = 1; i<= ntypes; i++){
-      type_mapper[i] = -1;
-  }
-
-  if (comm->me == 0) {
-    std::cout << "Loading model from " << arg[2] << std::endl;
-  }
-
-  
-  std::unordered_map<std::string, std::string> metadata = {
-    {"cutoff", ""},
-  };
-  model = torch::jit::load(std::string(arg[2]), device, metadata);
-  model.eval();
-
-  cutoff = std::stod(metadata["cutoff"]);
-
-  // match lammps types to atomic numbers
-  int counter = 1;
-  for (int i = 3; i < narg; i++){
-      type_mapper[counter] = std::stoi(arg[i]);
-      counter++;
-  }
-  
-  if(debug_mode && comm->me == 0){
-    std::cout << "cutoff" << cutoff << "\n";
-    for (int i = 0; i <= ntypes+1; i++){
-        std::cout << type_mapper[i] << "\n";
+      // Keep nonzero self-images in small periodic boxes.
+      if (rsq >= cutoff*cutoff || rsq <= 1e-20) continue;
+      auto owner = owners.find(atom->tag[j]);
+      if (owner == owners.end()) error->all(FLERR, "Missing local owner for Curator periodic image");
+      edge[count][0] = i;
+      edge[count][1] = owner->second;
+      ++count;
     }
   }
-
-  // set setflag i,j for type pairs where both are mapped to elements
-  for (int i = 1; i <= ntypes; i++)
-    for (int j = i; j <= ntypes; j++)
-        if ((type_mapper[i] >= 0) && (type_mapper[j] >= 0))
-            setflag[i][j] = 1;
-
-}
-
-// Force and energy computation
-void PairCurator::compute(int eflag, int vflag){
-  ev_init(eflag, vflag);
-
-  // Get info from lammps:
-  // Atom positions, including ghost atoms
-  double **x = atom->x;
-  // Atom forces
-  double **f = atom->f;
-  // Whether Newton is on (i.e. reverse "communication" of forces on ghost atoms).
-  // Should probably be off.
-  if (force->newton_pair==1)
-    error->all(FLERR, "Pair style curator requires 'newton off'");
-
-  assert(list->inum==atom->nlocal); // This should be true, if my understanding is correct
-
-  int nlocal = atom->nlocal;
-  int nall = atom->nlocal + atom->nghost;
-  tagint *tag = atom->tag;
-  constexpr double zero_tol = 1e-20;
-  std::unordered_map<tagint, int> owned_index_by_tag;
-  owned_index_by_tag.reserve(nlocal);
-  for (int i = 0; i < nlocal; i++) owned_index_by_tag[tag[i]] = i;
-
-  // Total number of bonds (sum of number of neighbors)
-  int nedges = std::accumulate(list->numneigh, list->numneigh + list->inum, 0);
-  torch::Tensor atomic_numbers_tensor =
-      torch::zeros({nlocal}, torch::TensorOptions().dtype(torch::kInt64));
-  auto atomic_numbers = atomic_numbers_tensor.accessor<long, 1>();
-
-  for (int i = 0; i < nlocal; i++) {
-    int itype = atom->type[i];  // type is 1-based
-    atomic_numbers[i] = type_mapper[itype];
-  }
-
-  // Loop over atoms and neighbors,
-  // store edges and edge_diff
-  // ii follows the order of the neighbor lists,
-  // i follows the order of x, f, etc.
-  std::vector<int64_t> edges(2 * nedges);
-  std::vector<double> edge_diff(3 * nedges);
-  int edge_counter = 0;
-  int skipped_zero_edges = 0;
-  int skipped_self_image_edges = 0;
-  int missing_owned_tag_edges = 0;
-  if (debug_mode) {
-    std::cout << "num_atoms = " << nlocal << std::endl;
-    std::cout << "num_lammps_atoms = " << nall << std::endl;
-    std::cout << "nedges = " << nedges << std::endl;
-    std::cout << "elems = " << atomic_numbers_tensor << std::endl;
-  }
-  if (debug_mode) printf("curator edges: i j xi[:] xj[:]\n");
-  for(int ii = 0; ii < list->inum; ii++){
-    int i = list->ilist[ii];
-    int itype = atom->type[i];
-    if (debug_mode) printf("i_index: %d type: %d num_neigh: %d\n", i, itype, list->numneigh[ii]);
-
-    for(int jj = 0; jj < list->numneigh[ii]; jj++){
-      int j = list->firstneigh[ii][jj];
-      j &= NEIGHMASK;
-
-      double dx = x[j][0] - x[i][0];
-      double dy = x[j][1] - x[i][1];
-      double dz = x[j][2] - x[i][2];
-      double rsq = dx*dx + dy*dy + dz*dz;
-      if (rsq <= zero_tol) {
-          skipped_zero_edges++;
-          if (tag != nullptr && tag[i] == tag[j]) skipped_self_image_edges++;
-          continue;
-      }
-      if (rsq < cutoff*cutoff){
-          auto owned_j = owned_index_by_tag.find(tag[j]);
-          if (owned_j == owned_index_by_tag.end()) {
-              missing_owned_tag_edges++;
-              continue;
-          }
-          edges[2 * edge_counter] = i;
-          edges[2 * edge_counter + 1] = owned_j->second;
-          edge_diff[3 * edge_counter] = dx;
-          edge_diff[3 * edge_counter + 1] = dy;
-          edge_diff[3 * edge_counter + 2] = dz;
-          edge_counter++;
-
-          if (debug_mode){
-              printf("%d %d %.10g %.10g %.10g %.10g\n", i, j,
-                dx,dy,dz,sqrt(rsq));
-          }
-
-      }
-    }
-  }
-  if (debug_mode) {
-    std::cout << "skipped_zero_edges = " << skipped_zero_edges << std::endl;
-    std::cout << "skipped_self_image_edges = " << skipped_self_image_edges << std::endl;
-    std::cout << "missing_owned_tag_edges = " << missing_owned_tag_edges << std::endl;
-  }
-  if (missing_owned_tag_edges > 0)
-    error->all(FLERR, "Pair style curator found ghost neighbors whose tags are not owned locally; current pair_curator graph export only supports local-owned node indexing");
-  if (debug_mode) printf("end curator edges\n");
-
-  // shorten the list before sending to nequip
-  torch::Tensor edges_tensor;
-  torch::Tensor edge_diff_tensor;
-  if (edge_counter > 0) {
-    edges_tensor = torch::from_blob(
-        edges.data(), {edge_counter, 2}, torch::TensorOptions().dtype(torch::kInt64));
-    edge_diff_tensor = torch::from_blob(
-        edge_diff.data(), {edge_counter, 3}, torch::TensorOptions().dtype(torch::kFloat64));
-  } else {
-    edges_tensor = torch::empty({0, 2}, torch::TensorOptions().dtype(torch::kInt64));
-    edge_diff_tensor = torch::empty({0, 3}, torch::TensorOptions().dtype(torch::kFloat64));
-  }
-  edge_diff_tensor = edge_diff_tensor.to(torch::kFloat32);
- 
-  // define curator n_atoms input
-  torch::Tensor n_atoms_tensor = torch::zeros({1}, torch::TensorOptions().dtype(torch::kInt64));
-  n_atoms_tensor[0] = nlocal;
-  torch::Tensor n_pairs_tensor = torch::zeros({1}, torch::TensorOptions().dtype(torch::kInt64));
-  n_pairs_tensor[0] = edge_counter;
-
+  const auto *h = domain->h;
+  auto cell = torch::tensor({h[0], 0., 0., h[5], h[1], 0., h[4], h[3], h[2]}, torch::kFloat64);
+  auto ids = torch::TensorOptions().dtype(torch::kInt64).device(device);
   c10::Dict<std::string, torch::Tensor> input;
-  input.insert("n_atoms", n_atoms_tensor.to(device));
-  input.insert("_n_pairs", n_pairs_tensor.to(device));
-  input.insert("_edge_index" , edges_tensor.to(device));
-  input.insert("_edge_difference", edge_diff_tensor.to(device));
-  input.insert("atomic_numbers", atomic_numbers_tensor.to(device));
+  input.insert("n_atoms", torch::full({1}, n, ids));
+  input.insert("_n_pairs", torch::full({1}, count, ids));
+  input.insert("_edge_index", indices.narrow(0, 0, count).to(device));
+  input.insert("_edge_difference", vectors.narrow(0, 0, count).to(device, precision));
+  input.insert("_image_index", torch::zeros({n}, ids));
+  input.insert("atomic_numbers", numbers.to(device));
+  input.insert("cell", cell.view({1, 3, 3}).to(device, precision));
+  return input;
+}
 
-  if(debug_mode){
-    std::cout << "curator model input:\n";
-    std::cout << "num_atoms:\n" << n_atoms_tensor << "\n";
-    std::cout << "num_pairs:\n" << n_pairs_tensor << "\n";
-    std::cout << "edge_index:\n" << edges_tensor << "\n";
-    std::cout << "edge_difference:\n" << edge_diff_tensor<< "\n";
-    std::cout << "atomic_numbers:\n" << atomic_numbers_tensor << "\n";
+void PairCurator::compute(int eflag, int vflag)
+{
+  ev_init(eflag, vflag);
+  if (vflag_atom || cvflag_atom)
+    error->all(FLERR, "Curator TorchScript does not supply per-atom virials");
+  clear_pair_uncertainty_arrays(this);
+  const int n = atom->nlocal;
+  if (!n) return;
+  const auto output = model.forward({graph()}).toGenericDict();
+  auto read = [&](const std::string &key) {
+    auto it = output.find(key);
+    if (it == output.end() || !it->value().isTensor())
+      error->all(FLERR, "Missing Curator output '{}'. Re-export the model for LAMMPS", key);
+    return it->value().toTensor().detach().to(torch::kCPU, torch::kFloat64).contiguous();
+  };
+  const auto forces = read("forces");
+  if (forces.dim() != 2 || forces.size(0) != n || forces.size(1) != 3)
+    error->all(FLERR, "Curator forces must have shape (nlocal, 3)");
+  if (eflag_global) {
+    const auto energy = read("energy");
+    if (energy.numel() != 1) error->all(FLERR, "Curator energy must be a scalar");
+    eng_vdwl += energy.item<double>();
   }
-
-  std::vector<torch::IValue> input_vector(1, input);
-
-  auto output = model.forward(input_vector).toGenericDict();
-  
-  // get forces
-  torch::Tensor forces_tensor = output.at("forces").toTensor().cpu();
-  auto forces = forces_tensor.accessor<float, 2>();
-
-  // get energy
-  torch::Tensor total_energy_tensor = output.at("energy").toTensor().cpu();
-  // store the total energy where LAMMPS wants it
-  eng_vdwl = total_energy_tensor.data_ptr<float>()[0];
-
-  // get virial
-  auto it = output.find("virial");
-  if (it != output.end()) {
-    torch::Tensor virial_tensor = output.at("virial").toTensor().cpu();
-    torch::Tensor virial_local;
-    if (virial_tensor.dim() == 1) virial_local = virial_tensor;
-    else virial_local = virial_tensor.reshape({-1, virial_tensor.size(-1)})[0];
-    auto pred_virials = virial_local.accessor<float, 1>();
-    // curator uses Voigt notation for virial tensors: xx,yy,zz,yz,xz,xy. lammps: xx,yy,zz,xy,xz,yz
-    virial[0] = pred_virials[0];
-    virial[1] = pred_virials[1];
-    virial[2] = pred_virials[2];
-    virial[3] = pred_virials[5];
-    virial[4] = pred_virials[4];
-    virial[5] = pred_virials[3];
+  if (eflag_atom) {
+    const auto values = read("atomic_energy");
+    if (values.numel() != n) error->all(FLERR, "Expected one Curator energy per atom");
+    for (int i = 0; i < n; ++i) eatom[i] += values.data_ptr<double>()[i];
   }
-
-  // Get uncertainties
-  if (compute_uncertainty) {
-    clear_pair_uncertainty_arrays(this);
-    for (auto& pair : uncertainties) {
-      const std::string &name = pair.first;
-      auto it = output.find(name);
-      if (it != output.end()) {
-        torch::Tensor uncertainty_tensor = output.at(name).toTensor().cpu();
-        if (uncertainty_tensor.numel() == 1) {
-          pair.second = uncertainty_tensor.item<float>();
-        } else if (uncertainty_tensor.numel() == nlocal) {
-          torch::Tensor uncertainty_flat =
-              uncertainty_tensor.reshape({nlocal}).to(torch::kFloat64).contiguous();
-          set_pair_uncertainty_array(
-            this,
-            name,
-            uncertainty_flat.data_ptr<double>(),
-            nlocal
-          );
-        } else {
-          std::string error_msg =
-            "Uncertainty key '" + name + "' must be scalar or have length nlocal.";
-          error->all(FLERR, error_msg.c_str());
-        }
-      } else {
-        std::string error_msg = "Uncertainty key '" + name + "' not found in model output.";
-        error->all(FLERR, error_msg.c_str());
-      }
-    }
+  if (vflag_global) {
+    const auto values = read("virial");
+    if (values.numel() != 6 || values.size(-1) != 6)
+      error->all(FLERR, "Curator requires a six-component global virial");
+    // ASE [xx yy zz yz xz xy] -> LAMMPS [xx yy zz xy xz yz].
+    constexpr int order[] = {0, 1, 2, 5, 4, 3};
+    for (int k = 0; k < 6; ++k) virial[k] += values.data_ptr<double>()[order[k]];
   }
-
-  if(debug_mode){
-    std::cout << "curator model output:\n";
-    std::cout << "forces: " << forces_tensor << "\n";
-    std::cout << "energy: " << total_energy_tensor << "\n";
-    if (compute_uncertainty) {
-      for (const auto& pair : uncertainties) {
-        std::cout << "Key: " << pair.first << ", Value: " << pair.second << std::endl;
-      }
-    }
+  for (auto &entry : uncertainties) {
+    const auto values = read(entry.first);
+    if (values.numel() == 1) entry.second = values.item<double>();
+    else if (values.numel() == n)
+      set_pair_uncertainty_array(this, entry.first, values.data_ptr<double>(), n);
+    else error->all(FLERR, "Curator uncertainty {} must be scalar or per atom", entry.first);
   }
-  
-  // Write forces for local atoms
-  for (int i = 0; i < nlocal; i++) {
-    f[i][0] = forces[i][0];
-    f[i][1] = forces[i][1];
-    f[i][2] = forces[i][2];
-  }
+  auto f = forces.accessor<double, 2>();
+  for (int i = 0; i < n; ++i)
+    for (int k = 0; k < 3; ++k) atom->f[i][k] += f[i][k];
 }
 
 double PairCurator::get_uncertainty(const std::string &name) const {
