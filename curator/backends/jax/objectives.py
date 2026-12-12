@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 
-OUTPUTS = ("energy", "atomic_energy", "forces", "residual_forces", "stress", "virial", "energy_hessian",
+OUTPUTS = ("energy", "atomic_energy", "atomic_charge", "forces", "residual_forces", "stress", "virial", "energy_hessian",
            "energy_hessian_sampled", "energy_hessian_projected")
 _LOSSES = {"MSELoss": "mse", "L1Loss": "mae", "HuberLoss": "huber", "SmoothL1Loss": "smooth_l1",
            "VectorL2MAELoss": "vector_mae", "VectorHuberLoss": "vector_huber"}
@@ -37,7 +37,7 @@ class Target:
             raise ValueError(f"Invalid task.outputs.loss_fn for {self.name!r}: {self.loss}, delta={self.delta}")
         if self.reduction not in ("mean", "per_structure", "per_species"):
             raise ValueError(f"Unsupported task.outputs reduction {self.reduction!r}")
-        if self.reduction == "per_species" and self.prediction not in ("forces", "atomic_energy"):
+        if self.reduction == "per_species" and self.prediction not in ("forces", "atomic_energy", "atomic_charge"):
             raise ValueError("Species-balanced losses require a node property")
         if self.loss.startswith("vector_") and self.prediction not in (
             "forces", "energy_hessian_sampled", "energy_hessian_projected",
@@ -139,7 +139,7 @@ def reference(batch, target):
         return jnp.asarray(values)[row[image].T, axis[image].T, jnp.arange(n)[None, :], :]
     if values is not None:
         return jnp.asarray(values)
-    shapes = {"energy": (g,), "atomic_energy": (n,), "forces": (n, 3),
+    shapes = {"energy": (g,), "atomic_energy": (n,), "atomic_charge": (n,), "forces": (n, 3),
               "residual_forces": (n, 3), "stress": (g, 6), "virial": (g, 6), "energy_hessian": (n, 3, n, 3)}
     if key == "energy_hessian_projected":
         shape = batch["energy_hessian_probe_vectors"].shape
@@ -160,7 +160,7 @@ def _index(batch, prop):
         return graphs
     if prop in ("stress", "virial"):
         return graphs[:, None]
-    if prop == "atomic_energy":
+    if prop in ("atomic_energy", "atomic_charge"):
         return image
     if prop in ("forces", "residual_forces"):
         return image[:, None]
@@ -187,7 +187,7 @@ def valid_mask(batch, target):
         valid &= jnp.asarray(available)[graph] if available.shape == graphs.shape else available
     if prop == "stress":
         valid &= (volume(batch["cell"]) > 0)[:, None]
-    elif prop == "atomic_energy":
+    elif prop in ("atomic_energy", "atomic_charge"):
         valid &= node_mask(batch)
     elif prop in ("forces", "residual_forces"):
         valid &= node_mask(batch)[:, None]
@@ -303,7 +303,7 @@ def errors(predictions, batch, calibration, targets=None):
         mode = target.domain_loss
         if mode == "auto":
             mode = "physical" if jnp.ndim(calibration.scale) else None
-        if mode and not target.is_penalty:
+        if mode and not target.is_penalty and prop != "atomic_charge":
             # Match Torch LitNNP's weighting after computing the standardized loss.
             scale = graph_value(calibration.scale, batch)[graph]
             power = 1 if target.loss == "mae" else 2
