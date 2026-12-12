@@ -255,11 +255,11 @@ def read_user_config(
     global_hydra = hydra.core.global_hydra.GlobalHydra.instance()
     outer_hydra = global_hydra.hydra
     global_hydra.clear()
-    if use_config_dir:
-        context = initialize_config_dir(version_base=None, config_dir=config_path)
-    else:
-        context = initialize(version_base=None, config_path=config_path)
     try:
+        if use_config_dir:
+            context = initialize_config_dir(version_base=None, config_dir=config_path)
+        else:
+            context = initialize(version_base=None, config_path=config_path)
         with context:
             composed_cfg = compose(config_name=config_name, overrides=override_list)
     finally:

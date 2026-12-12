@@ -3,10 +3,9 @@ import logging
 import os
 import socket
 import sys
-from pathlib import Path
 from typing import List, Optional
 
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from .common import (
     argcomplete,
@@ -68,13 +67,15 @@ def run_evaluate_config(config: DictConfig):
             load_weights_only=config.deploy.load_weights_only,
             uncertainty_spec=OmegaConf.select(config, "deploy.uncertainty", default=None),
             return_model=True,
+            device=config.device,
         )
     else:
         model = load_models(config.model_path, config.device)
         model = EnsembleModel(model) if len(model) > 1 else model[0]
 
     evaluator = instantiate(config.evaluator, model=model)
-    evaluator.evaluate(config.datapath)
+    paths = list(config.datapath) if isinstance(config.datapath, ListConfig) else config.datapath
+    evaluator.evaluate(paths)
 
 
 def evaluate_main(argv: Optional[List[str]] = None):
@@ -99,21 +100,6 @@ def evaluate_main(argv: Optional[List[str]] = None):
                 return True
         return False
 
-    def _normalize_device(device: Optional[str]) -> Optional[str]:
-        if device is None or not isinstance(device, str) or not device.startswith("cuda"):
-            return device
-        import torch
-
-        try:
-            cuda_ok = torch.cuda.is_available()
-        except Exception:
-            log.warning("CUDA check failed; falling back to CPU.")
-            return "cpu"
-        if not cuda_ok:
-            log.warning("CUDA not available; falling back to CPU.")
-            return "cpu"
-        return device
-
     def _parse_args(args: Optional[List[str]] = None):
         parser = argparse.ArgumentParser(
             description="Evaluate a Curator model on a dataset",
@@ -124,7 +110,7 @@ def evaluate_main(argv: Optional[List[str]] = None):
         parser.add_argument("-d", "--data", dest="datapath", nargs="+", help="Dataset path(s)")
         parser.add_argument("-m", "--model", dest="model_path", nargs="+", help="Model checkpoint or run directory path(s)")
         parser.add_argument("--training-backend", choices=["torch", "jax"], default="torch")
-        parser.add_argument("--device", type=str, default=None, help="Device for evaluation (default: cuda)")
+        parser.add_argument("--device", type=str, default=None, help="Device for evaluation (Torch defaults to cuda, JAX to cpu)")
         parser.add_argument("--out", type=str, default="evaluate", help="Base output directory (default: ./evaluate)")
         parser.add_argument("--no-plot", action="store_true", help="Disable plotting")
         parser.add_argument("--save-data", action="store_true", help="Save raw predictions/targets to results.npz")
@@ -150,46 +136,25 @@ def evaluate_main(argv: Optional[List[str]] = None):
     if datapath is None or model_path is None:
         raise RuntimeError("Both dataset and model are required for evaluation.")
 
-    if args.training_backend == "jax":
-        from ..config_utils import read_user_config
+    from ..config_utils import read_user_config
 
-        cfg = read_user_config({
-            "training_backend": "jax", "device": args.device, "run_path": args.out,
-            "datapath": datapath, "model_path": model_path,
-            "evaluator": {"batch_size": args.batch_size, "save_data": args.save_data,
-                          "benchmark": args.benchmark, "plot_figure": False},
-        }, config_name="evaluate")
-        run_evaluate_config(cfg)
-        return
-
-    from ..model import EnsembleModel
-    from ..evaluate import Evaluator
-    from ..utils import load_models
-
-    out_base = Path(args.out)
-    out_base.mkdir(parents=True, exist_ok=True)
-    configure_cli_logger(
-        log,
-        os.path.join(str(out_base), "predict.log"),
-        logging.Formatter("%(asctime)s - %(levelname)7s - %(message)s"),
-        stream=True,
-    )
-    log.info("Evaluating datapath=%s", datapath)
-    log.info("Evaluating model_path=%s", model_path)
-    device = _normalize_device(args.device or "cuda")
-
-    models = load_models(model_path, device=device)
-    model = EnsembleModel(models) if len(models) > 1 else models[0]
-    evaluator = Evaluator(
-        model=model,
-        save_data=args.save_data,
-        plot_figure=not args.no_plot,
-        output_dir=args.out,
-        device=device,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        pin_memory=args.pin_memory,
-        benchmark=args.benchmark,
-        benchmark_warmup_batches=args.benchmark_warmup_batches,
-    )
-    evaluator.evaluate(datapath)
+    # Both CLI styles and Python use the same backend dispatch, device fallback,
+    # reader and result writer. Keep the argparse output directory convention.
+    cfg = read_user_config({
+        "training_backend": args.training_backend,
+        "device": args.device,
+        "run_path": args.out,
+        "datapath": datapath,
+        "model_path": model_path,
+        "evaluator": {
+            "output_dir": args.out,
+            "batch_size": args.batch_size,
+            "save_data": args.save_data,
+            "benchmark": args.benchmark,
+            "benchmark_warmup_batches": args.benchmark_warmup_batches,
+            "plot_figure": args.training_backend == "torch" and not args.no_plot,
+            "num_workers": args.num_workers,
+            "pin_memory": args.pin_memory,
+        },
+    }, config_name="evaluate")
+    run_evaluate_config(cfg)

@@ -58,3 +58,22 @@ def test_only_requested_derivatives_require_differentiable_edges():
     assert automatic.compute_forces
     model.set_energy_derivative_scaling(0)
     assert automatic.compute_forces
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_evaluate_cli_shares_resolved_config(tmp_path, monkeypatch, backend):
+    import importlib
+    command = importlib.import_module("curator.commands.evaluate")
+    received = []
+    monkeypatch.setattr(command, "run_evaluate_config", received.append)
+    out = str(tmp_path / "directory with a space")
+    command.evaluate_main(["--training-backend", backend, "--device=cpu", "-m", "saved.ckpt",
+                           "-d", "batch.traj", "--out", out, "--batch-size", "3",
+                           "--num-workers", "2", "--save-data", "--no-plot"])
+    cfg, = received
+    assert cfg.training_backend == backend
+    assert cfg.model_path == ["saved.ckpt"] and cfg.datapath == ["batch.traj"]
+    assert cfg.run_path == cfg.evaluator.output_dir == out
+    assert cfg.device == cfg.evaluator.device == "cpu"
+    assert cfg.evaluator.save_data and not cfg.evaluator.plot_figure
+    assert cfg.evaluator.batch_size == 3 and cfg.evaluator.num_workers == 2

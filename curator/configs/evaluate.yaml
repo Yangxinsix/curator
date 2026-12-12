@@ -12,6 +12,10 @@ evaluator:
     _partial_: True                               # instantiate lazily
     compute_neighbor_list: True                   # build neighbor lists during read
     transforms: []                                # optional preprocessing transforms
+  output_dir: evaluate
+  device: ${device}
+  num_workers: 0
+  pin_memory: null
   batch_size: 8
   save_data: False                                # persist processed dataset to disk
   plot_figure: True                               # generate evaluation plots
