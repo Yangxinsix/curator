@@ -64,16 +64,48 @@ def test_checkpoint_resume_and_evaluation(tmp_path):
     expected = run("continuous", 20)
     partial = run("first", 10)
     assert partial["batch"] == 1
+    assert partial["last_validation"] == 3
+    assert partial["training"]["progress"] == dict(
+        epoch=4, batches=10, updates=10, global_step=10, validation=3, eligible=False,
+    )
+    assert partial["training"]["monitor"]["best_validation"] <= 3
     resumed = run("resumed", 20, partial["last_model_path"])
     assert resumed["step"] == expected["step"] == 20
     assert resumed["lr"] == expected["lr"] < .002
     assert resumed["metrics"] == expected["metrics"]
     assert resumed["bucket_usage"]["3x5x4"]["steps"] == 20
+    assert resumed["training"] == expected["training"]
+    training = resumed["training"]
+    assert training["engine"] == "jax" and training["status"] == "completed"
+    assert training["progress"] == dict(
+        epoch=7, batches=20, updates=20, global_step=20, validation=6, eligible=False,
+    )
+    assert training["metrics"]["val_forces_component_count_global"] == 11
+    assert training["artifacts"] == dict(
+        config="config.yaml", training_log="train.log", metrics_json="metrics.json",
+        best_checkpoint="checkpoints/best.npz", last_checkpoint="checkpoints/last.npz", metrics_csv=None,
+    )
+    for relative_path in training["artifacts"].values():
+        if relative_path is not None:
+            assert (tmp_path / "resumed" / relative_path).is_file()
+    # The diagnostic check at step 10 does not advance the scheduler or enter
+    # the six eligible validation checks shared with the uninterrupted run.
+    def history(name):
+        return [json.loads(line) for line in (tmp_path / name / "train.log").read_text().splitlines()]
+
+    first, second, uninterrupted = history("first"), history("resumed"), history("continuous")
+    assert not first[-1]["complete"] and first[-1]["step"] == 10
+    assert first[:-1] + second == uninterrupted
+    assert [row["step"] for row in uninterrupted if row["complete"]] == [3, 6, 9, 12, 15, 18]
+    assert uninterrupted[-1]["step"] == 20 and not uninterrupted[-1]["complete"]
+    assert training["monitor"]["value"] == uninterrupted[-1]["val_total_loss"]
+    assert resumed["best"] == min(row["val_total_loss"] for row in uninterrupted if row["complete"])
     assert json.loads((tmp_path / "resumed" / "split.json").read_text()) == {
         "train": list(range(5)), "validation": [5, 6], "test": [],
     }
     for key in ["best_model_path", "last_model_path"]:
         with np.load(expected[key]) as a, np.load(resumed[key]) as b:
+            assert set(a.files) == set(b.files)
             for name in a.files:
                 if name == "metadata":
                     assert json.loads(str(a[name]))["progress"] == json.loads(str(b[name]))["progress"]
@@ -91,6 +123,16 @@ def test_checkpoint_resume_and_evaluation(tmp_path):
     assert metrics["forces"]["component_count"] == 34
     assert metrics["forces"]["vector_count"] == 10
     metadata = json.loads((tmp_path / "resumed" / "manifest.json").read_text())
+    assert metadata["training"] == training
+    assert metadata["reporting"] == {"logger": None, "torchmetrics": False}
+    assert metadata["progress"] == {k: resumed[k] for k in metadata["progress"]}
+    assert metadata["progress"]["epoch"] == 6 and metadata["progress"]["batch"] == 2
+    with np.load(resumed["last_model_path"]) as checkpoint:
+        assert json.loads(str(checkpoint["metadata"]))["progress"] == metadata["progress"]
+    for tag in ("best", "last"):
+        assert metadata[tag + "_model_path"] == resumed[tag + "_model_path"] == str(
+            tmp_path / "resumed" / training["artifacts"][tag + "_checkpoint"]
+        )
     assert metadata["calibration"]["scale"] == pytest.approx(
         np.sqrt(sum(2 * (2 * (0.7 + .05*i))**2 for i in (0, 1, 3, 4)) / 23)
     )
