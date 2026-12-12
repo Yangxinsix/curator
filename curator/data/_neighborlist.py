@@ -5,7 +5,7 @@ from torch import nn
 import numpy as np
 from typing import Dict, Tuple, Union, Literal, Optional
 from . import properties
-from ._batched_cell_list import CellListOverflow, Search, directed_edges
+from ._batched_cell_list import CellListOverflow, Search, VerletList, directed_edges
 from ._transform import Transform
 import sys, warnings
 from ase import Atoms
@@ -530,7 +530,10 @@ class BatchedCellList(NeighborListTransform):
     `max_candidates` bounds each intermediate expansion. `max_edges` is
     checked on the complete directed list before neighbor limiting. Either
     overflow retries via Native, or raises when `strict=True`. Only
-    `max_neighbors` changes the physical graph. This is an eager transform.
+    `max_neighbors` changes the physical graph. With `skin > 0`, retain
+    candidates to `cutoff + skin` across MD steps until any atom moves more
+    than half the skin, an image changes or the cell changes. This is an
+    eager transform. Use one instance per independent trajectory.
     """
 
     def __init__(
@@ -544,6 +547,7 @@ class BatchedCellList(NeighborListTransform):
         max_candidates: int = 2_000_000,
         max_edges: Optional[int] = None,
         strict: bool = False,
+        skin: float = 0.,
     ):
         super().__init__(cutoff, requires_grad, return_distance, max_neighbors)
         if not math.isfinite(cutoff) or cutoff <= 0:
@@ -556,6 +560,25 @@ class BatchedCellList(NeighborListTransform):
         self.strict = strict
         self.last_fallback_reason = None
         self.overflow_count = 0
+        if not math.isfinite(skin) or skin < 0:
+            raise ValueError("skin must be finite and nonnegative")
+        self.skin = skin
+        self._cache = None
+        self.rebuilds = 0
+        self.cache_hits = 0
+
+    def clear_cache(self):
+        self._cache = None
+
+    def __getstate__(self):
+        # Never pack trajectory positions or stale candidate lists in models.
+        state = super().__getstate__()
+        state["_cache"] = None
+        return state
+
+    def _apply(self, fn, *args, **kwargs):
+        self.clear_cache()
+        return super()._apply(fn, *args, **kwargs)
 
     def _build_neighbor_list(self, pos: torch.Tensor, cell: torch.Tensor) -> properties.Type:
         return self.forward({properties.positions: pos, properties.cell: cell})
@@ -576,9 +599,22 @@ class BatchedCellList(NeighborListTransform):
         else:
             cell = cell.to(pos.device).reshape(len(counts), 3, 3)
         search = Search(pos, counts, cell, axes)
-        half = search.build(self.cutoff, self.max_candidates)
-        if self.max_edges is not None and 2 * len(half.i) > self.max_edges:
-            raise CellListOverflow(f"need {2 * len(half.i)} directed edges, max_edges={self.max_edges}")
+        radius = self.cutoff + self.skin
+        if self.skin and self._cache is not None and self._cache.reusable(
+            search, pos, counts, axes, radius, self.skin
+        ):
+            self.cache_hits += 1
+            half = self._cache.edges
+        else:
+            self.clear_cache()
+            self.rebuilds += 1
+            half = search.build(radius, self.max_candidates, include_coincident=bool(self.skin))
+            if self.max_edges is not None and 2 * len(half.i) > self.max_edges:
+                raise CellListOverflow(f"need {2 * len(half.i)} directed edges, max_edges={self.max_edges}")
+            if self.skin:
+                self._cache = VerletList(search, pos, counts, axes, radius, half)
+        if self.skin:
+            half = search.active(half, self.cutoff)
         pair, shift, disp, diff, distance = directed_edges(half, search.frames, pos, cell)
         result = {properties.edge_idx: pair, "_cell_shift": shift, properties.edge_diff: diff}
         if self.return_cell_displacements:
@@ -640,12 +676,13 @@ class BatchNeighborList(nn.Module):
         max_candidates: int = 2_000_000,
         max_edges: Optional[int] = None,
         strict: bool = False,
+        skin: float = 0.,
     ) -> None:
         super().__init__()
         self.requires_grad = requires_grad
         self.return_distance = return_distance
-        if neighbor_list != "Batched" and (max_candidates != 2_000_000 or max_edges is not None or strict):
-            raise ValueError("capacity and strict options require neighbor_list='Batched'")
+        if neighbor_list != "Batched" and (max_candidates != 2_000_000 or max_edges is not None or strict or skin):
+            raise ValueError("capacity, skin and strict options require neighbor_list='Batched'")
         if isinstance(neighbor_list, str):
             options = {
                 "requires_grad": requires_grad,
@@ -655,7 +692,7 @@ class BatchNeighborList(nn.Module):
             }
             if neighbor_list == 'Batched':
                 self.neighbor_list = BatchedCellList(
-                    cutoff, max_candidates=max_candidates, max_edges=max_edges, strict=strict, **options
+                    cutoff, max_candidates=max_candidates, max_edges=max_edges, strict=strict, skin=skin, **options
                 )
             elif neighbor_list == 'MatScipy':
                 self.neighbor_list = MatScipyNeighborList(cutoff, **options)

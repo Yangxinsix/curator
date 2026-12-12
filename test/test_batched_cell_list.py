@@ -176,3 +176,61 @@ def test_cuda_directed_order_geometry_and_painn():
         for limit in (None, 4):
             _compare(_mixed(dtype), 4.85, limit, device="cuda")
     _painn_comparison("cuda")
+
+
+def test_verlet_reuse_restores_coincident_and_newly_closest_neighbors():
+    nl = BatchNeighborList(1., neighbor_list="Batched", skin=0.4, max_neighbors=1, strict=True)
+    ref = BatchNeighborList(1., max_neighbors=1)
+    positions = torch.tensor([[0., 0., 0.], [0., 0., 0.], [1.05, 0., 0.], [2.04, 0., 0.]])
+    data = {p.positions: positions, p.n_atoms: torch.tensor([4])}
+    for step in range(4):
+        if step:
+            positions[1, 0] += 0.05
+            positions[2, 0] -= 0.03
+        graph, expected = nl(data.copy()), ref(data.copy())
+        for key in (p.edge_idx, p.n_pairs, "_cell_shift", p.edge_diff):
+            torch.testing.assert_close(graph[key], expected[key])
+    assert nl.neighbor_list.rebuilds == 1
+    assert nl.neighbor_list.cache_hits == 3
+    positions[1, 0] += 0.1
+    nl(data)
+    assert nl.neighbor_list.rebuilds == 2
+
+
+def test_verlet_rebuild_conditions_and_new_autograd_graph():
+    from curator.data._neighborlist import BatchedCellList
+
+    nl = BatchedCellList(1., skin=.4, return_distance=True, strict=True)
+    data = {p.cell: torch.eye(3) * 2., p.pbc: torch.tensor([True] * 3)}
+    for x, rebuilds in ((.2, 1), (.21, 1), (-.01, 2), (.01, 3)):
+        pos = torch.tensor([[x, 0., 0.], [1.7, 0., 0.]], requires_grad=True)
+        graph = nl({**data, p.positions: pos})
+        grad, = torch.autograd.grad(graph[p.edge_dist].sum(), pos)
+        torch.testing.assert_close(grad[:, 0], torch.tensor([2., -2.]))
+        assert nl.rebuilds == rebuilds
+    data[p.cell][0, 0] += 0.1
+    nl({**data, p.positions: pos})
+    data[p.pbc][1] = False
+    nl({**data, p.positions: pos})
+    assert nl.rebuilds == 5
+    assert nl.__getstate__()["_cache"] is None
+    nl.clear_cache()
+    nl({**data, p.positions: pos})
+    assert nl.rebuilds == 6
+
+
+def test_ase_reader_can_reuse_verlet_candidates():
+    from ase import Atoms
+    from curator.data import AseDataReader
+    from curator.data._neighborlist import BatchedCellList
+
+    atoms = Atoms("HH", positions=[[.25, .25, .25], [1.72, .25, .25]], pbc=True, cell=[2] * 3)
+    graph = BatchedCellList(1., skin=.2, strict=True)
+    reader = AseDataReader(cutoff=1., transforms=[graph])
+    for _ in range(3):
+        output = reader(atoms)
+        expected = AseDataReader(cutoff=1.)(atoms)
+        torch.testing.assert_close(output[p.edge_diff], expected[p.edge_diff])
+        atoms.positions[0, 0] += .02
+    assert graph.cache_hits == 2
+    assert len(reader.transforms) == 1

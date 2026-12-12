@@ -79,6 +79,14 @@ def _reciprocal(cell: Tensor, pbc: Tensor) -> Tensor:
     return torch.where(full[:, None, None], inverse, active.transpose(1, 2) @ inverse)
 
 
+def _distance(squared: Tensor) -> Tensor:
+    # Some CPU Torch kernels approximate FP64 sqrt by one ulp, enough
+    # to change which equal-distance edge survives a neighbor cap.
+    if squared.device.type == "cpu":
+        return torch.from_numpy(np.sqrt(squared.numpy()))
+    return squared.sqrt()
+
+
 class Search:
     """One geometry snapshot. Only discrete neighbor selection is detached."""
 
@@ -136,7 +144,7 @@ class Search:
         query, slot = _expand(end - start, capacity, "candidate pairs")
         return order[start[query] + slot], row[query]
 
-    def build(self, radius: float, capacity: int) -> HalfEdges:
+    def build(self, radius: float, capacity: int, *, include_coincident: bool = False) -> HalfEdges:
         if not self.frames.numel():
             return HalfEdges(self.frames, self.frames, self.images, self.wrapped[:, 0])
         j, shift, shifted = self._images(radius, capacity)
@@ -145,17 +153,61 @@ class Search:
         delta = shifted[row] - self.wrapped[i]
         dx, dy, dz = delta.square().unbind(-1)
         d2 = dx + dy + dz
-        valid = (d2 <= radius**2 + 1e-12) & (d2 > 1e-24)
+        valid = d2 <= radius**2 + 1e-12
+        if not include_coincident:
+            valid &= d2 > 1e-24
         valid &= (i < j) | (shift != 0).any(-1)
         i, j = i[valid], j[valid]
         # Within each (i,j) the enumeration already has increasing shifts.
         order = torch.argsort(i * len(self.frames) + j, stable=True)
         offset = shift[valid] + self.images[i] - self.images[j]
-        # Some CPU Torch kernels approximate FP64 sqrt by one ulp, enough
-        # to change which equal-distance edge survives a neighbor cap.
-        squared = d2[valid][order]
-        distance = squared.sqrt() if squared.is_cuda else torch.from_numpy(np.sqrt(squared.numpy()))
-        return HalfEdges(i[order], j[order], offset[order], distance)
+        return HalfEdges(i[order], j[order], offset[order], _distance(d2[valid][order]))
+
+    def active(self, candidates: HalfEdges, radius: float) -> HalfEdges:
+        """Refilter *all* Verlet candidates, before any max_neighbors cap."""
+        i, j, offset, _ = candidates
+        frame = self.frames[j]
+        shift = offset + self.images[j] - self.images[i]
+        shifted = self.wrapped[j] + _multiply(shift, self.cell[frame])
+        dx, dy, dz = (shifted - self.wrapped[i]).square().unbind(-1)
+        d2 = dx + dy + dz
+        keep = (d2 <= radius**2 + 1e-12) & (d2 > 1e-24)
+        # Native checks the image box before the squared distance tolerance.
+        keep &= ((shifted >= self.lower[frame] - radius) &
+                 (shifted <= self.upper[frame] + radius)).all(-1)
+        extent = (radius * torch.linalg.vector_norm(self.inverse, dim=1)).ceil().long()
+        keep &= (shift.abs() <= extent[frame]).all(-1)
+        return HalfEdges(i[keep], j[keep], offset[keep], _distance(d2[keep]))
+
+
+class VerletList:
+    """Detached candidate snapshot. Geometry and neighbor ranks are never cached."""
+
+    def __init__(self, search: Search, pos: Tensor, counts: Tensor, axes: Tensor,
+                 radius: float, edges: HalfEdges):
+        self.edges = edges
+        self.radius = radius
+        self.pos = pos.detach().clone()
+        self.cell = search.cell.clone()
+        self.axes = axes.clone()
+        self.counts = counts.clone()
+        self.images = search.images
+
+    def reusable(self, search: Search, pos: Tensor, counts: Tensor, axes: Tensor,
+                 radius: float, skin: float) -> bool:
+        if (self.radius != radius or self.pos.shape != pos.shape or self.pos.device != pos.device
+                or self.pos.dtype != pos.dtype or self.counts.shape != counts.shape):
+            return False
+        # Rebuild when an atom crosses an image boundary even if the raw step
+        # was small: Native may reverse its half-edge and change stable ties.
+        moved = pos.detach().double() - self.pos.double()
+        return bool(
+            (self.cell == search.cell).all()
+            & (self.axes == axes).all()
+            & (self.counts == counts).all()
+            & (self.images == search.images).all()
+            & (moved.square().sum(-1) <= (skin * 0.5) ** 2).all()
+        )
 
 
 def directed_edges(edges: HalfEdges, frames: Tensor, positions: Tensor, cell: Tensor):
