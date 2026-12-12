@@ -1,7 +1,7 @@
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
@@ -87,8 +87,11 @@ class Evaluator:
     def _resolve_output_dir(self, datapath: Union[str, List[str], Dataset, DataLoader]) -> Path:
         if isinstance(datapath, (str, Path)):
             tag = Path(datapath).stem or "dataset"
-        elif isinstance(datapath, list) and datapath:
-            tag = Path(datapath[0]).stem if len(datapath) == 1 else "multi_dataset"
+        elif isinstance(datapath, (list, tuple)) and datapath:
+            if len(datapath) > 1:
+                tag = "multi_dataset"
+            else:
+                tag = Path(datapath[0]).stem if isinstance(datapath[0], (str, Path)) else "dataset"
         elif isinstance(datapath, DataLoader):
             tag = datapath.dataset.__class__.__name__ if hasattr(datapath, "dataset") else "dataloader"
         elif isinstance(datapath, Dataset):
@@ -97,21 +100,9 @@ class Evaluator:
             tag = "dataset"
         return (self.output_dir / tag).resolve()
 
-    def _iter_dataset_transforms(self, dataset) -> Iterable[object]:
-        seen = set()
-
-        def visit(obj):
-            obj_id = id(obj)
-            if obj_id in seen:
-                return
-            seen.add(obj_id)
-            for transform in getattr(obj, "transforms", []) or []:
-                yield transform
-            nested = getattr(obj, "dataset", None)
-            if nested is not None:
-                yield from visit(nested)
-
-        yield from visit(dataset)
+    @property
+    def _units(self):
+        return {"energy": self.energy_unit, "forces": self.force_unit}
 
     def evaluate(
         self,
@@ -178,8 +169,10 @@ class Evaluator:
             "num_structures": 0,
             "energy_true": [],
             "energy_pred": [],
+            "energy_frame_index": [],
             "forces_true": [],
             "forces_pred": [],
+            "forces_frame_index": [],
             "atomic_numbers": [],
             "n_atoms": [],
         }
@@ -195,22 +188,11 @@ class Evaluator:
                 properties.energy_hessian, properties.energy_hessian_sampled, properties.energy_hessian_projected,
             )
         )
-        if needs_grad:
-            from curator.data._neighborlist import NeighborListTransform
-
-            for transform in getattr(reader, "transforms", []) or []:
-                if isinstance(transform, NeighborListTransform):
-                    transform.requires_grad = True
-
+        # Enable differentiation on the collated batch after worker transfer.
+        # A worker cannot send tensors with a live autograd graph via its queue.
         owned_dataset = None
         if isinstance(datapath, (Dataset, DataLoader)):
             dataset = datapath
-            if needs_grad:
-                from curator.data._neighborlist import NeighborListTransform
-
-                for transform in self._iter_dataset_transforms(dataset):
-                    if isinstance(transform, NeighborListTransform):
-                        transform.requires_grad = True
         else:
             dataset = AseDataset(
                 datapath,
@@ -272,6 +254,12 @@ class Evaluator:
                     flags=apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE,
                     extra_columns=extra_columns,
                 )
+            stored_units = db.get_info("units")
+            if stored_units is not None and stored_units != self._units:
+                db.close()
+                raise ValueError("Cannot append predictions with different energy or force units.")
+            if stored_units is None and not len(db):
+                db.set_info("units", self._units)
         elif batch_columns or output_columns:
             raise ValueError("`sqlite_output` is required when sqlite column mappings are provided.")
 
@@ -294,6 +282,8 @@ class Evaluator:
 
                 graphs = _valid_graphs(batch)
                 counts = batch[properties.n_atoms].detach().cpu().numpy().reshape(-1)
+                if self.save_data:
+                    frame_index = start_index + labels["num_structures"] + graphs.cumsum() - 1
                 labels["num_structures"] += int(graphs.sum())
                 true_energy = batch.get(properties.energy)
                 if isinstance(true_energy, torch.Tensor):
@@ -338,6 +328,8 @@ class Evaluator:
                     labels["energy_true"].extend(true_energy[keep].tolist())
                     labels["energy_pred"].extend(pred_energy[keep].tolist())
                     labels["n_atoms"].extend(counts[keep].tolist())
+                    if self.save_data:
+                        labels["energy_frame_index"].extend(frame_index[keep].tolist())
 
                 if pred_forces is not None and true_forces is not None:
                     keep = np.repeat(_valid_labels(batch, properties.forces, graphs), counts)
@@ -347,6 +339,8 @@ class Evaluator:
                     if keep.any():
                         labels["forces_true"].append(true_forces[keep])
                         labels["forces_pred"].append(pred_forces[keep])
+                        if self.save_data:
+                            labels["forces_frame_index"].append(np.repeat(frame_index, counts)[keep])
                         if properties.Z in batch:
                             labels["atomic_numbers"].append(batch[properties.Z].detach().cpu().numpy()[keep])
 
@@ -365,7 +359,8 @@ class Evaluator:
 
     def calculate_metrics(self, labels: Dict[str, Any]) -> Dict[str, Any]:
         metrics = {
-            "num_structures": labels["num_structures"] if labels["num_structures"] else len(labels["energy_true"])
+            "num_structures": labels["num_structures"] if labels["num_structures"] else len(labels["energy_true"]),
+            "units": self._units,
         }
         if labels["energy_true"]:
             e_true = np.asarray(labels["energy_true"])
@@ -395,6 +390,7 @@ class Evaluator:
                 "rmse": float(np.sqrt(np.mean(components ** 2))),
                 "count": int(f_true.shape[0]),
                 "component_count": int(components.size),
+                "vector_count": int(complete.sum()),
             }
             if f_norm.size:
                 metrics["forces"]["norm_mae"] = float(np.mean(f_norm))
@@ -431,9 +427,13 @@ class Evaluator:
             if labels["energy_true"]:
                 payload["energy_true"] = np.asarray(labels["energy_true"])
                 payload["energy_pred"] = np.asarray(labels["energy_pred"])
+                if labels.get("energy_frame_index"):
+                    payload["energy_frame_index"] = np.asarray(labels["energy_frame_index"])
             if labels["forces_true"]:
                 payload["forces_true"] = np.concatenate(labels["forces_true"], axis=0)
                 payload["forces_pred"] = np.concatenate(labels["forces_pred"], axis=0)
+                if labels.get("forces_frame_index"):
+                    payload["forces_frame_index"] = np.concatenate(labels["forces_frame_index"])
                 if labels["atomic_numbers"]:
                     payload["atomic_numbers"] = np.concatenate(labels["atomic_numbers"], axis=0)
             if payload:

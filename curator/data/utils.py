@@ -95,9 +95,9 @@ def read_trajectory(ase_db, *args, **kwargs):
         if ase_db.startswith(("http://", "https://")):
             return _prepare_data_source(ase_db)
         db = _read_trajectory_path(ase_db, *args, **kwargs)
-    elif isinstance(ase_db, (list, ListConfig)):
+    elif isinstance(ase_db, (list, tuple, ListConfig)):
         if all(isinstance(item, Atoms) for item in ase_db):
-            return ase_db
+            return list(ase_db) if isinstance(ase_db, tuple) else ase_db
         parts = []
         for item in ase_db:
             if isinstance(item, Atoms):
