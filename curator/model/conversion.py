@@ -1,3 +1,5 @@
+"""Model transform registry, weight transfer, and external MACE and NequIP conversion."""
+
 from __future__ import annotations
 
 import copy
@@ -23,8 +25,8 @@ from curator.layer import (
     GlobalRescaleShift,
     GradientOutput,
     MACEAtomwiseNN,
-    MultiDomainAtomwiseNN,
-    MultiDomainMACEAtomwiseNN,
+    MultiDomainAtomwiseNN as MultiDomainAtomwiseNN,
+    MultiDomainMACEAtomwiseNN as MultiDomainMACEAtomwiseNN,
     PairRepulsionEnergy,
     PairwiseDistance,
     RealAgnosticDensityInteractionBlock,
@@ -38,10 +40,25 @@ from curator.layer._rescale import MultiDomainRescaleShift
 
 from .base import NeuralNetworkPotential
 from .mace import MACE
-from .multi_domain import MultiDomainPotential, apply_domain_set
+from .multi_domain import (
+    MultiDomainPotential,
+    apply_domain_set,
+    convert_multi_to_selected_domains,
+    convert_multi_to_single_domain,
+    convert_single_to_multi_domain,
+    # Retain lookup paths used by older callers and pickles.
+    _available_model_domains as _available_model_domains,
+    _resolve_domain_selector as _resolve_domain_selector,
+    _resolve_model_domains as _resolve_model_domains,
+)
 from .nequip import Nequip
 
 logger = logging.getLogger(__name__)
+
+_convert_single_to_multi_domain_impl = convert_single_to_multi_domain
+_convert_multi_to_single_domain_impl = convert_multi_to_single_domain
+_convert_multi_to_selected_domains_impl = convert_multi_to_selected_domains
+
 
 def _load_state_dict_by_shape(
     module: torch.nn.Module,
@@ -153,263 +170,6 @@ def _load_pretrained_weights_from_model_impl(
     loaded += _load_energy_readout_from_source(target_model, source_model)
     return loaded
 
-def _available_model_domains(model: torch.nn.Module) -> List[str]:
-    readout = getattr(getattr(model, "representation", None), "readout", None)
-    domain_modules = getattr(readout, "domain_modules", None)
-    if isinstance(domain_modules, torch.nn.ModuleDict) and len(domain_modules) > 0:
-        return [str(domain) for domain in domain_modules.keys()]
-
-    for module in getattr(model, "output_modules", []):
-        domain_modules = getattr(module, "domain_modules", None)
-        if isinstance(domain_modules, torch.nn.ModuleDict) and len(domain_modules) > 0:
-            return [str(domain) for domain in domain_modules.keys()]
-    return []
-
-
-def _resolve_domain_selector(
-    available: List[str],
-    selector: Optional[Union[str, int]],
-) -> str:
-    if not available:
-        raise ValueError("At least one domain must be available.")
-
-    if selector is None:
-        return available[-1]
-    if isinstance(selector, int):
-        if selector < 0 or selector >= len(available):
-            raise ValueError(
-                f"Domain index {selector} out of range for available domains {available}."
-            )
-        return available[selector]
-
-    token = str(selector).strip()
-    if token == "" or token == "last":
-        return available[-1]
-    if token in available:
-        return token
-
-    try:
-        index = int(token)
-    except ValueError as exc:
-        raise ValueError(
-            f"Domain selector {token!r} not found in available domains {available}."
-        ) from exc
-
-    if 0 <= index < len(available):
-        return available[index]
-    raise ValueError(
-        f"Domain selector {token!r} not found in available domains {available}."
-    )
-
-
-def _resolve_model_domains(
-    model: torch.nn.Module,
-    domains: Optional[Union[str, int, List[Union[str, int]]]] = None,
-) -> List[str]:
-    available = _available_model_domains(model)
-    if not available:
-        raise TypeError(f"Expected a multi-domain model, got {type(model)}.")
-    if domains is None:
-        return [available[-1]]
-
-    raw_domains: List[Union[str, int]]
-    if isinstance(domains, (str, int)):
-        raw_domains = [domains]
-    else:
-        raw_domains = list(domains)
-
-    selected: List[str] = []
-    for raw in raw_domains:
-        if isinstance(raw, str) and raw.strip() == "":
-            continue
-        resolved = _resolve_domain_selector(available, raw)
-        if resolved not in selected:
-            selected.append(resolved)
-
-    if not selected:
-        raise ValueError("At least one domain must be selected.")
-    return selected
-
-def _convert_single_to_multi_domain_impl(
-    model: torch.nn.Module,
-    *,
-    template_domain: str = "0",
-    domains: Optional[List[Union[str, int]]] = None,
-    heads_by_domain: Optional[Dict[str, List[Any]]] = None,
-) -> MultiDomainPotential:
-    raw_domains = domains if domains is not None else [template_domain]
-    target_domains = [str(domain).strip() for domain in raw_domains]
-    target_domains = [domain for idx, domain in enumerate(target_domains) if domain and domain not in target_domains[:idx]]
-    if not target_domains:
-        raise ValueError("At least one target domain must be provided.")
-
-    if isinstance(model, MultiDomainPotential):
-        if target_domains == _available_model_domains(model):
-            return model
-        converted = copy.deepcopy(model)
-        template = _resolve_domain_selector(_available_model_domains(model), template_domain)
-        apply_domain_set(
-            converted,
-            target_domains,
-            mode="replace",
-            template_domain=template,
-            init_strategy="copy",
-        )
-        converted._initialized = getattr(model, "_initialized", False)
-        converted.train(model.training)
-        return converted
-
-    normalized_heads_by_domain = (
-        {str(domain): list(heads) for domain, heads in heads_by_domain.items()}
-        if heads_by_domain
-        else None
-    )
-    representation = getattr(model, "representation", None)
-    if representation is None:
-        raise TypeError("Expected a model with a `representation` attribute.")
-
-    readout = getattr(representation, "readout", None)
-    domain_modules = getattr(readout, "domain_modules", None)
-    if not isinstance(domain_modules, torch.nn.ModuleDict) or len(domain_modules) == 0:
-        export_fn = getattr(representation, "export_init_kwargs", None)
-        if not callable(export_fn):
-            raise TypeError(
-                f"{representation.__class__.__name__} does not implement export_init_kwargs()."
-            )
-
-        readout_cls = (
-            MultiDomainMACEAtomwiseNN
-            if representation.__class__.__name__ == "MACE"
-            else MultiDomainAtomwiseNN
-        )
-        rep_kwargs = dict(export_fn())
-        rep_kwargs.setdefault("heads", list(getattr(representation, "heads", None) or []))
-        template_heads = list(getattr(readout, "heads", None) or [])
-        domain_heads = {
-            domain: list((normalized_heads_by_domain or {}).get(domain, template_heads))
-            for domain in target_domains
-        }
-        readout_kwargs: Dict[str, Any] = {"domains": target_domains}
-        if any(domain_heads.values()):
-            readout_kwargs["heads_by_domain"] = domain_heads
-        rep_kwargs["readout"] = partial(readout_cls, **readout_kwargs)
-
-        new_representation = representation.__class__(**rep_kwargs)
-        rep_state_dict = {}
-        for key, value in representation.state_dict().items():
-            if key.startswith("readout.domain_modules."):
-                rep_state_dict[key] = value
-            elif key.startswith("readout."):
-                suffix = key[len("readout.") :]
-                for domain in target_domains:
-                    rep_state_dict[f"readout.domain_modules.{domain}.{suffix}"] = value
-        for name, child in representation.named_children():
-            if not name.startswith("readout"):
-                setattr(new_representation, name, child)
-        new_representation.train(representation.training)
-        new_representation.load_state_dict(rep_state_dict, strict=False)
-        base_model = model.clone_with_representation(new_representation)
-        base_model._initialized = getattr(model, "_initialized", False)
-        base_model.train(model.training)
-    else:
-        base_model = model
-
-    output_modules = []
-    for module in getattr(base_model, "output_modules", []):
-        if isinstance(module, GlobalRescaleShift):
-            multi_domain_module = MultiDomainRescaleShift(heads=list(module.heads))
-            for domain in target_domains:
-                multi_domain_module.domain_modules[domain] = copy.deepcopy(module)
-            multi_domain_module.train(module.training)
-            output_modules.append(multi_domain_module)
-        else:
-            output_modules.append(module)
-
-    converted = MultiDomainPotential(
-        representation=base_model.representation,
-        input_modules=list(base_model.input_modules),
-        output_modules=output_modules,
-        model_outputs=list(base_model.model_outputs),
-        heads=getattr(base_model, "heads", None),
-    )
-    current_domains = _available_model_domains(converted)
-    if current_domains != target_domains:
-        apply_domain_set(
-            converted,
-            target_domains,
-            mode="replace",
-            template_domain=current_domains[0] if current_domains else target_domains[0],
-            init_strategy="copy",
-        )
-    converted._initialized = getattr(model, "_initialized", False)
-    converted.train(model.training)
-    if not isinstance(converted, MultiDomainPotential):
-        raise TypeError(f"Expected MultiDomainPotential after promotion, got {type(converted)}")
-    return converted
-
-
-def _convert_multi_to_single_domain_impl(
-    model: torch.nn.Module,
-    *,
-    domain: Optional[Union[str, int]] = "last",
-) -> NeuralNetworkPotential:
-    selected_domain = _resolve_model_domains(model, domains=domain)[0]
-
-    representation = copy.deepcopy(model.representation)
-    readout_domains = getattr(getattr(representation, "readout", None), "domain_modules", None)
-    if not isinstance(readout_domains, torch.nn.ModuleDict) or len(readout_domains) == 0 or selected_domain not in readout_domains:
-        raise TypeError("Expected multi-domain representation readout for single-domain conversion.")
-    representation.readout = copy.deepcopy(readout_domains[selected_domain])
-
-    output_modules: List[torch.nn.Module] = []
-    for module in getattr(model, "output_modules", []):
-        domain_modules = getattr(module, "domain_modules", None)
-        if not isinstance(domain_modules, torch.nn.ModuleDict) or len(domain_modules) == 0:
-            output_modules.append(copy.deepcopy(module))
-            continue
-        if selected_domain not in domain_modules:
-            raise ValueError(
-                f"Domain {selected_domain!r} not found in output module {module.__class__.__name__}."
-            )
-        output_modules.append(copy.deepcopy(domain_modules[selected_domain]))
-
-    single_model = NeuralNetworkPotential(
-        representation=representation,
-        input_modules=[copy.deepcopy(module) for module in getattr(model, "input_modules", [])],
-        output_modules=output_modules,
-        model_outputs=list(getattr(model, "model_outputs", [])),
-        heads=getattr(model, "heads", None),
-    )
-    single_model._initialized = getattr(model, "_initialized", False)
-    single_model.train(model.training)
-    return single_model
-
-
-def _convert_multi_to_selected_domains_impl(
-    model: torch.nn.Module,
-    *,
-    domains: Optional[Union[str, int, List[Union[str, int]]]] = None,
-) -> Union[NeuralNetworkPotential, MultiDomainPotential]:
-    selected_domains = _resolve_model_domains(model, domains=domains)
-    if len(selected_domains) == 1:
-        return convert_multi_to_single_domain(model, domain=selected_domains[0])
-
-    if not isinstance(model, MultiDomainPotential):
-        raise TypeError(f"Expected MultiDomainPotential, got {type(model)}")
-
-    converted = copy.deepcopy(model)
-    from .multi_domain import apply_domain_set
-
-    apply_domain_set(
-        converted,
-        selected_domains,
-        mode="replace",
-        template_domain=selected_domains[0],
-        init_strategy="copy",
-    )
-    converted._initialized = getattr(model, "_initialized", False)
-    converted.train(model.training)
-    return converted
 
 def _load_external_mapping(
     module: torch.nn.Module,
@@ -1526,38 +1286,6 @@ def load_pretrained_weights_from_model(
     source_model: torch.nn.Module,
 ) -> int:
     return _load_pretrained_weights_from_model_impl(target_model, source_model)
-
-
-# Domain transforms
-def convert_single_to_multi_domain(
-    model: torch.nn.Module,
-    *,
-    template_domain: str = "0",
-    domains: Optional[List[Union[str, int]]] = None,
-    heads_by_domain: Optional[Dict[str, List[Any]]] = None,
-) -> MultiDomainPotential:
-    return _convert_single_to_multi_domain_impl(
-        model,
-        template_domain=template_domain,
-        domains=domains,
-        heads_by_domain=heads_by_domain,
-    )
-
-
-def convert_multi_to_single_domain(
-    model: torch.nn.Module,
-    *,
-    domain: Optional[Union[str, int]] = "last",
-) -> NeuralNetworkPotential:
-    return _convert_multi_to_single_domain_impl(model, domain=domain)
-
-
-def convert_multi_to_selected_domains(
-    model: torch.nn.Module,
-    *,
-    domains: Optional[Union[str, int, List[Union[str, int]]]] = None,
-) -> Union[NeuralNetworkPotential, MultiDomainPotential]:
-    return _convert_multi_to_selected_domains_impl(model, domains=domains)
 
 
 # MACE import/export transforms
