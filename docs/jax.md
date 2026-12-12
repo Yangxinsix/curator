@@ -200,7 +200,7 @@ curator-evaluate --training-backend jax --model ../../runs/jax-qeq \
     --batch-size 1 --save-data --out ../../runs/jax-qeq/eval
 ```
 
-JAX QEq minimizes a Gaussian-charge energy under each structure's total charge from `atoms.info["total_charge"]` (default zero). It supports isolated structures and nonsingular fully periodic 3D cells. Forces differentiate the full energy. The residual penalty uses the derivative of the local electronegativity and hardness terms. This differs from the older Torch projected-charge and point-charge Ewald model. The dense solve scales cubically in padded atom count. For periodic cells check convergence with `++model.representation.qeq_reciprocal_shell=8` and larger values. The default Gaussian width is 0.8 Å.
+JAX QEq minimizes a Gaussian-charge energy under each structure's total charge from `atoms.info["total_charge"]` (default zero). It supports isolated structures and nonsingular fully periodic 3D cells. A shared electronegativity bias contributes its value times the prescribed total charge to the graph energy. It leaves the equilibrium charges and forces unchanged. Forces differentiate the full energy. The residual penalty uses the derivative of the local electronegativity and hardness terms. This differs from the older Torch projected-charge and point-charge Ewald model. The dense solve scales cubically in padded atom count. For periodic cells check convergence with `++model.representation.qeq_reciprocal_shell=8` and larger values. The default Gaussian width is 0.8 Å.
 
 ## Fine-tuning
 

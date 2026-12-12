@@ -63,6 +63,8 @@ def predict(model, params, batch, outputs=("energy", "forces")):
     image = batch["_image_index"]
     nodes = node_mask(batch)
     result = {}
+    if "atomic_energy" in keys:
+        result["atomic_energy"] = jnp.where(nodes, model.atomic_energy(params, batch, pos), 0)
     if "atomic_charge" in keys:
         result["atomic_charge"] = jnp.where(nodes, model.atomic_charge(params, batch, pos), 0)
     if "residual_forces" in keys:
@@ -75,19 +77,15 @@ def predict(model, params, batch, outputs=("energy", "forces")):
         if strain is not None:
             positions, cell = _deform(batch, positions, strain)
             data = {**batch, "positions": positions, "cell": cell}
-        if "atomic_energy" in keys:
-            atomic = jnp.where(nodes, model.atomic_energy(params, data, positions), 0)
-            energies = jax.ops.segment_sum(atomic, image, num_segments=len(graphs))
-        else:
-            atomic = None
-            energies = model.energy(params, data, positions)
-        energies = jnp.where(graphs, energies, 0)
-        return energies.sum(), (energies, atomic)
+        # Differentiate the model's graph energy even when atomic energies
+        # are requested. QEq uses the exact constrained total charge here.
+        energies = jnp.where(graphs, model.energy(params, data, positions), 0)
+        return energies.sum(), energies
 
     if need_strain:
         strain = jnp.zeros((len(graphs), 6), dtype=pos.dtype)
         args = (0, 1) if need_forces else (1,)
-        gradients, aux = jax.grad(forward, argnums=args, has_aux=True)(pos, strain)
+        gradients, energies = jax.grad(forward, argnums=args, has_aux=True)(pos, strain)
         derivative = jnp.where(graphs[:, None], gradients[-1], 0)
         result["virial"] = -derivative
         if "stress" in keys:
@@ -95,15 +93,13 @@ def predict(model, params, batch, outputs=("energy", "forces")):
             safe = jnp.where(vol > 0, vol, 1)
             result["stress"] = jnp.where((vol > 0)[:, None], derivative / safe[:, None], 0)
     elif need_forces:
-        gradients, aux = jax.grad(forward, argnums=(0,), has_aux=True)(pos)
-    elif keys & {"energy", "atomic_energy"}:
-        _, aux = forward(pos)
+        gradients, energies = jax.grad(forward, argnums=(0,), has_aux=True)(pos)
+    elif "energy" in keys:
+        _, energies = forward(pos)
     if need_forces:
         result["forces"] = jnp.where(nodes[:, None], -gradients[0], 0)
     if "energy" in keys:
-        result["energy"] = aux[0]
-    if "atomic_energy" in keys:
-        result["atomic_energy"] = aux[1]
+        result["energy"] = energies
 
     def derivative(positions):
         return jax.grad(lambda x: forward(x)[0])(positions)

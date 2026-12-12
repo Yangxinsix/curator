@@ -27,10 +27,12 @@ from jax.scipy.special import erf
 import numpy as np
 from scipy.constants import e, epsilon_0
 
+from ..ops import sum_per_graph
 from .painn import PaiNN
 
 
 COULOMB = 1.0e10 * e / (4 * math.pi * epsilon_0)
+_OUTPUT = "readout.readout_mlp.1.linear"
 
 
 @lru_cache(maxsize=8)
@@ -119,19 +121,24 @@ class QEq(PaiNN):
 
     def shapes(self):
         shapes = super().shapes()
-        shapes["readout.readout_mlp.1.linear.weight"] = (self.num_features, 3)
-        shapes["readout.readout_mlp.1.linear.bias"] = (3,)
+        shapes[_OUTPUT + ".weight"] = (self.num_features, 3)
+        shapes[_OUTPUT + ".bias"] = (3,)
         return shapes
 
     def _terms(self, params, batch, positions):
+        """Evaluate at zero common electronegativity bias.
+
+        A constant shift b adds b * Q to each graph. Including it in the
+        solve lets cancellation noise perturb charges and the otherwise
+        zero gradient of b on neutral structures.
+        """
         features = self.node_features(params, batch, positions)
-
-        def layer(index, x):
-            name = f"readout.readout_mlp.{index}.linear"
-            return x @ params[name + ".weight"] + params[name + ".bias"]
-
-        short, chi, raw = layer(1, jax.nn.silu(layer(0, features))).T
-        hardness = jax.nn.softplus(raw) + self.hardness_floor
+        hidden = "readout.readout_mlp.0.linear"
+        x = jax.nn.silu(features @ params[hidden + ".weight"] + params[hidden + ".bias"])
+        short, chi, raw = (x @ params[_OUTPUT + ".weight"]).T
+        bias = params[_OUTPUT + ".bias"]
+        short = short + bias[0]
+        hardness = jax.nn.softplus(raw + bias[2]) + self.hardness_floor
         kernel = coulomb_kernel(batch, positions, sigma=self.sigma, reciprocal_shell=self.reciprocal_shell)
         charge = equilibrate(kernel, chi, hardness, batch)
         local = chi * charge + 0.5 * hardness * charge ** 2
@@ -139,8 +146,16 @@ class QEq(PaiNN):
         energy = jnp.where(batch["node_mask"], short + local + electrostatic, 0.)
         return energy, local, charge
 
+    def energy(self, params, batch, positions):
+        atomic, _, _ = self._terms(params, batch, positions)
+        total = sum_per_graph(atomic, batch)
+        charge = batch.get("total_charge", 0.)
+        return total + params[_OUTPUT + ".bias"][1] * jnp.where(batch["graph_mask"], charge, 0.)
+
     def atomic_energy(self, params, batch, positions):
-        return self._terms(params, batch, positions)[0]
+        # Preserve the original local partition, including b * q_i.
+        atomic, _, charges = self._terms(params, batch, positions)
+        return atomic + params[_OUTPUT + ".bias"][1] * charges
 
     def atomic_charge(self, params, batch, positions):
         return self._terms(params, batch, positions)[2]

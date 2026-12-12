@@ -115,6 +115,41 @@ def test_invalid_charge_hyperparameters(option):
         QEq(**option)
 
 
+def test_common_electronegativity_uses_graph_charge_in_fp32(batch):
+    """Uniform shifts leave the constrained minimizer and all forces unchanged."""
+    from curator.backends.jax.tasks.observables import predict
+
+    data = {k: x.astype(jnp.float32) if x.dtype == jnp.float64 else x for k, x in batch.items()}
+    model = QEq(num_features=4, num_interactions=1, num_basis=3, cutoff=3., reciprocal_shell=2)
+    params = model.initialize(31, "float32")
+    key = "readout.readout_mlp.1.linear.bias"
+
+    def evaluate(bias, graph):
+        p = {**params, key: params[key].at[1].set(bias)}
+        return predict(model, p, graph, outputs=("energy", "atomic_energy", "forces", "virial",
+                                                 "atomic_charge", "residual_forces"))
+
+    x = jnp.float32(0.)
+    y = jnp.float32(4.)
+    run = jax.jit(evaluate)
+    a, b = run(x, data), run(y, data)
+    for key_name in ("atomic_charge", "forces", "virial", "residual_forces"):
+        np.testing.assert_array_equal(a[key_name], b[key_name])
+    np.testing.assert_allclose(b["energy"] - a["energy"], y * data["total_charge"], atol=2e-6)
+    np.testing.assert_allclose(b["atomic_energy"] - a["atomic_energy"],
+                               y * a["atomic_charge"], atol=2e-6)
+
+    def loss(offset, graph):
+        values = evaluate(offset, graph)
+        return values["energy"].sum() + jnp.square(values["forces"]).sum()
+
+    gradient = jax.jit(jax.grad(loss))
+    assert gradient(y, data) == data["total_charge"].sum()
+    neutral = dict(data, total_charge=jnp.zeros_like(data["total_charge"]))
+    assert gradient(y, neutral) == 0.
+    np.testing.assert_array_equal(run(y, neutral)["energy"], run(x, neutral)["energy"])
+
+
 def test_periodic_virial_includes_change_of_reciprocal_lattice(batch):
     from curator.backends.jax.tasks.observables import predict
 
