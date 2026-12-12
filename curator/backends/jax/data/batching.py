@@ -1,6 +1,7 @@
 """Plan batches and pad fixed-size graphs on the host."""
 
 import numpy as np
+from ase.cell import Cell
 
 from curator.core.batching import Bucket, pack_batches, smallest_bucket
 from .labels import collate_labels
@@ -44,6 +45,32 @@ def plan(frames, batch_size, buckets, *, seed=None, epoch=0, bucket_width=None,
     return batches
 
 
+def _periodic_geometry(frame):
+    """Choose small FP64 coordinates after neighbor selection, before the FP32 cast.
+
+    Match native's completion of partial cells, including wires and slabs.
+    Frame coordinates and integer topology stay in the source images for
+    teacher labels and FP64 replays. The model still builds vectors from
+    differentiable positions and cell, including under homogeneous strain.
+    """
+    cell = Cell(frame.cell).uncomplete(frame.pbc)
+    scaled = cell.scaled_positions(frame.positions)
+    # Keep atoms on a cell face in the same image despite roundoff in solve.
+    offsets = np.floor(scaled + 1.e-10)
+    offsets[:, ~frame.pbc] = 0
+    if not offsets.any():
+        return frame.positions, frame.shifts
+    if not np.all(np.abs(offsets) < 2**53):
+        raise OverflowError("Periodic translations exceed exact FP64 integer precision")
+    offsets = offsets.astype(np.int64)
+    i, j = frame.edges.T
+    # r_j - r_i + S C is invariant for r' = r - W C and S' = S + W_j - W_i.
+    shifts = frame.shifts + offsets[j] - offsets[i]
+    if np.max(np.abs(shifts), initial=0) > np.iinfo(np.int32).max:
+        raise OverflowError("Wrapped JAX integer cell shifts must fit int32")
+    return frame.positions - offsets @ frame.cell, shifts
+
+
 def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_extra_labels=True):
     """Leave one dummy graph and one safe endpoint, padding labels separately."""
     n = sum(len(f.numbers) for f in frames)
@@ -76,14 +103,17 @@ def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_
         nodes = slice(i, i + len(frame.numbers))
         edges = slice(j, j + len(frame.edges))
         batch["atomic_numbers"][nodes] = frame.numbers
-        batch["positions"][nodes] = frame.positions
+        positions, shifts = frame.positions, frame.shifts
+        if batch["positions"].dtype == np.float32 and frame.pbc.any():
+            positions, shifts = _periodic_geometry(frame)
+        batch["positions"][nodes] = positions
         batch["cell"][k] = frame.cell
         batch["pbc"][k] = frame.pbc
         batch["n_atoms"][k] = len(frame.numbers)
         batch["_n_pairs"][k] = len(frame.edges)
         batch["_image_index"][nodes] = k
         batch["_edge_index"][edges] = frame.edges + i
-        batch["_cell_shift"][edges] = frame.shifts
+        batch["_cell_shift"][edges] = shifts
         batch["weight"][k] = frame.weight
         batch["_domain"][k] = frame.domain_id
         batch["domain_weight"][k] = frame.domain_weight
