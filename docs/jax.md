@@ -18,7 +18,7 @@ curator-train cfg=config.yaml training_backend=jax "run_path=$run" \
     'jax.buckets=[{graphs:3,atoms:64,edges:2560}]'
 ```
 
-To compare backends on identical data, pass the same `data.split_file=/absolute/path/split.json` to both. The JSON fields `train`, `validation` and `test` hold disjoint zero-based frame IDs. Torch and JAX can draw different permutations from a shared seed. JAX shuffles the training IDs using the seed and epoch. Checkpoints record the seed, split, epoch and next batch index.
+To compare backends on identical data, pass the same `data.split_file=/absolute/path/split.json` to both. The JSON fields `train`, `validation` and `test` hold disjoint zero-based frame IDs. Torch and JAX can draw different permutations from a shared seed. JAX shuffles the training IDs using the seed and epoch. To compare graphs near a cutoff or a neighbor tie, use the same coordinate precision in the two builders. JAX builds the graph with the original ASE coordinates before casting the batch to the model dtype. Checkpoints record the seed, split, epoch and next batch index.
 
 The supplied run directory selects the best completed validation epoch for inference. Use an explicit `checkpoints/last.npz` to evaluate the latest step. This example evaluates the entire input trajectory, which includes training frames. For held-out metrics supply a separate test trajectory.
 
@@ -45,3 +45,18 @@ By default the per-atom energy shift and force RMS are computed on training labe
 Use `training_backend=torch` for deployment, adapters, distillation, distributed training, stress prediction, or other representations. JAX checkpoints have their own format. For controlled comparisons, `PaiNN.from_torch` and `Calibration.from_torch` accept matching state dictionaries from the single-head Curator model with version-1 global calibration. The scalar linear weights already have input-by-output layout. No Torch checkpoint is loaded automatically.
 
 Run `python -m pytest -q test/test_jax_painn.py test/test_jax_training.py` from the checkout root to check FP32/FP64 forces, parameter gradients, AdamW updates, masking, independent evaluation and restart equivalence.
+
+## Measure CPU updates and validation
+
+From the checkout root with the JAX extra installed, run
+
+```bash
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -m benchmarks.jax_steps --output jax-steps.json
+```
+
+The benchmark uses `benchmarks/lifepo4_split.json`, the 3-block, 128-channel model, a batch size of two, a 3/64/2560 bucket and AdamW at 0.0005. Each of the default five epochs has eight optimizer updates and two EMA validation batches. Use `--epochs` or `--dtype float64` to change the workload. The script forces CPU execution. BLAS thread limits do not set the size of the XLA thread pool.
+
+The report separates host data preparation, JAX initialization, lowering, compilation and warm-up. Compilation counts refer to the explicitly compiled training and validation programs per shape. Warm-up outputs are discarded, leaving the initial model, EMA and optimizer unchanged. A new compiled shape in a measured epoch fails the benchmark.
+
+Each steady step includes host collation, `jax.device_put`, execution and host result reads. The timer waits on every transferred array and executable output with `jax.block_until_ready`. Training execution includes the energy, conservative force, mixed derivative, clipping, AdamW and EMA computations. The report includes per-step measurements, medians, P95 and throughput over summed step times using real atoms and directed candidate edges. Epoch timing also includes planning, validation and loss aggregation. Data loading, graph construction and checkpoint I/O are outside the timed epochs.
