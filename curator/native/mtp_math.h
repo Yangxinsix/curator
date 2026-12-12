@@ -160,19 +160,19 @@ MTP_INLINE T trace2(
 template <typename T>
 MTP_INLINE void add_m0(
     T* adjoint, int channel, T value) {
-  adjoint[channel * kMomentSize] += value;
+  if (adjoint) adjoint[channel * kMomentSize] += value;
 }
 
 template <typename T>
 MTP_INLINE void add_m1(
     T* adjoint, int channel, int i, T value) {
-  adjoint[channel * kMomentSize + 1 + i] += value;
+  if (adjoint) adjoint[channel * kMomentSize + 1 + i] += value;
 }
 
 template <typename T>
 MTP_INLINE void add_m2(
     T* adjoint, int channel, int i, int j, T value) {
-  adjoint[channel * kMomentSize + 4 + 3 * i + j] += value;
+  if (adjoint) adjoint[channel * kMomentSize + 4 + 3 * i + j] += value;
 }
 
 template <typename T>

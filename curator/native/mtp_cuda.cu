@@ -63,7 +63,10 @@ __global__ void invariant_kernel(
   const int species = graph.types[atom];
   const float upstream = grad.atomic ? grad.atomic[atom] : 0.0f;
   float energy = bias[species];
-  for (int k = 0; k < graph.channels * kMomentSize; ++k) adjoints[offset + k] = 0.0f;
+  T* adjoint = adjoints ? adjoints + offset : nullptr;
+  if (adjoint) {
+    for (int k = 0; k < graph.channels * kMomentSize; ++k) adjoint[k] = 0.0f;
+  }
   for (int feature = 0; feature < width; ++feature) {
     const int64_t entry = static_cast<int64_t>(atom) * width + feature;
     const int64_t index = static_cast<int64_t>(species) * width + feature;
@@ -72,11 +75,11 @@ __global__ void invariant_kernel(
       // Seeding the readout tangent also adds the ordinary energy and
       // descriptor-loss terms to the position pullback.
       const float dw = upstream * w + (grad.features ? grad.features[entry] : 0.0f);
-      const Dual inv = mtp::invariant(moments + offset, adjoints + offset,
+      const Dual inv = mtp::invariant(moments + offset, adjoint,
                                      families[feature], indices + 3 * feature, Dual(w, dw));
       atomicAdd(grad_coefficients + index, upstream * inv.value + inv.tangent);
     } else {
-      const float inv = mtp::invariant(moments + offset, adjoints + offset,
+      const float inv = mtp::invariant(moments + offset, adjoint,
                                         families[feature], indices + 3 * feature, w);
       features[entry] = inv;
       energy += w * inv;
@@ -147,9 +150,9 @@ std::vector<torch::Tensor> evaluate(
   const int width = coefficients.size(1);
   auto options = edge_diff.options();
   auto moments = torch::empty({graph.num_atoms, graph.channels, kMomentSize, lanes}, options);
-  auto adjoints = torch::empty_like(moments);
+  auto adjoints = need_edge ? torch::empty_like(moments) : torch::Tensor();
   auto* m = reinterpret_cast<T*>(moments.data_ptr<float>());
-  auto* adj = reinterpret_cast<T*>(adjoints.data_ptr<float>());
+  auto* adj = need_edge ? reinterpret_cast<T*>(adjoints.data_ptr<float>()) : nullptr;
   torch::Tensor energies, features, forces, grad_coefficients, grad_bias;
   if constexpr (backward) {
     grad_coefficients = torch::zeros_like(coefficients);
@@ -157,7 +160,7 @@ std::vector<torch::Tensor> evaluate(
   } else {
     energies = torch::empty({graph.num_atoms}, options);
     features = torch::empty({graph.num_atoms, width}, options);
-    forces = torch::zeros({types.numel(), 3}, options);
+    forces = torch::zeros({need_edge ? types.numel() : 0, 3}, options);
   }
   auto edge_gradient = need_edge ? torch::empty_like(edge_diff) : torch::empty({0}, options);
 
@@ -223,7 +226,7 @@ std::vector<torch::Tensor> mtp_forward_cuda(
       cosine_cutoff};
   if (upstream.empty()) {
     return evaluate<float>(graph, basis, {}, edge_diff, atom_types, linear_coefficients,
-                           atomic_bias, families, basis_indices, true);
+                           atomic_bias, families, basis_indices, need_edge);
   }
   auto get = [&](int index) -> const float* {
     return upstream[index].numel() ? upstream[index].data_ptr<float>() : nullptr;

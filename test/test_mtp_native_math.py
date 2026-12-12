@@ -130,3 +130,41 @@ def test_mixed_math_against_torch(host_row, cutoff_fn, force_only, higher, edge_
     actual = _outputs_and_grads(model, backend, force_only=force_only, higher=higher, edge_grad=edge_grad)
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, atol=1e-5, rtol=1e-4)
+
+
+def test_native_energy_only_omits_force_buffers(host_row):
+    from curator.layer import PairwiseDistance
+    from curator.model.base import NeuralNetworkPotential
+
+    model = MTP(species=["Si"], n_max=1)
+    inputs = PairwiseDistance()
+    _ = NeuralNetworkPotential(model, input_modules=[inputs], model_outputs=[p.energy])
+    assert not model.compute_edge_derivatives and not inputs.compute_forces
+    backend = _NativeMTPBackend()
+
+    class EnergyProbe(HostProbe):
+        def evaluate(self, *args):
+            assert args[-1] is False  # no adjoint or force kernel
+            atomic, _, _, features = super().evaluate(*args)
+            empty = atomic.new_empty(0)
+            return atomic, empty, empty, features
+
+        @staticmethod
+        def energy_backward(types, features, upstream, coeff, bias):
+            return (torch.zeros_like(coeff).index_add_(0, types, features * upstream[:, None]),
+                    torch.zeros_like(bias).index_add_(0, types, upstream))
+
+    backend._load_extension = lambda: EnergyProbe(host_row)
+    batch = {p.n_atoms: torch.tensor([2]), p.Z: torch.tensor([14, 14]),
+             p.edge_idx: torch.tensor([[0, 1], [1, 0]]),
+             p.edge_diff: torch.tensor([[1., 0., 0.], [-1., 0., 0.]])}
+    expected = model(dict(batch))[p.energy]
+    actual = backend.evaluate(model, dict(batch), n_local=None)
+    assert p.precomputed_edge_energy_gradient not in actual
+    assert p.precomputed_forces not in actual
+    torch.testing.assert_close(actual[p.energy], expected)
+    for result, reference in zip(
+        torch.autograd.grad(actual[p.energy].sum(), tuple(model.parameters())),
+        torch.autograd.grad(expected.sum(), tuple(model.parameters())), strict=True,
+    ):
+        torch.testing.assert_close(result, reference)

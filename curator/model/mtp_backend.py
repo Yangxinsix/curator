@@ -39,6 +39,7 @@ class _NativeMTPFunction(torch.autograd.Function):
         linear_coefficients,
         atomic_bias,
         num_local,
+        need_derivatives,
     ):
         atomic, edge_gradient, forces, features = backend._extension_forward(
             model,
@@ -49,7 +50,7 @@ class _NativeMTPFunction(torch.autograd.Function):
             atom_types,
             linear_coefficients,
             atomic_bias,
-            num_local,
+            num_local, need_edge=need_derivatives,
         )
         ctx.backend = backend
         ctx.model = model
@@ -97,11 +98,13 @@ class _NativeMTPFunction(torch.autograd.Function):
             # bias. Returning None also avoids spurious weight decay.
             if grad_atomic is None:
                 d_bias = None
+                if grad_edge is None and grad_forces is None:
+                    d_coeff = None
         return (
             None, None, None, None, None,
             d_diff if need_edge else None, None,
             d_coeff if need_coeff else None,
-            d_bias if need_bias else None, None,
+            d_bias if need_bias else None, None, None,
         )
 
 
@@ -378,9 +381,11 @@ class _NativeMTPBackend:
             if order is None
             else edge_diff.index_select(0, order).contiguous()
         )
+        need_derivatives = (getattr(model, "compute_edge_derivatives", True)
+                            or (torch.is_grad_enabled() and sorted_diff.requires_grad))
         atomic, sorted_gradient, forces, features = _NativeMTPFunction.apply(
             self, model, row_ptr, centers, neighbors, sorted_diff, atom_types,
-            model.linear_coefficients, model.atomic_bias, num_atoms,
+            model.linear_coefficients, model.atomic_bias, num_atoms, need_derivatives,
         )
         data[properties.atomic_energy] = atomic
         image_idx = data.get(properties.image_idx)
@@ -393,10 +398,14 @@ class _NativeMTPBackend:
         data[properties.energy] = energy.index_add_(0, image_idx[:num_atoms], atomic)
         data[properties.node_feat] = features
         data[properties.node_embedding] = features
-        data[properties.precomputed_edge_energy_gradient] = restore_edge_order(
-            sorted_gradient, order
-        )
-        data[properties.precomputed_forces] = forces
+        if need_derivatives:
+            data[properties.precomputed_edge_energy_gradient] = restore_edge_order(
+                sorted_gradient, order
+            )
+            data[properties.precomputed_forces] = forces
+        else:
+            data.pop(properties.precomputed_edge_energy_gradient, None)
+            data.pop(properties.precomputed_forces, None)
         return data
 
 
