@@ -57,6 +57,18 @@ weights and calibration for [LAMMPS](../interface/README.md), which calls the
 `_cuda.h` interfaces directly and accumulates forces. The separate
 [ML-IAP bridge](../curator/simulate/lammps_mliap_interface.py) calls Python models.
 
+## LAMMPS deployment
+
+Start with a [deployment example](../interface/README.md). Each layer owns a different part of a run.
+
+| Concern | Entry point |
+| --- | --- |
+| CLI and model loading | [deploy.py](../curator/commands/deploy.py) selects the checkpoint and handles legacy formats. [JAX interop](../curator/backends/jax/interop.py) converts eligible PaiNN weights on CPU. |
+| Model package | [export.py](../curator/simulate/lammps_package/export.py) checks a calibrated graph and publishes the manifest last. [manifest.py](../curator/simulate/lammps_package/manifest.py) checks files and capabilities without loading Torch. |
+| Simulation | [LammpsEngine](../curator/simulate/engines/lammps/engine.py) writes the structure, launches LAMMPS and converts the dump. [runtime.py](../curator/simulate/engines/lammps/runtime.py) checks the rendered input and launcher flags. |
+| Runtime selection | [pair_curator.cpp](../interface/pair_curator.cpp) dispatches the selected model. [curator_model_manifest.cpp](../interface/curator_model_manifest.cpp) independently validates the package for direct LAMMPS runs. |
+| Execution | [TorchScript](../interface/pair_curator_torch.cpp) folds periodic images, [ML-IAP](../curator/simulate/lammps_mliap_interface.py) exchanges features, and [native CUDA](../interface/pair_curator_desc_kokkos.cpp) maintains topology and accumulates observables with Kokkos. |
+
 ## Training management
 
 The selected engine owns batches, autodiff, device communication, optimizer
