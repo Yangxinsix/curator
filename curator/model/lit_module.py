@@ -5,7 +5,7 @@ from typing import List, Optional, Dict, Type, Any, Union, Tuple
 from curator.data import properties
 from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
-from curator.train.reduction import loss_fn
+from curator.train.reduction import EpochSummary, combine_losses, loss_fn
 from curator.train.train import move_batch
 import warnings
 import pytorch_lightning as pl
@@ -72,6 +72,9 @@ class LitNNP(pl.LightningModule):
         self._rescale_debug_logger = self._init_rescale_debug_logger()
         logger.debug(" ".join([f'{output.name.capitalize()} loss weight: {output.loss_weight}'for output in self.outputs]))
         self._domain_loss_scales = {}
+        self._summaries = {}
+        self._pending_losses = {}
+        self._optimizer_updated = True
 
         # metrics related things
         self.metric_names_initialized = False          # for first batch
@@ -117,7 +120,7 @@ class LitNNP(pl.LightningModule):
         return super().transfer_batch_to_device(batch, device, dataloader_idx)
 
     def on_train_batch_end(self, outputs, batch, batch_idx):
-        mark_consumed = getattr(self.trainer.datamodule, "mark_consumed", None)
+        mark_consumed = getattr(getattr(self.trainer, "datamodule", None), "mark_consumed", None)
         if callable(mark_consumed):
             mark_consumed()
 
@@ -232,216 +235,152 @@ class LitNNP(pl.LightningModule):
         self._debug_rescale_logged["test"] = False
         self._write_log_only(self._format_header(include_loader=True))
     
-    def training_step(self, batch: Dict, batch_idx: List[int]) -> torch.Tensor:
-        if self._is_combined_batch(batch):
-            total_loss = torch.tensor(0.0, device=self.device)
-            total_num = 0
-            for idx, sub_batch in enumerate(batch.values()):
-                if sub_batch is None:
-                    continue
-                loss_dict, num_abs_dict, batch_metrics = self._train_step_single(sub_batch)
-                total_loss = total_loss + loss_dict["train_total_loss"]
-                total_num += num_abs_dict.get("train_total_loss", 0)
+    def _summary(self, stage, loader_idx):
+        bucket = self._summaries.setdefault(stage, {})
+        if loader_idx not in bucket:
+            bucket[loader_idx] = EpochSummary(self.outputs, stage)
+        return bucket[loader_idx]
 
-                for k in loss_dict.keys():
-                    key = f"{k}/dataloader_idx_{idx}"
-                    self.log(
-                        key,
-                        loss_dict[k].detach().cpu().item(),
-                        batch_size=max(1, num_abs_dict.get(k, 1)),
-                        on_step=True,
-                        on_epoch=True,
-                        prog_bar=False,
-                        sync_dist=True,
-                        add_dataloader_idx=False,
-                    )
-                log_metrics = {f"{k}/dataloader_idx_{idx}": v for k, v in batch_metrics.items()}
-                self.log_dict(log_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True, add_dataloader_idx=False)
-
-                display_loss = dict(loss_dict)
-                display_metrics = dict(batch_metrics)
-                self.log_head(display_loss, display_metrics, "train")
-                if batch_idx % self.trainer.log_every_n_steps == 0:
-                    values = self._format_metric_values("train", display_loss, display_metrics)
-                    self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(idx), values))
-
+    def _log_step(self, stage, loader_idx, batch_idx, losses, counts, metrics):
+        self._summary(stage, loader_idx).update(losses, counts)
+        self.log_head(losses, metrics, stage)
+        if batch_idx % self.trainer.log_every_n_steps:
+            return
+        suffix = "" if loader_idx is None else f"/dataloader_idx_{loader_idx}"
+        for key, value in {**losses, **metrics}.items():
             self.log(
-                "train_total_loss",
-                total_loss.detach().cpu().item(),
-                batch_size=max(1, total_num),
-                on_step=True,
-                on_epoch=True,
-                prog_bar=True,
-                sync_dist=True,
+                f"{key}_step{suffix}", value, batch_size=1,
+                on_step=True, on_epoch=False, add_dataloader_idx=False,
+                prog_bar=(key == "train_total_loss"),
             )
-            return total_loss
+        values = self._format_metric_values(stage, losses, metrics)
+        self._write_log_only(self._format_row(
+            self.current_epoch, batch_idx, self._loader_label(loader_idx or 0), values,
+        ))
 
-        loss_dict, num_abs_dict, batch_metrics = self._train_step_single(batch)
+    def _log_epoch(self, stage):
+        summaries = self._summaries.pop(stage, {})
+        totals = []
+        for idx, state in summaries.items():
+            suffix = "" if idx is None else f"/dataloader_idx_{idx}"
+            values = state.compute()
+            for name, value in values.items():
+                self.log(
+                    f"{name}{suffix}", value, on_step=False, on_epoch=True,
+                    add_dataloader_idx=False, batch_size=1,
+                )
+            totals.append(values[f"{stage}_total_loss"])
+        if stage == "train" and summaries and None not in summaries:
+            # max_size_cycle contributes one weighted objective per domain.
+            self.log("train_total_loss", sum(totals), on_epoch=True, batch_size=1)
+        if stage == "val" and summaries and None not in summaries:
+            # Retain the existing validation policy: weight domains by dataset size.
+            dm = self.trainer.datamodule
+            sizes = [len(module.val_dataset) for module in dm.domain_modules.values()
+                     if module.val_dataset is not None]
+            if sum(sizes):
+                self.log("val_total_loss", sum(v * n for v, n in zip(totals, sizes)) / sum(sizes),
+                         on_epoch=True, batch_size=1)
 
-        for k in loss_dict.keys():
-            self.log(
-                k,
-                loss_dict[k].detach().cpu().item(),
-                batch_size=max(1, num_abs_dict[k]),
-                on_step=True,
-                on_epoch=True,
-                prog_bar=(k == "train_total_loss"),
-                sync_dist=True,
+    def training_step(self, batch: Dict, batch_idx: int) -> torch.Tensor:
+        # Each loader/domain contributes a separate objective. Within a domain
+        # normalize the full optimizer step, including short accumulation tails.
+        combined = self._is_combined_batch(batch)
+        batches = enumerate(batch.values()) if combined else [(None, batch)]
+        accumulation = self.trainer.accumulate_grad_batches
+        for idx, part in batches:
+            if part is None:
+                continue
+            losses, counts, metrics = self._train_step_single(
+                part, loader_idx=idx, checkpoint=accumulation > 1,
             )
-        self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
+            self._log_step("train", idx, batch_idx, losses, counts, metrics)
+            self._pending_losses.setdefault(idx, []).append((losses, counts))
 
-        self.log_head(loss_dict, batch_metrics, 'train')
+        self._optimizer_updated = False
+        if (batch_idx + 1) % accumulation and not self.trainer.is_last_batch:
+            # Lightning expects a scalar even on a DDP no-sync microbatch.
+            # Defer differentiation until all target denominators are known.
+            return torch.zeros((), device=self.device, requires_grad=True)
+        if accumulation == 1 and self.trainer.world_size == 1:
+            domain_losses = [parts[0] for parts in self._pending_losses.values()]
+        else:
+            domain_losses = [combine_losses(parts, "train", sync=True)
+                             for parts in self._pending_losses.values()]
+        self._pending_losses.clear()
+        count = sum(counts["train_total_loss"] for _, counts in domain_losses)
+        self._optimizer_updated = bool(count > 0)
+        total = sum(loss["train_total_loss"] for loss, _ in domain_losses)
+        # Lightning divides by the configured factor, including a short tail.
+        return total * accumulation
 
-        if batch_idx % self.trainer.log_every_n_steps == 0:
-            values = self._format_metric_values("train", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(0), values))
+    def on_before_optimizer_step(self, optimizer):
+        if not self._optimizer_updated:
+            # A zero gradient still changes momentum and AdamW decay. A globally
+            # empty objective must leave the optimizer and EMA state untouched.
+            optimizer.zero_grad(set_to_none=True)
 
-        return loss_dict['train_total_loss']
+    def _train_step_single(self, batch: Dict, *, loader_idx=None, checkpoint=False):
+        if checkpoint:
+            # Retain inputs and replay activations, not an entire set of
+            # higher-order force graphs, during gradient accumulation.
+            from torch.utils.checkpoint import checkpoint as recompute
+            pred = recompute(self.model, batch, use_reentrant=False)
+        else:
+            pred = self.model(batch)
+        return self._step(pred, batch, "train", loader_idx)
 
-    def _train_step_single(self, batch: Dict) -> Tuple[Dict, Dict, Dict]:
-        pred = self.model(batch)
-        pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
-
-        debug = self._should_debug_rescale("train")
+    def _step(self, pred, batch, stage, loader_idx):
+        pred.update({k: v for k, v in batch.items() if k not in pred})
+        debug = self._should_debug_rescale(stage)
         if debug:
-            self._log_rescale_debug("train", batch=batch, pred=pred, note="pre-unscale")
+            self._log_rescale_debug(stage, batch=batch, pred=pred, note="pre-unscale")
 
-        unscaled_batch = batch
+        # The training model emits normalized predictions. Evaluation and
+        # physical metrics use calibrated values. Always normalize labels once.
+        normalized_batch, normalized_pred = batch, pred
         for layer in self.rescale_layers:
-            unscaled_batch = layer.unscale(unscaled_batch, force_process=True)
+            normalized_batch = layer.unscale(normalized_batch, force_process=True)
+            if stage != "train":
+                normalized_pred = layer.unscale(normalized_pred, force_process=True)
         if debug:
-            self._log_rescale_debug("train", batch=unscaled_batch, pred=pred, note="post-unscale")
-        loss_dict, num_abs_dict = self.loss_fn(pred, unscaled_batch, 'train')
-
-        scaled_pred = pred
-        for layer in self.rescale_layers[::-1]:
-            scaled_pred = layer.scale(scaled_pred, force_process=True)
-        if debug:
-            self._log_rescale_debug("train", batch=unscaled_batch, pred=scaled_pred, note="post-scale")
-
-        batch_metrics = {}
+            self._log_rescale_debug(stage, batch=normalized_batch, pred=normalized_pred, note="post-unscale")
+        losses, counts = loss_fn(self.outputs, normalized_pred, normalized_batch, stage,
+                                 scale_factor=self._loss_scale_factor, sync=False)
+        if stage == "train":
+            for layer in reversed(self.rescale_layers):
+                pred = layer.scale(pred, force_process=True)
+            if debug:
+                self._log_rescale_debug(stage, batch=normalized_batch, pred=pred, note="post-scale")
+        banks = self._summary(stage, loader_idx).metrics
+        metrics = {}
         for output in self.outputs:
-            batch_metrics.update(output.calculate_metrics(scaled_pred, batch, 'train'))
+            # Lightning tracks epochs per stage/domain, independently of train().
+            output.reset_loss()
+            metrics.update(output.calculate_metrics(pred, batch, stage, metrics=banks.get(output.name)))
+        return losses, counts, metrics
 
-        return loss_dict, num_abs_dict, batch_metrics
+    def _evaluation_step(self, batch, batch_idx, stage, dataloader_idx):
+        multi = hasattr(getattr(self.trainer, "datamodule", None), "domain_modules")
+        idx = dataloader_idx if multi else None
+        losses, counts, metrics = self._step(self.model(batch), batch, stage, idx)
+        self._log_step(stage, idx, batch_idx, losses, counts, metrics)
+        return losses[f"{stage}_total_loss"]
 
-    # no combined helper; keep training_step logic inline for clarity
+    def validation_step(self, batch: Dict, batch_idx: int, dataloader_idx: int = 0):
+        return self._evaluation_step(batch, batch_idx, "val", dataloader_idx)
 
-    def validation_step(self, batch: Dict, batch_idx: List[int], dataloader_idx: int = 0) -> torch.Tensor:
-        pred = self.model(batch)
-        pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
+    def test_step(self, batch: Dict, batch_idx: int, dataloader_idx: int = 0):
+        return self._evaluation_step(batch, batch_idx, "test", dataloader_idx)
 
-        debug = self._should_debug_rescale("val")
-        if debug:
-            self._log_rescale_debug("val", batch=batch, pred=pred, note="pre-unscale")
-        
-        # calculate loss, metrics
-        # both batch and pred need to be normalized for calculating loss in validation mode
-        unscaled_batch, unscaled_pred = batch, pred
-        for layer in self.rescale_layers:
-            unscaled_batch = layer.unscale(unscaled_batch, force_process=True)
-            unscaled_pred = layer.unscale(unscaled_pred, force_process=True)
-        if debug:
-            self._log_rescale_debug("val", batch=unscaled_batch, pred=unscaled_pred, note="post-unscale")
-        loss_dict, num_abs_dict = self.loss_fn(unscaled_pred, unscaled_batch, 'val')
-        for k in loss_dict.keys():
-            self.log(
-                k,
-                loss_dict[k].detach().cpu().item(),
-                batch_size=num_abs_dict[k],
-                on_step=True,
-                on_epoch=True,
-                prog_bar=False,
-                sync_dist=True,
-            )
-        
-        # nothing need to be scaled for calculating metrics        
-        batch_metrics = {}
-        for output in self.outputs:
-            batch_metrics.update(output.calculate_metrics(pred, batch, 'val'))
-        self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
-        
-        # get metric names for first epoch
-        self.log_head(loss_dict, batch_metrics, 'val')
-        
-        # logging metrics to console
-        if batch_idx % self.trainer.log_every_n_steps == 0:
-            values = self._format_metric_values("val", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(dataloader_idx), values))
-        
-        return loss_dict['val_total_loss']
-    
-    def test_step(self, batch: Dict, batch_idx: List[int], dataloader_idx: int = 0) -> torch.Tensor:
-        pred = self.model(batch)
-        pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
-
-        debug = self._should_debug_rescale("test")
-        if debug:
-            self._log_rescale_debug("test", batch=batch, pred=pred, note="pre-unscale")
-        
-        # calculate loss, metrics
-        # both targets and pred need to be normalized for calculating loss in validation mode
-        unscaled_targets, unscaled_pred = batch, pred
-        for layer in self.rescale_layers:
-            unscaled_targets = layer.unscale(unscaled_targets, force_process=True)
-            unscaled_pred = layer.unscale(unscaled_pred, force_process=True)
-        if debug:
-            self._log_rescale_debug("test", batch=unscaled_targets, pred=unscaled_pred, note="post-unscale")
-        loss_dict, num_abs_dict = self.loss_fn(unscaled_pred, unscaled_targets, 'test')
-        for k in loss_dict.keys():
-            self.log(
-                k,
-                loss_dict[k].detach().cpu().item(),
-                batch_size=num_abs_dict[k],
-                on_step=True,
-                on_epoch=True,
-                prog_bar=False,
-                sync_dist=True,
-            )
-               
-        batch_metrics = {}
-        for output in self.outputs:
-            batch_metrics.update(output.calculate_metrics(pred, batch, 'test'))
-        self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
-        
-        # logging metrics to console
-        if batch_idx % self.trainer.log_every_n_steps == 0:
-            values = self._format_metric_values("test", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(dataloader_idx), values))
-        
-        return loss_dict['test_total_loss']
-    
     def on_train_epoch_end(self):
-        pass
-    
+        self._log_epoch("train")
+
     def on_validation_epoch_end(self):
+        self._log_epoch("val")
         if self.trainer.sanity_checking:
             return
-        
-        # used for monitoring total loss in multi-domain training
-        dm = getattr(self.trainer, "datamodule", None)
-        if dm is not None and hasattr(dm, "domain_modules"):
-            metrics = self.trainer.callback_metrics
-            total = 0.0
-            weight_sum = 0.0
-            domain_to_id = getattr(dm, "domain_to_id", {})
-            for name, module in dm.domain_modules.items():
-                dom_id = domain_to_id.get(name)
-                if dom_id is None or module.val_dataset is None:
-                    continue
-                key = f"val_total_loss_epoch/dataloader_idx_{dom_id}"
-                if key not in metrics:
-                    continue
-                val = metrics[key]
-                if torch.is_tensor(val):
-                    val = val.detach().cpu()
-                    val = val.mean().item() if val.numel() > 1 else val.item()
-                weight = len(module.val_dataset)
-                total += float(val) * weight
-                weight_sum += weight
-            if weight_sum > 0:
-                self.log("val_total_loss", total / weight_sum, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
-        
+
         self._write_log_only("\n")
         self._write_log_and_console("Epoch summary", level=logging.DEBUG, progress=False)
         header = self._format_epoch_header()
@@ -481,6 +420,7 @@ class LitNNP(pl.LightningModule):
         self._write_console("")
 
     def on_test_epoch_end(self):
+        self._log_epoch("test")
         if self.trainer.sanity_checking:
             return
         self._write_log_only("\n")
@@ -941,6 +881,13 @@ class LitNNP(pl.LightningModule):
     def _format_epoch_metric_values(self, stage: str, loader_idx: Optional[int]) -> List[float]:
         values: List[float] = []
         metrics = self.trainer.callback_metrics
+        # The validation summary is printed before on_train_epoch_end. Use
+        # current training accumulators, not the last step or previous epoch.
+        current = self._summaries.get(stage, {})
+        state = current.get(loader_idx, current.get(None))
+        if state is not None and state.sums:
+            values_by_key = state.compute()
+            return self._format_metric_values(stage, values_by_key, {})
         for name in self.metric_names or []:
             base = f"{stage}_{name}"
             key_epoch = f"{base}_epoch"
@@ -960,7 +907,9 @@ class LitNNP(pl.LightningModule):
             elif key_step in metrics:
                 val = metrics[key_step]
             else:
-                val = 0.0
+                # Validation runs before Lightning closes the training epoch.
+                suffix = "" if loader_idx is None else f"/dataloader_idx_{loader_idx}"
+                val = metrics.get(f"{base}_step{suffix}", metrics.get(f"{base}_step", 0.0))
             if torch.is_tensor(val):
                 val = val.detach().cpu()
                 val = val.mean().item() if val.numel() > 1 else val.item()

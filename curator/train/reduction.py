@@ -132,4 +132,49 @@ def loss_fn(outputs, pred, batch, subset, *, scale_factor=None, sync=True):
         key = f"{subset}_{output.name}_loss"
         mean, counts[key] = output.calculate_loss(pred, batch, True)
         means[key] = mean if scale_factor is None else mean * scale_factor(output, batch)
-    return combine_losses([(means, counts)], subset, sync=sync)
+    if sync and dist.is_available() and dist.is_initialized():
+        return combine_losses([(means, counts)], subset, sync=True)
+    total = f"{subset}_total_loss"
+    return ({total: sum(means.values()), **means}, {total: sum(counts.values()), **counts})
+
+
+class EpochSummary:
+    """Add local numerators online and synchronize once at the epoch boundary."""
+
+    def __init__(self, outputs, stage):
+        self.stage = stage
+        self.sums = {}
+        self.counts = {}
+        self.metrics = {
+            out.name: {k: metric.clone() for k, metric in out.metrics[stage].items()}
+            for out in outputs if out.metrics
+        }
+        for bank in self.metrics.values():
+            for metric in bank.values():
+                metric.reset()
+
+    def update(self, losses, counts):
+        for key, value in losses.items():
+            if key != f"{self.stage}_total_loss":
+                self.sums[key] = self.sums.get(key, 0) + value.detach() * counts[key]
+                self.counts[key] = self.counts.get(key, 0) + counts[key]
+
+    def compute(self):
+        means = {k: value / self.counts[k].clamp_min(1) for k, value in self.sums.items()}
+        losses, counts = combine_losses([(means, self.counts)], self.stage, sync=True)
+        result = dict(losses)
+        result.update({k[:-5] + "_count": n.double() for k, n in counts.items() if k in means})
+        for target, bank in self.metrics.items():
+            for name, metric in bank.items():
+                # A replica can have no labels even if its peers have updates.
+                # All ranks must enter the same torchmetrics collectives.
+                updated = losses[f"{self.stage}_total_loss"].new_tensor(int(metric.update_called))
+                if dist.is_available() and dist.is_initialized():
+                    dist.all_reduce(updated)
+                if not updated:
+                    continue
+                value = metric.compute()
+                values = value if isinstance(value, dict) else {name: value}
+                for key, number in values.items():
+                    result[f"{self.stage}_{target}_{key}"] = number
+        return result

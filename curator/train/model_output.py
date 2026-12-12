@@ -191,12 +191,12 @@ class ModelOutput(nn.Module):
         batch_val = OrderedDict()
         for name, metric in metrics.items():
             if isinstance(metric, AtomsMetric):
-                keep = valid.reshape(len(y), -1).all(dim=1)
                 metadata = getattr(metric, "size_key", getattr(metric, "label_key", None))
-                inputs = {metric.value_key: p[keep]}
-                labels = {metric.value_key: y[keep]}
+                inputs = {metric.value_key: filtered[0]}
+                labels = {metric.value_key: filtered[1]}
                 if metadata is not None:
-                    inputs[metadata] = labels[metadata] = target[metadata][keep]
+                    rows = target[metadata].reshape((-1,) + (1,) * (y.ndim - 1))
+                    inputs[metadata] = labels[metadata] = rows.expand_as(y)[valid]
                 values = metric(inputs, labels)
             else:
                 values = {name: metric(*filtered)}
