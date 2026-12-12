@@ -18,6 +18,7 @@ import torch
 from torch.nn import functional as F
 
 from curator.data import properties
+from curator.model.descriptor.outputs import descriptor_edges, descriptor_outputs
 from curator.model.mtp import _FAMILIES
 from curator.model.descriptor.native import build_csr, restore_edge_order
 
@@ -375,7 +376,7 @@ class _NativeMTPBackend:
         row_ptr, centers, neighbors, order = self._topology(
             data[properties.edge_idx], num_atoms, atom_types.shape[0], data.get(properties.edge_ptr)
         )
-        edge_diff = data[properties.edge_diff]
+        edge_diff = descriptor_edges(data)
         sorted_diff = (
             edge_diff.contiguous()
             if order is None
@@ -387,17 +388,7 @@ class _NativeMTPBackend:
             self, model, row_ptr, centers, neighbors, sorted_diff, atom_types,
             model.linear_coefficients, model.atomic_bias, num_atoms, need_derivatives,
         )
-        data[properties.atomic_energy] = atomic
-        image_idx = data.get(properties.image_idx)
-        if image_idx is None:
-            if data[properties.n_atoms].numel() != 1:
-                raise ValueError("image_idx is required for batched native MTP")
-            image_idx = torch.zeros_like(atom_types)
-        data[properties.image_idx] = image_idx[:num_atoms]
-        energy = atomic.new_zeros(data[properties.n_atoms].numel())
-        data[properties.energy] = energy.index_add_(0, image_idx[:num_atoms], atomic)
-        data[properties.node_feat] = features
-        data[properties.node_embedding] = features
+        data = descriptor_outputs(data, atomic, features)
         if need_derivatives:
             data[properties.precomputed_edge_energy_gradient] = restore_edge_order(
                 sorted_gradient, order

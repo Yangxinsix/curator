@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from curator.data import properties
+from curator.model.descriptor.outputs import descriptor_edges, descriptor_outputs
 from curator.model.base import ParameterGroup, Representation
 from curator.model.descriptor import neighbor_density
 
@@ -261,7 +262,7 @@ class NEP(Representation):
             raise ValueError("n_local is outside the atom array")
         atomic_energy, hidden = self._reference_atomic_outputs(
             data[properties.edge_idx],
-            data[properties.edge_diff],
+            descriptor_edges(data),
             types,
             num_local,
             self.radial_coefficients,
@@ -274,19 +275,7 @@ class NEP(Representation):
             self.q_222_coefficients,
             self.avg_num_neighbors,
         )
-        image_idx = data.get(properties.image_idx)
-        if image_idx is None:
-            if data[properties.n_atoms].numel() != 1:
-                raise ValueError("image_idx is required for batched NEP")
-            image_idx = torch.zeros_like(types)
-        image_idx = image_idx[:num_local]
-        data[properties.image_idx] = image_idx
-        energy = torch.zeros_like(data[properties.n_atoms], dtype=atomic_energy.dtype).reshape(-1)
-        data[properties.atomic_energy] = atomic_energy
-        data[properties.energy] = energy.index_add_(0, image_idx, atomic_energy)
-        data[properties.node_feat] = hidden
-        data[properties.node_embedding] = hidden
-        return data
+        return descriptor_outputs(data, atomic_energy, hidden)
 
     def _reference_atomic_outputs(
         self,
