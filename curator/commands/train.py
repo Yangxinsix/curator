@@ -34,6 +34,7 @@ class LoadedModel:
     resume_from: Optional[Path] = None
     wrapper_from_checkpoint: Any = None
     wrapper_transform_applied: bool = False
+    initialize_from_datamodule: bool = True
 
 
 def _copy_curator_model_metadata(source: Any, target: Any) -> Any:
@@ -70,7 +71,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         load_external_model,
         parse_external_model_spec,
     )
-    from ..utils import find_best_model
+    from ..utils import find_best_model, model_state_dict
 
     def instantiate_model(model_config: Any) -> Any:
         with temporary_default_dtype(build_dtype):
@@ -85,10 +86,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             if state_dict is None and isinstance(saved_model, torch.nn.Module):
                 state_dict = saved_model.state_dict()
             if state_dict is not None:
-                return {
-                    name.replace("model.", "", 1): value
-                    for name, value in state_dict.items()
-                }
+                return model_state_dict(state_dict)
         raise ValueError(f"Checkpoint is missing a state_dict for {context}.")
 
     def apply_transforms(model: Any) -> Any:
@@ -191,6 +189,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         )
         loaded = LoadedModel(
             model=transformed_model,
+            initialize_from_datamodule=False,
             wrapper_from_checkpoint=None,
             wrapper_transform_applied=wrapper_transform_applied,
         )
@@ -209,7 +208,10 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             wrapper_transform_applied=loaded.wrapper_transform_applied,
         )
 
-    model_path = find_best_model(source_path)[0]
+    selected = find_best_model(source_path)
+    if selected is None:
+        raise FileNotFoundError(f"No checkpoint found at {source_path}.")
+    model_path = selected[0]
     log.debug("Loading trained model from %s", model_path)
     log.debug("Checkpoint loading mode: %s", source_mode)
     checkpoint_data = torch_load_compat(torch, model_path, weights_only=False)
@@ -272,11 +274,12 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
                 model = mark_external_checkpoint_metadata(model, external_spec)
             model.load_state_dict(
                 checkpoint_state_dict(checkpoint_data, context="external model reconstruction"),
-                strict=False,
+                strict=True,
             )
             model = apply_transforms(model)
             return LoadedModel(
                 model=model,
+                initialize_from_datamodule=False,
                 outputs=None if transforms else outputs,
                 wrapper_from_checkpoint=get_model_wrapper_config(model),
                 wrapper_transform_applied=wrapper_transform_applied,
@@ -308,6 +311,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
     model = apply_transforms(model)
     return LoadedModel(
         model=model,
+        initialize_from_datamodule=False,
         outputs=None if transforms else outputs,
         wrapper_from_checkpoint=get_model_wrapper_config(model),
         wrapper_transform_applied=wrapper_transform_applied,
@@ -350,8 +354,14 @@ def _prepare_model(
         model = convert_model_wrapper(model, wrapper_to_apply, target_dtype=data_dtype)
         model = _copy_curator_model_metadata(source_model, model)
 
-    model.initialize_modules(datamodule)
-    log.debug("Initialized model modules from datamodule before task setup.")
+    if loaded.initialize_from_datamodule:
+        model.initialize_modules(datamodule)
+        log.debug("Initialized model modules from datamodule before task setup.")
+    else:
+        # Rebuilding rescale heads here discards the loaded scales and offsets.
+        model.bind_energy_derivatives()
+        model._initialized = True
+        log.debug("Preserved checkpoint calibration for fine-tuning.")
 
     if data_dtype is not None:
         model = model.to(dtype=data_dtype)
@@ -391,7 +401,6 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
     from ..train.distill import prepare_distillation
     from ..utils import (
         CustomFormatter,
-        find_best_model,
         update_config_from_datamodule,
     )
 
@@ -467,21 +476,19 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
 
     save_training_manifest(config, datamodule, task.model, trainer=trainer)
     if config.deploy_model and trainer.is_global_zero:
-        best_model = find_best_model(run_path=config.run_path + "/model_path")
-        if best_model is None:
+        callback = trainer.checkpoint_callback
+        best_path = callback.best_model_path if callback is not None else None
+        if not best_path:
             if getattr(trainer, "fast_dev_run", False):
                 log.warning("Skipping deploy because fast_dev_run does not write checkpoints.")
             else:
                 log.warning("Skipping deploy because no checkpoint was written to <%s/model_path>.", config.run_path)
         else:
-            model_path, val_loss = best_model
-            if val_loss is None:
-                log.debug("Deploy trained model from %s", model_path)
-            else:
-                log.debug("Deploy trained model from %s with validation loss of %.3f", model_path, val_loss)
+            log.debug("Deploy trained model from %s", best_path)
             deploy(
-                model_path,
+                best_path,
                 f"{config.run_path}/compiled_model.pt",
+                device="cpu",
                 uncertainty_spec=OmegaConf.select(config, "deploy.uncertainty", default=None),
             )
             log.debug("Deploying compiled model at <%s/compiled_model.pt>", config.run_path)
@@ -533,6 +540,7 @@ def _temporary_loop(config, model, datamodule):
         deploy(
             str(best_path),
             f"{config.run_path}/compiled_model.pt",
+            device="cpu",
             uncertainty_spec=OmegaConf.select(config, "deploy.uncertainty", default=None),
         )
         log.debug(f"Deploying compiled model at <{config.run_path}/compiled_model.pt>")

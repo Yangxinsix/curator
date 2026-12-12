@@ -133,3 +133,36 @@ def test_legacy_native_checkpoint_still_loads(tmp_path, full_model):
     torch.save(payload, path)
     actual = load_trained_model(path, device="cpu")
     torch.testing.assert_close(actual.weight, expected.weight, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("lightning_prefix", [True, False])
+def test_training_preserves_calibration_and_nested_model(tmp_path, monkeypatch, lightning_prefix):
+    from omegaconf import OmegaConf
+    from curator.commands.train import _load_model, _prepare_model
+
+    expected, payload = checkpoint_payload()
+    if not lightning_prefix:
+        payload["state_dict"] = expected.state_dict()
+    path = tmp_path / "initial.ckpt"
+    torch.save(payload, path)
+    monkeypatch.setattr(external, "load_external_model", lambda *args, **kwargs: tiny_external())
+    config = OmegaConf.create({"model_path": str(path), "compile": False})
+    loaded = _load_model(config, build_dtype=torch.float64)
+    actual = _prepare_model(loaded, config=config, datamodule=object(), data_dtype=torch.float64)
+    assert actual._initialized
+    expected.to(dtype=torch.float64)  # Trainer casts floating buffers to the data dtype.
+    for key, value in expected.state_dict().items():
+        torch.testing.assert_close(actual.state_dict()[key], value, rtol=0, atol=0)
+
+
+def test_training_rejects_partial_external_checkpoint(tmp_path, monkeypatch):
+    from omegaconf import OmegaConf
+    from curator.commands.train import _load_model
+
+    _, payload = checkpoint_payload()
+    del payload["state_dict"]["model.representation.model.weight"]
+    path = tmp_path / "incomplete.ckpt"
+    torch.save(payload, path)
+    monkeypatch.setattr(external, "load_external_model", lambda *args, **kwargs: tiny_external())
+    with pytest.raises(RuntimeError, match="Missing key"):
+        _load_model(OmegaConf.create({"model_path": str(path)}), build_dtype=torch.float64)

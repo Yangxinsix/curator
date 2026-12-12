@@ -50,6 +50,12 @@ def split_list(lst, chunk_or_num, by_chunk_size=False):
             for i in range(chunk_or_num)
         ]
 
+def model_state_dict(state_dict):
+    """Remove the Lightning prefix while preserving nested layers named model."""
+    model = {name[6:]: value for name, value in state_dict.items() if name.startswith("model.")}
+    return model or state_dict
+
+
 def _copy_config(config_like: Optional[Union[DictConfig, dict]]) -> Optional[DictConfig]:
     """Return a mutable DictConfig copy for easier manipulation."""
 
@@ -157,10 +163,7 @@ def load_trained_model(
         state_dict = obj.get("state_dict")
         if state_dict is None:
             raise ValueError("Checkpoint is missing a state_dict.")
-        # Lightning also stores task state; only model.* belongs to the potential.
-        model_state = {name[6:]: value for name, value in state_dict.items() if name.startswith("model.")}
-        if not model_state:
-            model_state = state_dict
+        model_state = model_state_dict(state_dict)
         saved_dtype = next((value.dtype for value in model_state.values()
                             if torch.is_tensor(value) and value.is_floating_point()), None)
         with temporary_default_dtype(saved_dtype):
