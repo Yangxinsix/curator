@@ -53,7 +53,7 @@ def test_package_checks_every_payload(package, filename):
         read_manifest(package, verify=False)
 
 
-@pytest.mark.parametrize("name", ["../escape", "/outside", r"C:\outside", r"..\outside", "symlink"])
+@pytest.mark.parametrize("name", ["../escape", "/outside", r"C:\outside", r"..\outside", "x\x00.pt", "symlink"])
 def test_payload_stays_inside_package(package, name):
     info = read_manifest(package)
     info["fallback"]["payload"]["path"] = name
@@ -64,7 +64,9 @@ def test_payload_stays_inside_package(package, name):
 
 
 @pytest.mark.parametrize("key,value", [
-    ("version", True), ("version", 2), ("cutoff", 0), ("species", ["H", "H"]),
+    ("version", True), ("version", 2), ("cutoff", 0), ("cutoff", float("inf")), ("species", ["H", "H"]),
+    ("model_species", ["H", "Cu"]), ("energy_derivative_scaling_version", 0), ("dtype", "float16"),
+    ("capabilities", {"outputs": ["energy"]}),
     ("species", ["Invalid"]), ("units", "real"), ("backend", "torchscript"), ("runtime", {"mpi": "no"}),
 ])
 def test_package_rejects_invalid_manifest_fields(package, key, value):
@@ -73,6 +75,23 @@ def test_package_rejects_invalid_manifest_fields(package, key, value):
     manifest_path(package).write_text(json.dumps(info))
     with pytest.raises(ValueError):
         read_manifest(package)
+
+
+@pytest.mark.parametrize("digest", [None, "F" * 64, "a" * 63, "z" * 64])
+def test_skip_verification_still_requires_valid_checksum_syntax(package, digest):
+    info = read_manifest(package)
+    info["payload"]["sha256"] = digest
+    manifest_path(package).write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="SHA-256"):
+        read_manifest(package, verify=False)
+
+
+@pytest.mark.parametrize("unsupported", [dict(charges=True), dict(force_closure=False)])
+def test_incomplete_electrostatics_cannot_run_on_this_bridge(package, unsupported):
+    info = read_manifest(package)
+    info["capabilities"].update(unsupported)
+    with pytest.raises(ValueError, match="QEq"):
+        validate_capabilities(info)
 
 
 def _potential():
@@ -202,3 +221,35 @@ def test_no_deployment_of_nonconservative_or_charge_models(tmp_path):
     with pytest.raises(ValueError, match="QEq"):
         export_lammps_package(source, tmp_path)
     assert not is_lammps_package(tmp_path)
+
+
+@pytest.mark.parametrize("family", ["mtp", "nep"])
+def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
+    import torch
+    from curator.layer import GradientOutput, PairwiseDistance
+    from curator.model import MTP, NEP, NeuralNetworkPotential
+    from curator.simulate.lammps_package import export_lammps_package
+
+    options = dict(species=["O", "H"], cutoff=4., avg_num_neighbors=4.5)
+    if family == "mtp":
+        rep = MTP(**options, n_max=2, max_level=8)
+    else:
+        rep = NEP(**options, n_max_radial=1, n_max_angular=2, l_max=2, num_neurons=4, angular_cutoff=5.)
+    source = NeuralNetworkPotential(rep, [PairwiseDistance()], [GradientOutput()]).float()
+    path = export_lammps_package(source, tmp_path, species=["O", "H"], backend="native")
+    info = read_manifest(path)
+    assert info["backend"] == "native_cuda" and info["runtime"]["kokkos_required"]
+    assert info["model_species"] == ["H", "O"] and info["species"] == ["O", "H"]
+    assert info["cutoff"] == (4. if family == "mtp" else 5.)
+    assert (tmp_path / info["payload"]["path"]).read_bytes().startswith(b"CDESC")
+    fallback = info["fallback"]
+    assert fallback["backend"] == "mliap" and fallback["runtime"]["python_required"]
+    wrapper = torch.load(tmp_path / fallback["payload"]["path"], map_location="cpu", weights_only=False)
+    assert wrapper.element_types == info["species"]
+    assert wrapper.rcutfac * 2 == info["cutoff"]
+    for key, tensor in source.state_dict().items():
+        torch.testing.assert_close(wrapper.model.state_dict()[key], tensor)
+
+    direct = export_lammps_package(source, tmp_path / "direct", backend="native_cuda", reference_fallback=False)
+    assert "fallback" not in read_manifest(direct)
+    assert not (direct.parent / "reference.pt").exists()

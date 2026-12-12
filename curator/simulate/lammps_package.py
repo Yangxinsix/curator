@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path, PureWindowsPath
 from typing import Iterable
 
@@ -35,6 +36,11 @@ def _sha256(filename: Path) -> str:
     return digest.hexdigest()
 
 
+def _validate_sha256(value) -> None:
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError("Expected a lowercase hexadecimal SHA-256 checksum.")
+
+
 def _read_entry(root: Path, entry: dict, verify: bool) -> None:
     backend = entry.get("backend") if isinstance(entry, dict) else None
     if not isinstance(backend, str) or backend not in _FORMATS:
@@ -42,13 +48,16 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
     runtime = entry.get("runtime")
     if not isinstance(runtime, dict) or type(runtime.get("mpi")) is not bool:
         raise ValueError("LAMMPS runtime must declare MPI support.")
+    for key in ("kokkos_required", "mpi_requires_kokkos_halo", "uncertainty_bridge_required"):
+        if key in runtime and type(runtime[key]) is not bool:
+            raise ValueError(f"LAMMPS runtime flag {key} must be boolean.")
     if runtime.get("newton", "on") != "on":
         raise ValueError("Unified Curator model packages require newton on.")
     payload = entry.get("payload")
     if not isinstance(payload, dict) or payload.get("format") != _FORMATS[backend]:
         raise ValueError("LAMMPS payload format does not match its backend.")
     name = payload.get("path")
-    if (not isinstance(name, str) or not name or PureWindowsPath(name).anchor
+    if (not isinstance(name, str) or not name or "\x00" in name or PureWindowsPath(name).anchor
             or "\\" in name or ".." in Path(name).parts):
         raise ValueError("LAMMPS model payload paths must stay inside the package.")
     filename = (root / name).resolve()
@@ -56,7 +65,8 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
         raise ValueError("LAMMPS model payload symlinks must stay inside the package.")
     if not filename.is_file():
         raise FileNotFoundError(filename)
-    if verify and _sha256(filename) != payload.get("sha256"):
+    _validate_sha256(payload.get("sha256"))
+    if verify and _sha256(filename) != payload["sha256"]:
         raise ValueError(f"LAMMPS model payload checksum mismatch: {filename}")
 
 
@@ -69,12 +79,22 @@ def _unique_keys(pairs):
     return result
 
 
+def _finite_number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("LAMMPS manifest numbers must be finite.")
+    return value
+
+
 def read_manifest(path: str | Path, *, verify: bool = True) -> dict:
     """Check the v1 model contract, including every optional fallback payload."""
     from ase.data import atomic_numbers
 
     path = manifest_path(path)
-    metadata = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    if path.stat().st_size > 1024 * 1024:
+        raise ValueError("LAMMPS model manifest exceeds 1 MiB.")
+    metadata = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys,
+                          parse_float=_finite_number, parse_constant=_finite_number)
     if not isinstance(metadata, dict) or metadata.get("schema") != SCHEMA:
         raise ValueError("Unsupported Curator LAMMPS model manifest schema.")
     version = metadata.get("version")
@@ -85,15 +105,34 @@ def read_manifest(path: str | Path, *, verify: bool = True) -> dict:
             or not all(isinstance(s, str) and atomic_numbers.get(s) for s in species)
             or len(set(species)) != len(species)):
         raise ValueError("LAMMPS model species must be a nonempty, unique ordered list of element symbols.")
+    trained = metadata.get("model_species", species)
+    if (not isinstance(trained, list) or len(trained) != len(species)
+            or not all(isinstance(s, str) for s in trained) or set(trained) != set(species)):
+        raise ValueError("LAMMPS species and model_species must describe the same elements.")
+    if "parameter_sha256" in metadata:
+        _validate_sha256(metadata["parameter_sha256"])
+    scaling_version = metadata.get("energy_derivative_scaling_version", 1)
+    if type(scaling_version) is not int or scaling_version != 1:
+        raise ValueError("LAMMPS deployment requires energy derivative scaling version 1.")
+    if metadata.get("dtype", "float32") not in ("float32", "float64"):
+        raise ValueError("LAMMPS model dtype must be float32 or float64.")
     cutoff = metadata.get("cutoff")
-    if type(cutoff) not in (int, float) or not math.isfinite(cutoff) or cutoff <= 0:
+    if type(cutoff) not in (int, float) or not 0 < cutoff < math.inf:
         raise ValueError("LAMMPS model cutoff must be finite and positive.")
     if metadata.get("units") != "metal":
         raise ValueError("Curator LAMMPS deployments currently require units metal.")
     capabilities = metadata.get("capabilities")
     outputs = capabilities.get("outputs") if isinstance(capabilities, dict) else None
-    if not isinstance(outputs, list) or not all(isinstance(k, str) and k for k in outputs):
-        raise ValueError("LAMMPS model capabilities must declare an outputs list.")
+    if (not isinstance(outputs, list) or not all(isinstance(k, str) and k and "\x00" not in k for k in outputs)
+            or not {"energy", "forces"}.issubset(outputs)):
+        raise ValueError("LAMMPS model capabilities must declare outputs including energy and forces.")
+    for key in ("charges", "production_md", "force_closure"):
+        if key in capabilities and type(capabilities[key]) is not bool:
+            raise ValueError(f"LAMMPS capability {key} must be boolean.")
+    for key in ("scalar_uncertainty", "per_atom_uncertainty"):
+        keys = capabilities.get(key, [])
+        if not isinstance(keys, list) or not all(k in outputs for k in keys):
+            raise ValueError(f"LAMMPS capability {key} must list declared outputs.")
     root = path.parent.resolve()
     _read_entry(root, metadata, verify)
     if "fallback" in metadata:
@@ -114,6 +153,9 @@ def validate_capabilities(
         raise ValueError(f"Model requires units {metadata['units']}, input requests {units}.")
     if species is not None and list(species) != metadata["species"]:
         raise ValueError("LAMMPS type order must match the manifest species order exactly.")
+    capabilities = metadata["capabilities"]
+    if capabilities.get("charges") or not capabilities.get("force_closure", True):
+        raise ValueError("QEq and models without force closure are unsupported by this LAMMPS bridge.")
     entry = metadata.get("fallback") if use_fallback else metadata
     if not entry:
         raise ValueError("This LAMMPS package has no reference fallback.")
@@ -125,7 +167,7 @@ def validate_capabilities(
     if kokkos is False and (entry["backend"] == "native_cuda" or runtime.get("kokkos_required")
                             or (mpi_ranks > 1 and runtime.get("mpi_requires_kokkos_halo"))):
         raise ValueError("This model executor requires Kokkos.")
-    missing = set(required_outputs) - set(metadata["capabilities"]["outputs"])
+    missing = set(required_outputs) - set(capabilities["outputs"])
     if missing:
         raise ValueError(f"Model does not provide required LAMMPS outputs: {sorted(missing)}")
 
