@@ -15,7 +15,8 @@ from curator.data import AseDataReader, properties as p, read_trajectory
 from curator.layer import GradientOutput, Strain
 
 from .base import NeuralNetworkPotential
-from .checkpoint_upgrade import _register_legacy_outputspec, _upgrade_legacy_checkpoint_model
+from .checkpoint_upgrade import _upgrade_legacy_checkpoint_model
+from .compat import _register_legacy_outputspec
 from .multi_domain import MultiDomainPotential
 
 

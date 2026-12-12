@@ -1,3 +1,5 @@
+"""Upgrade the stored modules and state dictionaries of legacy Curator checkpoints."""
+
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -11,7 +13,8 @@ from curator.data.properties import HEAD_PRESETS, HeadConfig
 from curator.layer import AtomwiseNN, GlobalRescaleShift
 from curator.layer._rescale import PerSpeciesScale
 
-from .conversion import convert_single_to_multi_domain
+from .compat import _register_legacy_outputspec
+from .multi_domain import convert_single_to_multi_domain
 
 
 def _upgrade_legacy_atomwise_module(module: AtomwiseNN) -> None:
@@ -205,41 +208,11 @@ def _upgrade_legacy_checkpoint_model(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-def _register_legacy_outputspec() -> None:
-    try:
-        import curator.layer._atomwise_nn as atomwise
-    except Exception:
-        return
-    if hasattr(atomwise, "OutputSpec"):
-        return
-
-    class OutputSpec:
-        def __init__(
-            self,
-            key: str,
-            dim: int = 1,
-            is_atomwise: bool = False,
-            reduction: Optional[str] = "sum",
-            atomwise_key: Optional[str] = None,
-            write_atomwise: bool = False,
-        ) -> None:
-            self.key = key
-            self.dim = dim
-            self.is_atomwise = is_atomwise
-            self.reduction = reduction
-            self.atomwise_key = atomwise_key
-            self.write_atomwise = write_atomwise
-
-    atomwise.OutputSpec = OutputSpec
-
-
 def upgrade_checkpoint(
     ckpt_path: Union[str, Path],
     output_path: Optional[Union[str, Path]] = None,
     device: Optional[Union[str, torch.device]] = None,
 ) -> Path:
-    import curator.model.compat
-
     ckpt_path = Path(ckpt_path)
     if device is None:
         device = torch.device("cpu")
