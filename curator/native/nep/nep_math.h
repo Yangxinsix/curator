@@ -316,6 +316,27 @@ CURATOR_INLINE void pullback(const Shape& s, const float* q, int channel, const 
   }
 }
 
+template <class T>
+CURATOR_INLINE T hidden_value(const Shape& s, Weights w, int row, int out,
+                              const T* descriptor) {
+  T value = w.bias[row];
+  if (!s.typewise) value += w.type_bias[out];
+  for (int d = 0; d < s.features; ++d) {
+    value += w.hidden[row * s.features + d] * descriptor[d];
+  }
+  return activation(value);
+}
+
+template <class T>
+CURATOR_INLINE T feature_gradient(const Shape& s, Weights w, int base, int d,
+                                  const T* delta) {
+  T result = 0.0f;
+  for (int i = 0; i < s.hidden; ++i) {
+    result += delta[i] * w.hidden[(base + i) * s.features + d];
+  }
+  return result;
+}
+
 // Evaluate the tanh readout and optionally pull it back to parameters and
 // descriptors. Parameter gradients are shared across atoms of the same type.
 template <class T>
@@ -331,12 +352,7 @@ CURATOR_INLINE void readout(const Shape& s, Weights w, int atom, int type,
     const int out = type * s.hidden + i;
     const int id = atom * s.hidden + i;
     const int row = base + i;
-    T value = w.bias[row];
-    if (!s.typewise) value += w.type_bias[out];
-    for (int d = 0; d < s.features; ++d) {
-      value += w.hidden[row * s.features + d] * descriptor[d];
-    }
-    const T h = activation(value);
+    const T h = hidden_value(s, w, row, out, descriptor);
     atomic += primal(h) * w.output[out];
     if (hidden) hidden[id] = primal(h);
     const T dh = up.hidden ? adjoint<T>(0.0f, up.hidden[id]) : T(0.0f);
@@ -353,13 +369,7 @@ CURATOR_INLINE void readout(const Shape& s, Weights w, int atom, int type,
   if (energy) energy[atom] = atomic;
   if (grads.offset) accumulate(grads.offset, de);
   if (dd) {
-    for (int d = 0; d < s.features; ++d) {
-      T result = 0.0f;
-      for (int i = 0; i < s.hidden; ++i) {
-        result += delta[i] * w.hidden[(base + i) * s.features + d];
-      }
-      dd[d] = result;
-    }
+    for (int d = 0; d < s.features; ++d) dd[d] = feature_gradient(s, w, base, d, delta);
   }
 }
 

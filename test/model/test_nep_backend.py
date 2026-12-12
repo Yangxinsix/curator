@@ -243,3 +243,33 @@ def test_native_scripted_checkpoint_keeps_reference_path():
     scripted = torch.jit.script(model)
     result = scripted(_data(), n_local=4)
     torch.testing.assert_close(result[p.energy], expected[p.energy])
+
+
+@pytest.mark.parametrize("width,typewise", [(30, False), (65, True)])
+@pytest.mark.skipif(os.getenv("CURATOR_TEST_CUDA") != "1", reason="set CURATOR_TEST_CUDA=1 to enable")
+def test_cuda_explicit_rows_readout(cuda_guard, width, typewise):
+    # Three local atoms with rows ordered 2, 0, 1. Atom 1 is isolated.
+    # Include a ghost, an angular-only edge, and an inactive skin edge.
+    torch.manual_seed(91)
+    model = NEP(species=["O", "Si"], avg_num_neighbors=2., cutoff=3., angular_cutoff=4.,
+                typewise_network=typewise, num_neurons=width)
+    types = torch.tensor([0, 1, 1, 0])
+    edges = torch.tensor([[2, 3], [2, 0], [2, 3], [0, 2], [0, 3]])
+    diff = torch.tensor([[.3, .7, .5], [-1., -.3, .1], [4.1, 0., 0.],
+                         [1., .3, -.1], [3.5, .1, .2]], requires_grad=True)
+    weights = nep_backend._weights(model)
+    energy, _ = model._reference_atomic_outputs(edges, diff, types, 3, *weights, model.avg_num_neighbors)
+    grad, = torch.autograd.grad(energy.sum(), diff)
+    kernel = nep_backend._compile_extension().evaluate_edges
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        offsets = torch.tensor([0, 3, 5], device="cuda", dtype=torch.int32)
+        rows = torch.tensor([2, 0, 1], device="cuda", dtype=torch.int32)
+        center, neighbor = edges.T.contiguous().to("cuda", torch.int32)
+        result = kernel(offsets, rows, center, neighbor, diff.detach().cuda(), types.cuda(),
+                        *(w.detach().contiguous().cuda() for w in weights), 3, 3., 4., 2.,
+                        model.l_max, model.include_q_222, model.include_q_1111, typewise, True)
+        assert len(result) == 6 and result[3].numel() == 0
+        actual = result[0].cpu(), result[1].cpu()
+    stream.synchronize()
+    _compare((energy.detach(), grad), actual)

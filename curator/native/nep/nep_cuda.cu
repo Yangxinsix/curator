@@ -3,6 +3,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <climits>
+#include <type_traits>
 #include <vector>
 
 #include "nep_math.h"
@@ -80,6 +81,41 @@ __global__ void readout_kernel(Shape s, Graph<Index> g, Weights w, Upstream up,
   }
 }
 
+// CDESC returns only energy and edge derivatives to its consumers. Assign a
+// whole warp per local atom and keep hidden activations inside that warp.
+// Descriptors are already in atom order, even for permuted input CSR rows.
+constexpr int kReadoutWarps = 4;
+__global__ void cdesc_readout_kernel(Shape s, Graph<int32_t> g, Weights w, State<float> state) {
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int atom = blockIdx.x * kReadoutWarps + warp;
+  if (atom >= g.atoms) return;
+  __shared__ float hidden[kReadoutWarps][kMaxHidden], delta[kReadoutWarps][kMaxHidden];
+  const int output = g.types[atom] * s.hidden;
+  const int base = s.typewise ? output : 0;
+  const float* descriptor = state.descriptor + atom * s.features;
+  for (int i = lane; i < s.hidden; i += 32) {
+    const float h = hidden_value(s, w, base + i, output + i, descriptor);
+    hidden[warp][i] = h;
+    delta[warp][i] = w.output[output + i] * (1.0f - h * h);
+  }
+  __syncwarp();
+  if (lane == 0) {
+    // Preserve the scalar readout's accumulation order.
+    float energy = w.offset[0];
+    for (int i = 0; i < s.hidden; ++i) energy += hidden[warp][i] * w.output[output + i];
+    state.energy[atom] = energy;
+  }
+  float* dd = state.dd + atom * s.features;
+  for (int d = lane; d < s.features; d += 32) {
+    dd[d] = feature_gradient(s, w, base, d, delta[warp]);
+  }
+  __syncwarp();
+  for (int c = lane; c < s.angular; c += 32) {
+    const int offset = (atom * s.angular + c) * s.harmonics;
+    pullback(s, w.q, c, state.density + offset, descriptor, dd, state.drho + offset);
+  }
+}
+
 template <class T, class Index>
 __global__ void edge_kernel(Shape s, Graph<Index> g, Weights w, Upstream up,
                             Gradients grads, State<T> state) {
@@ -117,7 +153,9 @@ Tensors launch(const Shape& s, Graph<Index> graph, const Tensors& p, const Tenso
   auto dd = pull ? at::empty_like(descriptor) : at::empty({0}, opts);
   auto drho = pull ? at::empty_like(density) : at::empty({0}, opts);
   auto energy = at::empty({backward ? 0 : n}, opts);
-  auto hidden = at::empty({backward ? 0 : n, s.hidden}, opts);
+  // The int32 explicit-row specialization is the forward-only CDESC ABI.
+  constexpr bool cdesc = std::is_same_v<Index, int32_t>;
+  auto hidden = at::empty({backward || cdesc ? 0 : n, s.hidden}, opts);
   auto edge_grad = at::empty({need_edge ? graph.edges : 0, 3}, opts);
   auto force = at::zeros({forces ? total : 0, 3}, opts);
   State<T> state{reinterpret_cast<T*>(ptr(descriptor)), reinterpret_cast<T*>(ptr(density)),
@@ -143,8 +181,13 @@ Tensors launch(const Shape& s, Graph<Index> graph, const Tensors& p, const Tenso
     const auto bytes = (s.radial + s.angular * s.harmonics) * sizeof(T);
     descriptor_kernel<<<n, 64, bytes, stream>>>(s, graph, w, up, state);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    readout_kernel<<<(n + threads - 1) / threads, threads, 0, stream>>>(
-        s, graph, w, up, grads, state);
+    if constexpr (cdesc) {
+      cdesc_readout_kernel<<<(n + kReadoutWarps - 1) / kReadoutWarps, 32 * kReadoutWarps, 0, stream>>>(
+          s, graph, w, state);
+    } else {
+      readout_kernel<<<(n + threads - 1) / threads, threads, 0, stream>>>(
+          s, graph, w, up, grads, state);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if (graph.edges && pull) {
