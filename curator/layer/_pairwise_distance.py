@@ -6,10 +6,30 @@ def get_pair_distance(data: properties.Type, force_process: bool=False) -> prope
     if properties.edge_dist not in data or force_process:
         pos = data[properties.positions]
         edge = data[properties.edge_idx]
-        edge_diff = pos[edge[:, 1]] - pos[edge[:, 0]]
-        if properties.cell_displacements in data:
-            edge_diff = edge_diff + data[properties.cell_displacements]
-        data[properties.edge_diff] = edge_diff 
+        if properties.cell_shift in data and properties.cell in data:
+            # Integer images remain valid when the cell changes. Keep the
+            # large cancelling terms in FP64 for far unwrapped positions.
+            cells = data[properties.cell].reshape(-1, 3, 3).double()
+            offsets = data[properties.cell_shift].double()
+            if cells.shape[0] == 1:
+                shifts = offsets @ cells[0]
+            else:
+                if properties.image_idx in data:
+                    frames = data[properties.image_idx][edge[:, 0]]
+                else:
+                    ends = data[properties.n_atoms].to(edge).reshape(-1).cumsum(0)
+                    frames = torch.searchsorted(ends, edge[:, 0].contiguous(), right=True)
+                shifts = torch.bmm(offsets[:, None, :], cells[frames]).squeeze(1)
+            edge_diff = (pos[edge[:, 1]].double() - pos[edge[:, 0]].double() + shifts).to(pos.dtype)
+        else:
+            edge_diff = pos[edge[:, 1]] - pos[edge[:, 0]]
+            if properties.cell_displacements in data:
+                edge_diff = edge_diff + data[properties.cell_displacements]
+        if "edge_mask" in data:
+            # Padded self-loops have zero physical image. Retain the finite
+            # placeholder direction supplied by micro_pad before taking norms.
+            edge_diff = torch.where(data["edge_mask"][:, None], edge_diff, data[properties.edge_diff])
+        data[properties.edge_diff] = edge_diff
         data[properties.edge_dist] = torch.linalg.norm(edge_diff, dim=1)
     
     return data
@@ -25,16 +45,18 @@ class PairwiseDistance(torch.nn.Module):
         self,
         compute_neighbor_list: bool = False,
         compute_distance_from_R: bool = False,
-        compute_forces: bool = True,
+        compute_forces: Optional[bool] = None,
         cutoff: Optional[float] = None,
         batch_neighbor_list: Optional[BatchNeighborList] = None,
     ) -> None:
         super().__init__()
         self.compute_neighbor_list = compute_neighbor_list
         self.compute_distance_from_R = compute_distance_from_R
-        self.compute_forces = compute_forces
+        # A standalone transform retains the historical differentiable default.
+        # The owning potential can opt out when it knows no derivative is needed.
+        self.infer_derivatives = compute_forces is None
+        self.compute_forces = True if compute_forces is None else compute_forces
         self.batch_nl = None
-        # TODO: instantiate neighbor list
         if self.compute_neighbor_list:
             assert isinstance(cutoff, float), "Valid cutoff value must be provided for computing neighbor list!"
             self.batch_nl = (

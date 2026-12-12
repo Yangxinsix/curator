@@ -1,42 +1,18 @@
 import torch
-from collections import OrderedDict
+from collections.abc import Mapping
+
+from curator.data.collate_atoms_data import move_atoms_batch as move_batch
+from .reduction import loss_fn
 import logging
 
 logger = logging.getLogger(__name__)
-
-def loss_fn(outputs, pred, batch, subset):
-    """
-    Computes the loss for the given predictions and batch data.
-
-    Args:
-        outputs: List of output modules.
-        pred: Predicted values from the model.
-        batch: Batch of data.
-        subset: Indicates the subset ('train', 'val', etc.).
-
-    Returns:
-        A dictionary with loss values and the number of observations.
-    """
-    loss_dict = OrderedDict()
-    loss_dict[subset + '_total_loss'] = 0.0
-    num_obs_dict = OrderedDict()
-    num_obs_dict[subset + '_total_loss'] = 1  # Assuming at least one observation
-
-    for output in outputs:
-        key = subset + '_' + output.name + '_loss'
-        loss, num_obs = output.calculate_loss(pred, batch, True)
-        loss_dict[key] = loss
-        num_obs_dict[key] = num_obs
-        loss_dict[subset + '_total_loss'] += loss
-
-    return loss_dict, num_obs_dict
 
 def run_step(model, batch, outputs, rescale_layers, device, optimizer=None, stage='train'):
     """
     Performs a single training step: forward pass, loss calculation, backpropagation.
     """
     # Move batch to device
-    batch = {key: val.to(device) for key, val in batch.items()}
+    batch = move_batch(batch, device)
 
     # Zero gradients
     if stage == 'train':
@@ -53,7 +29,7 @@ def run_step(model, batch, outputs, rescale_layers, device, optimizer=None, stag
             unscaled_batch = layer.unscale(unscaled_batch, force_process=True)
 
         # Compute loss
-        loss_dict, _ = loss_fn(outputs, pred, unscaled_batch, stage)
+        loss_dict, counts = loss_fn(outputs, pred, unscaled_batch, stage)
 
         scaled_pred = pred
         for layer in rescale_layers[::-1]:
@@ -66,8 +42,9 @@ def run_step(model, batch, outputs, rescale_layers, device, optimizer=None, stag
             all_metrics.update(metrics)
 
         # Backpropagation
-        loss_dict[stage + '_total_loss'].backward()
-        optimizer.step()
+        if counts[stage + '_total_loss'] > 0:
+            loss_dict[stage + '_total_loss'].backward()
+            optimizer.step()
     else:
         # Unscale batch and predictions for loss calculation
         unscaled_batch = batch
@@ -114,10 +91,9 @@ def run_epoch(
         Averages of losses and metrics for the entire epoch.
     """
     # Set model mode
-    if stage == 'train':
-        model.train()
-    else:
-        model.eval()
+    model.train(stage == 'train')
+    for output in outputs:
+        output.train(stage == 'train')
     
     for batch_idx, batch in enumerate(data_loader):
         loss_dict, batch_metrics = run_step(model, batch, outputs, rescale_layers, device, optimizer, stage)
@@ -138,11 +114,12 @@ def run_epoch(
             logger.info("".join(msgs + vals))
 
     # Average loss and metrics for the entire epoch
-    all_loss = {'Total_loss': 0.0}
+    all_loss = {'Total_loss': 0.0, 'num_obs': 0}
     all_metrics = {}
     for output in outputs:
         loss = output.accumulate_loss()
-        all_loss['Total_loss'] += loss
+        all_loss['Total_loss'] = all_loss['Total_loss'] + loss
+        all_loss['num_obs'] = all_loss['num_obs'] + output.num_obs
         all_loss[output.name + '_loss'] = loss
         metrics = output.accumulate_metrics(stage)
         for k, v in metrics.items():
@@ -170,17 +147,23 @@ def train(
     device='cuda',
     num_epochs=10, 
     log_frequency=10,
-):  
+    on_validation_end=None,
+):
     # initialize model
     model = model.to(device)
+    if isinstance(outputs, Mapping):
+        outputs = list(outputs.values())
     for output in outputs:
         output.to(device)
 
     # access rescale layers
     rescale_layers = []
-    for layer in model.output_modules.values():
+    for layer in model.output_modules:
         if hasattr(layer, "unscale"):
             rescale_layers.append(layer)
+    for output in outputs:
+        if hasattr(output, "bind_rescale_layers"):
+            output.bind_rescale_layers(rescale_layers)
 
     logger.info("\n")
     logger.debug("Start training model")
@@ -189,15 +172,18 @@ def train(
         # train
         run_epoch(epoch_idx, model, outputs, train_loader, device, rescale_layers, optimizer, 'train', log_frequency)
         # validation
-        all_loss, all_metrics = run_epoch(epoch_idx, model, outputs, val_loader, device, rescale_layers, optimizer, 'val', log_frequency)
+        if val_loader is not None:
+            losses, _ = run_epoch(epoch_idx, model, outputs, val_loader, device,
+                                  rescale_layers, optimizer, 'val', log_frequency)
+            if losses["num_obs"] > 0:
+                if on_validation_end is not None:
+                    on_validation_end(model, epoch_idx, losses)
+                if scheduler is not None:
+                    scheduler.step(losses["Total_loss"])
         # test
         if test_loader is not None:
             run_epoch(epoch_idx, model, outputs, test_loader, device, rescale_layers, optimizer, 'test', log_frequency)
 
-        # Scheduler step
-        if scheduler is not None:
-            scheduler.step(all_loss['Total_loss'])
-    
     logger.debug("Training complete")
 
     return model

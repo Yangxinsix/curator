@@ -1,7 +1,7 @@
 import torch
 from collections import OrderedDict
 from torch import nn
-from typing import List, Optional, Dict, Type, Union, Any
+from typing import Tuple, List, Optional, Dict, Type, Union, Any
 from functools import partial
 
 from curator.data import (
@@ -11,6 +11,8 @@ from curator.layer import (
     PainnMessage, 
     PainnUpdate,
     AtomwiseNN,
+    CosineCutoff,
+    SineBasis,
 )
 from curator.model.base import ParameterGroup, Representation
 
@@ -46,6 +48,12 @@ class Painn(Representation):
         self.num_interactions = num_interactions
         self.num_features = num_features
         self.num_basis = num_basis
+        # Share only the standard stateless geometry. Custom layers can carry
+        # independent learned parameters, hooks or stochastic state.
+        self._reuse_geometry = (
+            (cutoff_fn is None or type(cutoff_fn) is CosineCutoff)
+            and (radial_basis is None or type(radial_basis) is SineBasis)
+        )
         self.cutoff_fn = cutoff_fn
         self.radial_basis = radial_basis
 
@@ -103,7 +111,9 @@ class Painn(Representation):
         n_ghost: Optional[int] = None,
     ) -> properties.Type:
         # add mask for local interaction part
-        edge_cache = self._apply_cutoff_mask(data, self.cutoff)
+        mask = data.get("edge_mask")
+        edge_cache = self._apply_cutoff_mask(data, self.cutoff) if mask is None else None
+        geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         node_scalar = self.atom_embedding(data[properties.Z])
         total_atoms = node_scalar.shape[0]
         node_vector = torch.zeros(
@@ -115,6 +125,8 @@ class Painn(Representation):
         data[properties.node_embedding] = node_scalar        # store node embedding for some modules (charge equilibration)
         
         for message_layer, update_layer in zip(self.message_layers, self.update_layers):
+            if getattr(self, "_reuse_geometry", False) and geometry is None:
+                geometry = message_layer.geometry(data[properties.edge_dist], data[properties.edge_diff], mask)
             node_feat = message_layer(
                 node_feat,
                 data[properties.edge_idx],
@@ -123,6 +135,8 @@ class Painn(Representation):
                 lammps_data=lammps_data,
                 n_local=n_local,
                 n_ghost=n_ghost,
+                geometry=geometry,
+                edge_mask=mask,
             )
             node_feat = update_layer(node_feat)
         

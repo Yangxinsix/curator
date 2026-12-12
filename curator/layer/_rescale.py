@@ -189,10 +189,14 @@ class PerSpeciesShift(nn.Module):
         target_key = self._resolve_key(data)
         if not self.enabled or target_key not in data:
             return data
-        per_atom = self.values[data[properties.Z]]
+        # ML-IAP includes ghost species in Z but only local rows in the
+        # atomic readout. Structure shifts likewise use the local image map.
+        atomwise = self._use_atomwise_mode(target_key)
+        count = data[target_key].shape[0] if atomwise else data[properties.image_idx].shape[0]
+        per_atom = self.values[data[properties.Z][:count]]
         while per_atom.dim() < data[target_key].dim():
             per_atom = per_atom.unsqueeze(-1)
-        if self._use_atomwise_mode(target_key):
+        if atomwise:
             data[target_key] = data[target_key] + sign * per_atom
             return data
 
@@ -237,7 +241,7 @@ class PerSpeciesScale(nn.Module):
             return data
         if self.data_key != self.key and target_key == self.key:
             return data
-        factors = self.values[data[properties.Z]]
+        factors = self.values[data[properties.Z][:data[target_key].shape[0]]]
         while factors.dim() < data[target_key].dim():
             factors = factors.unsqueeze(-1)
         data[target_key] = data[target_key] * factors
@@ -415,10 +419,30 @@ class GlobalRescaleShift(nn.Module):
                 continue
             if not self._ensure_image_idx(data, atomwise_key):
                 continue
+            value = data[atomwise_key]
+            if "node_mask" in data:
+                mask = data["node_mask"]
+                while mask.dim() < value.dim():
+                    mask = mask.unsqueeze(-1)
+                value = torch.where(mask, value, 0.0)
+                data[atomwise_key] = value
+            buffer: Optional[torch.Tensor] = None
+            if properties.n_atoms in data:
+                shape = list(value.shape)
+                shape[0] = data[properties.n_atoms].numel()
+                buffer = value.new_zeros(shape)
             if reduction == "sum":
-                data[head_key] = scatter_add(data[atomwise_key], data[properties.image_idx], dim=0)
+                data[head_key] = scatter_add(value, data[properties.image_idx], dim=0, out=buffer)
             else:
-                data[head_key] = scatter_mean(data[atomwise_key], data[properties.image_idx], dim=0)
+                data[head_key] = scatter_mean(value, data[properties.image_idx], dim=0, out=buffer)
+        # A per-structure bias (or n_atoms * bias) can otherwise revive a
+        # padded graph after the readout has correctly zeroed its atoms.
+        if "graph_mask" in data and properties.energy in data:
+            energy = data[properties.energy]
+            valid = data["graph_mask"]
+            while valid.dim() < energy.dim():
+                valid = valid.unsqueeze(-1)
+            data[properties.energy] = torch.where(valid, energy, 0.0)
         return data
 
     def _scale_energy_derivatives(
@@ -471,6 +495,12 @@ class GlobalRescaleShift(nn.Module):
         # Later gradients already differentiate the scaled energy. Training
         # metrics (force_process) instead receive all outputs in normalized units.
         keys = self.energy_derivatives if force_process else self._derivatives_before_scale
+        # Native evaluators differentiate before any output module. Treat
+        # their private tensors like derivatives already computed, even when
+        # GradientOutput itself runs after calibration. Never mutate keys on
+        # the module or include these caches in label unscaling.
+        if properties.precomputed_edge_energy_gradient in data or properties.precomputed_forces in data:
+            keys = keys + [properties.precomputed_edge_energy_gradient, properties.precomputed_forces]
         data = self._scale_energy_derivatives(data, keys)
         return self._sync_reduced_outputs(data)
 
@@ -511,7 +541,7 @@ class GlobalRescaleShift(nn.Module):
                 continue
             if getattr(sc, "data_key", sc.key) != sc.key and target_key == sc.key:
                 continue
-            factors = sc.values[data[properties.Z]]
+            factors = sc.values[data[properties.Z][:data[target_key].shape[0]]]
             while factors.dim() < data[target_key].dim():
                 factors = factors.unsqueeze(-1)
             data[target_key] = data[target_key] / factors

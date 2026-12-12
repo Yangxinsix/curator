@@ -27,6 +27,10 @@ edge_diff: Final[str] = "_edge_difference"           # R_j - R_i
 edge_dist: Final[str] = "_edge_distance"           # distance between R_i and R_j
 n_pairs: Final[str] = "_n_pairs"               # number of pairs
 cell_displacements: Final[str] = "_cell_displacements"     # cell displacements used to reconstruct neighbor list for gradients calculation
+cell_shift: Final[str] = "_cell_shift"  # integer shifts in the original lattice
+edge_ptr: Final[str] = "_edge_ptr"  # CSR row pointers for a complete batch
+precomputed_edge_energy_gradient: Final[str] = "_precomputed_edge_energy_gradient"
+precomputed_forces: Final[str] = "_precomputed_forces"
 
 # chemical properties
 energy: Final[str] = "energy"
@@ -116,6 +120,7 @@ _DEFAULT_EDGE_FIELDS: Set[str] = {
     edge_diff_embedding,
     edge_dist_embedding,
     cell_displacements,
+    cell_shift,
 }
 
 _DEFAULT_GRAPH_FIELDS: Set[str] = {

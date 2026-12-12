@@ -1,0 +1,16 @@
+_target_: curator.model.nep.NEP
+cutoff: 5.0
+angular_cutoff: 5.0
+n_max_radial: 6
+n_max_angular: 6
+basis_size_radial: 6
+basis_size_angular: 6
+l_max: 4
+num_neurons: 30
+species: ${data.species}
+num_elements: null
+include_q_222: true
+include_q_1111: false
+avg_num_neighbors: ${data.avg_num_neighbors}
+typewise_network: false
+inference_backend: reference

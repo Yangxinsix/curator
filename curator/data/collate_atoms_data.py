@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import torch
 
@@ -17,6 +17,12 @@ def cat_tensors(tensors: List[torch.Tensor]) -> torch.Tensor:
 def _missing_atoms_value(key: str, atoms: Dict[str, torch.Tensor]) -> torch.Tensor:
     if key == properties.pbc:
         return torch.zeros((1, 3), dtype=torch.bool)
+    if key in ("_cell_shift", properties.cell_displacements):
+        positions = atoms[properties.positions]
+        dtype = torch.long if key == "_cell_shift" else positions.dtype
+        if properties.pbc in atoms and bool(atoms[properties.pbc].any()):
+            raise ValueError(f"Missing periodic edge metadata {key!r}")
+        return torch.zeros((len(atoms[properties.edge_idx]), 3), dtype=dtype, device=positions.device)
     if key == properties.cell:
         dtype = atoms[properties.positions].dtype
         device = atoms[properties.positions].device
@@ -63,7 +69,7 @@ def _collate_atoms_dicts(atoms_list: List[Dict[str, torch.Tensor]], pin_memory: 
                 keys.append(key)
     dict_of_lists = {
         key: [atoms[key] if key in atoms else _missing_atoms_value(key, atoms) for atoms in atoms_list]
-        for key in keys
+        for key in keys if key != "_edge_ptr"
     }
     pin = (lambda x: x.pin_memory()) if pin_memory else (lambda x: x)
 
@@ -88,6 +94,11 @@ def _collate_atoms_dicts(atoms_list: List[Dict[str, torch.Tensor]], pin_memory: 
         edge_offset = torch.repeat_interleave(edge_offset, collated[properties.n_pairs])
         edge_idx = collated[properties.edge_idx] + edge_offset.unsqueeze(-1)
         collated[properties.edge_idx] = edge_idx
+        if all("_edge_ptr" in atoms for atoms in atoms_list):
+            # Each local CSR pointer starts at zero. Concatenating pointers
+            # would repeat endpoints and retain local rather than global ids.
+            counts = torch.cat([torch.diff(atoms["_edge_ptr"]) for atoms in atoms_list])
+            collated["_edge_ptr"] = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
 
     return collated
 
@@ -100,7 +111,7 @@ def collate_atoms_data(samples: List[Any], pin_memory: bool = False) -> Dict[str
         elif isinstance(sample, dict):
             atoms_data.append(
                 atoms_data_from_dict(
-                    sample,
+                    {k: v for k, v in sample.items() if k not in ("task", "weight", "meta")},
                     task=sample.get("task", "default"),
                     weight=float(sample.get("weight", 1.0)),
                     meta=sample.get("meta"),
@@ -140,7 +151,7 @@ def collate_atoms_data(samples: List[Any], pin_memory: bool = False) -> Dict[str
                     shape = (n_atoms,) + tuple(ref.shape[1:])
                 else:
                     shape = tuple(ref.shape)
-                val = torch.zeros(shape, dtype=ref.dtype)
+                val = ref.new_zeros(shape)
                 mask_vals.append(False)
             else:
                 mask_vals.append(True)
@@ -156,3 +167,15 @@ def collate_atoms_data(samples: List[Any], pin_memory: bool = False) -> Dict[str
     collated["weight"] = weights
     collated["meta"] = metas
     return collated
+
+
+def move_atoms_batch(batch, device):
+    """Transfer the canonical labels once and restore legacy top-level aliases."""
+    from lightning_fabric.utilities.apply_func import move_data_to_device
+
+    if not isinstance(batch, dict) or "targets" not in batch:
+        return move_data_to_device(batch, device)
+    aliases = set(batch["targets"]).intersection(batch)
+    moved = move_data_to_device({k: v for k, v in batch.items() if k not in aliases}, device)
+    moved.update({k: moved["targets"][k] for k in aliases})
+    return moved

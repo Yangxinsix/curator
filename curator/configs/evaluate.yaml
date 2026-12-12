@@ -3,7 +3,7 @@ cfg: null                               # optional config file to load
 model_path: null                        # checkpoint or deployable model path
 datapath: null                          # dataset to evaluate on
 deploy: null                            # deployment config or compiled model path
-device: cuda                            # device for evaluation
+device: null                            # device for evaluation
 
 evaluator:
   _target_: curator.evaluate.evaluator.Evaluator  # evaluation driver
@@ -12,7 +12,17 @@ evaluator:
     _partial_: True                               # instantiate lazily
     compute_neighbor_list: True                   # build neighbor lists during read
     transforms: []                                # optional preprocessing transforms
+  batch_size: 8
   save_data: False                                # persist processed dataset to disk
   plot_figure: True                               # generate evaluation plots
   benchmark: False                                # measure synchronized model throughput
   benchmark_warmup_batches: 3                    # warmup batches excluded from timing
+
+
+# Independent of wrapper.backend (e3nn, cuEq, OEQ). Null device and deployment
+# settings default to cuda/true on Torch and cpu/false on the JAX preset.
+training_backend: torch
+jax:
+  dtype: float32
+  buckets: []
+  resume: null

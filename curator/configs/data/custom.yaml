@@ -25,3 +25,18 @@ rescale_shift_heads: []                  # extra properties handled by the resca
 transforms: []                           # optional transforms applied to each structure
   # - _target_: curator.data.TypeMapper
   #   species: ${data.species}
+
+# Opt-in reproducible splits, cache, and variable-cost batches
+split_file: null
+split_seed: null
+cache_dir: null
+cache_topology: false
+max_neighbors: null
+bucket_width: null
+bucket_by_pbc: false
+bucket_seed: 0
+max_atoms_per_batch: null
+max_edges_per_batch: null
+micro_padding: null
+prefetch_factor: null
+persistent_workers: false

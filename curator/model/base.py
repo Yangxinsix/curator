@@ -271,12 +271,14 @@ class NeuralNetworkPotential(nn.Module):
         producers = {}
         for index, output in enumerate(self.output_modules):
             if isinstance(output, GradientOutput):
+                output.requires_higher_order = False
                 keys = set(output.model_outputs) & {
                     properties.forces, properties.stress, properties.virial, properties.edge_forces,
                 }
                 if properties.stress in keys:
                     keys.add(properties.virial)
             elif isinstance(output, EnergyHessianOutput) and properties.forces in producers:
+                self.output_modules[producers[properties.forces]].requires_higher_order = True
                 keys = set(output.model_outputs) & {
                     properties.energy_hessian, properties.energy_hessian_sampled,
                     properties.energy_hessian_projected,
@@ -284,6 +286,13 @@ class NeuralNetworkPotential(nn.Module):
             else:
                 continue
             producers.update(dict.fromkeys(keys, index))
+
+        # This declaration is independent of whether derivatives are rescaled.
+        if hasattr(self.representation, "compute_edge_derivatives"):
+            self.representation.compute_edge_derivatives = bool(producers)
+        for module in self.input_modules:
+            if getattr(module, "infer_derivatives", False):
+                module.compute_forces = bool(producers)
 
         if self.energy_derivative_scaling_version == 0:
             producers.clear()

@@ -142,7 +142,7 @@ class AtomwiseNN(nn.Module):
             return torch.cat(outputs, dim=-1)
         return self.readout_mlp(input)
 
-    def _parse_outputs(self, out: torch.Tensor, index: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+    def _parse_outputs(self, out: torch.Tensor, index: Optional[torch.Tensor] = None, num_graphs: Optional[int] = None) -> Dict[str, torch.Tensor]:
         out = out.split(self.split_size, dim=1)
         output_dict: Dict[str, torch.Tensor] = {}
 
@@ -158,14 +158,19 @@ class AtomwiseNN(nn.Module):
             if per_atom:
                 output_dict[per_atom_key] = prop
 
+            buffer: Optional[torch.Tensor] = None
+            if num_graphs is not None and aggregation_mode != "none":
+                shape = list(prop.shape)
+                shape[0] = num_graphs
+                buffer = prop.new_zeros(shape)
             if aggregation_mode == 'sum':
                 if index is not None and index.numel() > 0 and index.numel() == prop.shape[0]:
-                    output_dict[key] = scatter_add(prop, index, dim=0)
+                    output_dict[key] = scatter_add(prop, index, dim=0, out=buffer)
                 else:
                     output_dict[key] = torch.sum(prop, dim=0)
             elif aggregation_mode == 'mean':
                 if index is not None and index.numel() > 0 and index.numel() == prop.shape[0]:
-                    output_dict[key] = scatter_mean(prop, index, dim=0)
+                    output_dict[key] = scatter_mean(prop, index, dim=0, out=buffer)
                 else:
                     output_dict[key] = torch.mean(prop, dim=0) if prop.numel() > 0 else torch.sum(prop, dim=0)
             elif aggregation_mode == 'none':
@@ -181,7 +186,10 @@ class AtomwiseNN(nn.Module):
         index = data[properties.image_idx]
         
         out = self._compute(input)
-        output_dict = self._parse_outputs(out, index)
+        if "node_mask" in data:
+            out = torch.where(data["node_mask"][:, None], out, 0.0)
+        n_graphs = data[properties.n_atoms].numel() if properties.n_atoms in data else None
+        output_dict = self._parse_outputs(out, index, n_graphs)
         data.update(output_dict)
 
         return data
