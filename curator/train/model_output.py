@@ -201,9 +201,9 @@ class ModelOutput(nn.Module):
              self._flatten_value(target[self.target_property]).detach().reshape_as(p))
         if p.ndim == 0:
             p, y = p.reshape(1), y.reshape(1)
+        # Metrics cover all labeled rows, even for sampled or disabled losses.
         valid, weight, graph = observation_layout(
             target, self._layout_key(), y, label=label, blocks=raw if isinstance(raw, list) else None,
-            check_stress=physical is None,  # Validation already checked cell volumes on the loss path.
         )
         if label is None and not self.is_penalty:
             valid = valid & torch.isfinite(y)
