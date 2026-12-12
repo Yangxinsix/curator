@@ -203,3 +203,75 @@ def test_calibrated_edge_scatter_keeps_small_terms():
     assert energy.item() == 1.5
     assert force[:, 0].tolist() == [1.5, -1.5, 0.]
     assert virial[0].tolist() == [-1.5, -1.5, -1.5]
+
+
+@pytest.mark.parametrize("kind", [MTP, NEP])
+def test_same_kernel_control_preserves_ghost_indices_and_edge_order(kind, monkeypatch):
+    from scripts.benchmarks import descriptor_mliap as control
+
+    def bind(rep, n, edge, diff, types):
+        assert n == 2
+
+        def kernel(frame, types):
+            assert types.tolist() == [1, 0, 1]
+            assert frame.rows.tolist() == [0, 1, 3]
+            assert frame.centers.tolist() == [0, 1, 1]
+            assert frame.neighbors.tolist() == [1, 2, 0]
+            assert frame.rows.dtype == (torch.int64 if kind is MTP else torch.int32)
+            return torch.tensor([1., .5]), frame.diff * 2
+
+        return kernel
+
+    monkeypatch.setattr(control, "bind_edge_kernel", bind)
+    source = _model(kind)
+    scale, shifts = runtime.energy_transform(source)
+    wrapper = control.DescriptorMLIAP(source, ["H", "O"])
+    batch = {p.Z: torch.tensor([8, 1, 8]), p.edge_idx: torch.tensor([[1, 2], [0, 1], [1, 0]]),
+             p.edge_diff: torch.arange(9).float().view(3, 3)}
+    result = wrapper._forward_model(batch, None, 2, 1, True)
+    torch.testing.assert_close(result[p.atomic_energy], shifts[[1, 0]] + scale * torch.tensor([1., .5]))
+    torch.testing.assert_close(result[p.edge_forces], batch[p.edge_diff] * 2 * scale)
+    assert source.model_outputs != wrapper.model.model_outputs
+
+
+def test_control_rejects_mismatched_weights_or_calibration(tmp_path):
+    from curator.simulate.lammps_package import export_lammps_package
+    from scripts.benchmarks.lammps_runtime import prepare
+
+    model = _model(MTP)
+    package = export_lammps_package(model, tmp_path / "package", backend="native_cuda")
+    data = tmp_path / "atoms.data"
+    data.touch()
+    args = SimpleNamespace(data=data, directory=tmp_path, package=package, control=tmp_path / "model.pth",
+                           mode="production", temperature=50., skin=.3, warmup=30, steps=100, windows=5,
+                           timestep=.0002)
+    module = model.output_modules[-1]
+    module.shifts[0].shift.fill_(-3)
+    torch.save(model, args.control)
+    with pytest.raises(ValueError, match="differs"):
+        prepare(args)
+    torch.save(_model(MTP), args.control)
+    script = prepare(args)
+    assert "pair_style mliap unified" in script and "thermo 100" in script
+    assert script.count("run 100 pre no") == 5 and script.count("fix integrate all nve") == 1
+
+
+def test_lammps_summary_excludes_warmup_and_accounts_for_time_and_atoms(tmp_path):
+    from scripts.benchmarks.lammps_runtime import summarize
+
+    path = tmp_path / "log.lammps"
+    lines = []
+    for step, count, seconds in [(0, 10, 1.), (10, 100, .2), (110, 100, .3)]:
+        lines += ["Step Temp PotEng KinEng TotEng Press", f"{step} 10 0 0 {step * .02} 1000",
+                  f"{step+count} 10 0 0 {(step+count) * .02} 1000",
+                  f"Loop time of {seconds} on 1 procs for {count} steps with 2 atoms",
+                  "Pair | 0.1 | 0.1 | 0.1 | 0 | 35"]
+    path.write_text("\n".join(lines))
+    result = summarize(path, windows=2, steps=100, timestep=.001)
+    assert result["median_ms"] == 2.5 and result["p95_ms"] == pytest.approx(2.95)
+    assert result["section_medians_ms"]["Pair"] == 1.
+    assert result["nve"]["samples"] == 4
+    assert result["nve"]["max_delta_eV_per_atom"] == pytest.approx(2.1)
+    assert result["nve"]["slope_eV_per_atom_ps"] == pytest.approx(10.)
+    with pytest.raises(ValueError, match="Incomplete"):
+        summarize(path, windows=3, steps=100, timestep=.001)

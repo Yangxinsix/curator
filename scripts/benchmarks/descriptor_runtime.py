@@ -137,8 +137,13 @@ def prepare(frames, rep, skin=None):
 
 def bind_native(rep, graph):
     """Bind contiguous data and scalar settings before the measured loop."""
-    data = {p.edge_idx: graph.edge, p.edge_diff: graph.base_diff.float(), p.atomic_types: graph.types}
-    n = len(graph.types)
+    kernel = bind_edge_kernel(rep, len(graph.types), graph.edge, graph.base_diff.float(), graph.types)
+    return lambda frame: kernel(frame, graph.types)
+
+
+def bind_edge_kernel(rep, n, edge, diff, types):
+    """Bind weights once. Local CSR rows may reference ghost atom types."""
+    data = {p.edge_idx: edge, p.edge_diff: diff, p.atomic_types: types}
     if isinstance(rep, MTP):
         backend = mtp_backend._NATIVE_BACKEND
         reason = backend.support_reason(rep, data, n)
@@ -151,22 +156,22 @@ def bind_native(rep, graph):
                 basis.prefactor, rep.cutoff_power, rep.avg_num_neighbors.item(), rep.n_max,
                 rep.cutoff_fn_name == "cosine", (), True)
 
-        def run(frame):
-            return kernel(frame.rows, frame.centers, frame.neighbors, frame.diff, graph.types, *args)
+        def run(frame, types):
+            return kernel(frame.rows, frame.centers, frame.neighbors, frame.diff, types, *args)
     else:
         reason = nep_backend._support_reason(rep, data)
         if reason:
             raise ValueError(reason)
         kernel = nep_backend._compile_extension().evaluate_edges
-        rows = torch.arange(n, device=graph.types.device, dtype=torch.int32)
+        rows = torch.arange(n, device=types.device, dtype=torch.int32)
         weights = [v.contiguous() for v in nep_backend._weights(rep)]
         weights[6] = weights[6].reshape(1)  # CDESC atomic bias
         args = (*weights, n, rep.cutoff, rep.angular_cutoff, rep.avg_num_neighbors.item(),
                 rep.l_max, rep.include_q_222, rep.include_q_1111, rep.typewise_network, True)
 
-        def run(frame):
+        def run(frame, types):
             return kernel(frame.rows[:-1], rows, frame.centers, frame.neighbors,
-                          frame.diff, graph.types, *args)[:2]
+                          frame.diff, types, *args)[:2]
 
     return run
 
