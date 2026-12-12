@@ -47,9 +47,16 @@ class GradientOutput(torch.nn.Module):
         voigt = derivative.reshape(-1, 9)[:, [0, 4, 8, 5, 2, 1]]
         data[properties.virial] = -voigt
         if properties.stress in self.model_outputs:
-            cell = data[properties.cell].reshape(-1, 3, 3)
-            volume = (cell[:, 0] * cell[:, 1].cross(cell[:, 2], dim=-1)).sum(dim=1).abs()
-            data[properties.stress] = voigt / volume[:, None]
+            # Mixed periodic / molecular batches use a zero cell for molecules.
+            # Masking a 0/0 prediction in the loss would still give NaN on backward.
+            if properties.cell in data:
+                cell = data[properties.cell].reshape(-1, 3, 3)
+                volume = (cell[:, 0] * cell[:, 1].cross(cell[:, 2], dim=-1)).sum(dim=1).abs()
+            else:
+                volume = voigt.new_zeros((voigt.shape[0],))
+            valid = volume > 0
+            safe_volume = volume.masked_fill(~valid, 1)
+            data[properties.stress] = voigt.masked_fill(~valid[:, None], 0) / safe_volume[:, None]
 
     def forward(
         self,

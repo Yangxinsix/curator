@@ -89,3 +89,28 @@ def test_analytic_derivatives_match_reference_and_edge_only_omits_positions():
         torch.testing.assert_close(result[key], ref[key])
     forces_only = {p.energy: data[p.energy], "_precomputed_forces": ref[p.forces]}
     torch.testing.assert_close(GradientOutput()(forces_only)[p.forces], ref[p.forces])
+
+
+def test_molecule_without_stress_does_not_contaminate_mixed_batch_gradients():
+    from curator.train import ModelOutput
+
+    coefficient = torch.tensor(2., dtype=torch.float64, requires_grad=True)
+    diff = geometry().requires_grad_()
+    data = {p.edge_idx: torch.tensor([[0, 1], [1, 2], [3, 4]]),
+            p.image_idx: torch.tensor([0, 0, 0, 1, 1]), p.n_atoms: torch.tensor([3, 2]),
+            p.edge_diff: diff, p.energy: strain_energy(diff, coefficient),
+            p.cell: torch.cat((torch.eye(3, dtype=torch.float64), torch.zeros(3, 3)))}
+    result = GradientOutput(model_outputs=[p.stress])(data.copy())
+    assert torch.isfinite(result[p.stress]).all()
+    assert not result[p.stress][1].any()
+    data[p.stress] = torch.ones_like(result[p.stress])
+    data["masks"] = {p.stress: torch.tensor([True, False])}
+    output = ModelOutput(p.stress, torch.nn.MSELoss())
+    loss, n = output.calculate_loss(result, data)
+    assert n == 6
+    reference = (result[p.stress][0] - 1).square().mean()
+    expected = torch.autograd.grad(reference, coefficient, retain_graph=True)[0]
+    torch.testing.assert_close(torch.autograd.grad(loss, coefficient)[0], expected)
+    data["masks"][p.stress][1] = True
+    with pytest.raises(ValueError, match="nonzero cell volume"):
+        output.calculate_loss(result, data)
