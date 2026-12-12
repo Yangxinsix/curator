@@ -109,6 +109,8 @@ def test_replay_after_prefetch_and_checkpoint_validation():
     local = list(other)
     other.load_state_dict(state)
     assert list(other) == local[2:]
+    other.restart_cycle()
+    assert list(other) == local
     restored.set_epoch(10)
     assert restored.state_dict()["consumed"] == 0
     with pytest.raises(ValueError, match="remaining"):

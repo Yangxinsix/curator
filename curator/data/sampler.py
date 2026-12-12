@@ -204,6 +204,10 @@ class BucketBatchSampler(BatchSampler):
             raise ValueError("Consumed count exceeds remaining batches")
         self._consumed += count
 
+    def restart_cycle(self):
+        """Replay a shorter domain in Lightning's max_size_cycle within this epoch."""
+        self._consumed = 0
+
     def state_dict(self):
         self._local_batches()
         return dict(seed=self.seed, epoch=self._epoch, consumed=self._consumed, plan_id=self._plan_id)
