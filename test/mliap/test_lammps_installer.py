@@ -56,7 +56,10 @@ def test_cmake_sources_match_manifest():
     references = set(re.findall(r"CURATOR/[^\s)]+\.(?:cpp|h)\b", cmake))
     assert {"src/" + path for path in references} <= set(destinations)
     native = {name for name in destinations if "/native/" in name and name.endswith(".cpp")}
-    assert native == {"src/" + path for path in references if path.endswith(".cpp")}
+    # Other translation units may also have per-file compile definitions.
+    # Check which sources are actually added to the native target.
+    native_block = cmake.split("target_sources(lammps PRIVATE", 1)[1].split(")", 1)[0]
+    assert native == {"src/" + path for path in re.findall(r"CURATOR/[^\s)]+\.cpp\b", native_block)}
     assert "target_link_libraries(lammps PRIVATE OpenSSL::Crypto)" in cmake
 
 

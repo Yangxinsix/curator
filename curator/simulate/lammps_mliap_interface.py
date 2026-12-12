@@ -134,6 +134,23 @@ class LAMMPS_MLIAP(MLIAPUnified):
             [atomic_numbers[s] for s in self.element_types], dtype=torch.int64
         )
 
+    def __getstate__(self):
+        # Device choice, timing and local debug directories belong to the
+        # LAMMPS process. They must not travel with an exported checkpoint.
+        state = self.__dict__.copy()
+        for key in ("config", "initialized", "step", "device", "_fold_painn"):
+            state.pop(key, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # Also discard stale settings embedded by older exporters.
+        self.config = CURATORLammpsConfig()
+        self.device = torch.device("cpu")
+        self.initialized = False
+        self.step = 0
+        self._fold_painn = False
+
     @staticmethod
     def _local_rank() -> int:
         for name in (

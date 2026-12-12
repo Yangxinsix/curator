@@ -278,3 +278,23 @@ def test_host_exchange_only_on_distributed_partitions():
     assert distributed.calls == ["forward", "forward", "reverse"]
     np.testing.assert_allclose(single.eatoms, distributed.eatoms, atol=1e-6)
     np.testing.assert_allclose(single.forces[0], distributed.forces[0], atol=1e-6)
+
+
+def test_export_does_not_freeze_runtime_or_debug_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("CURATOR_FORCE_CPU", "1")
+    monkeypatch.setenv("CURATOR_MLIAP_DUMP_DIR", "private-export-directory")
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    adapter.initialized = True
+    adapter.step = 7
+    filename = tmp_path / "model.pt"
+    torch.save(adapter, filename)
+    assert b"private-export-directory" not in filename.read_bytes()
+
+    monkeypatch.delenv("CURATOR_FORCE_CPU")
+    monkeypatch.setenv("CURATOR_MLIAP_DUMP_DIR", "current-process")
+    loaded = torch.load(filename, weights_only=False, map_location="cpu")
+    assert not loaded.config.force_cpu and loaded.config.debug_dump_dir == "current-process"
+    assert not loaded.initialized and loaded.step == 0
+    loaded.__setstate__(adapter.__dict__)  # legacy export with runtime fields
+    assert not loaded.config.force_cpu and loaded.config.debug_dump_dir == "current-process"
+    assert not loaded.initialized and loaded.step == 0
