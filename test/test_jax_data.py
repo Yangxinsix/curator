@@ -232,3 +232,22 @@ def test_cached_half_pairs_and_statistics_are_replayed(tmp_path, monkeypatch, se
     new = training_domains(data)["default"]
     assert new.dataset_sha256 != expected.dataset_sha256
     assert new.calibration["shift"] == pytest.approx(49.5)
+
+
+def test_collate_only_selected_labels_for_evaluation():
+    atoms = structure(1.)
+    atoms.info.update(teacher_energy_hessian=np.eye(6), teacher_energy_hessian_projected=np.ones((3, 2, 3)),
+                      energy_hessian_probe_vectors=np.ones((3, 2, 3)))
+    frames = [Frame.from_atoms(atoms, 3.), Frame.from_atoms(Atoms("He"), 3.)]
+    buckets = [Bucket(3, 4, 4)]
+    for keys in ([], ["energy"], ["forces", "stress"], ["teacher_energy_hessian"]):
+        batch = collate(frames, buckets, "float32", target_keys=keys, num_probes=4, include_extra_labels=False)
+        assert set(batch["targets"]) == set(batch["masks"]) == set(keys)
+        assert "energy_hessian_probe_vectors" not in batch
+    keys = ["teacher_energy_hessian_projected"]
+    for sample in frames:
+        batch = collate([sample], buckets, "float32", target_keys=keys, num_probes=3, include_extra_labels=False)
+        assert list(batch["targets"]) == keys
+        assert batch["energy_hessian_probe_vectors"].shape == (3, 4, 3)
+        assert batch["targets"][keys[0]].shape == (3, 4, 3)
+        assert batch["masks"][keys[0]].tolist() == [len(sample.numbers) == 2, False, False]
