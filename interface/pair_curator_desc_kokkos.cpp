@@ -46,6 +46,17 @@
 using namespace LAMMPS_NS;
 namespace {
 
+// CommKokkos copies these flags after pair initialization. The classic
+// reverse path explicitly syncs forces to the host before the MPI send.
+bool host_staging(const KokkosLMP &kk)
+{
+  return !kk.gpu_aware_flag && kk.exchange_comm_classic && kk.forward_comm_classic &&
+      kk.reverse_comm_classic;
+}
+
+constexpr const char *host_staging_error =
+    "Native Curator MPI requires Kokkos host staging (-pk kokkos neigh half newton on gpu/aware off comm no)";
+
 template <class View>
 torch::Tensor tensor_from_view(const View &view, at::IntArrayRef shape,
                                const torch::TensorOptions &options)
@@ -98,6 +109,12 @@ struct PairCuratorDescKokkos<DeviceType>::Parameters {
 template <class DeviceType>
 PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp)
 {
+  if (!lmp->kokkos)
+    throw std::runtime_error("Native Curator requires Kokkos enabled with -k on");
+  const DeviceType exec;
+  gpu_ = exec.cuda_device();
+  if (comm->nprocs > 1) validate_mpi_devices();
+  const c10::cuda::CUDAGuard device_guard(gpu_);
   restartinfo = 0;
   respa_enable = 0;
   manybody_flag = 1;
@@ -111,13 +128,13 @@ PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp
   centroidstressflag = CENTROID_NOTAVAIL;
   const auto enabled = [lmp](const char *name) {
     const auto *value = std::getenv(name);
-    return value && *value && utils::logical(FLERR, value, false, lmp);
+    return value && *value && utils::logical(FLERR, value, true, lmp);
   };
   if (const char *mode = std::getenv("CURATOR_DESC_NEIGHBORS"); mode && *mode) {
     if (std::strcmp(mode, "full") == 0) neighbor_mode_ = NeighborMode::Full;
     else if (std::strcmp(mode, "auto") == 0) neighbor_mode_ = NeighborMode::Auto;
     else if (std::strcmp(mode, "exact") != 0)
-      error->all(FLERR, "CURATOR_DESC_NEIGHBORS must be exact, full or auto");
+      throw std::runtime_error("CURATOR_DESC_NEIGHBORS must be exact, full or auto");
   }
   report_memory_ = enabled("CURATOR_DESC_REPORT_MEMORY");
   report_neighbor_stats_ = enabled("CURATOR_DESC_REPORT_NEIGHBOR_STATS");
@@ -130,10 +147,62 @@ PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp
     for (auto &event : profile_events_) {
       const cudaError_t status = cudaEventCreateWithFlags(&event, cudaEventDefault);
       if (status != cudaSuccess)
-        error->all(FLERR, fmt::format("Could not create curator/kk profiling "
-                                     "event: {}", cudaGetErrorString(status)));
+        throw std::runtime_error(fmt::format("Could not create curator/kk profiling event: {}",
+                                             cudaGetErrorString(status)));
     }
   }
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::validate_mpi_devices() const
+{
+#if defined(MPI_VERSION) && MPI_VERSION >= 3
+  MPI_Comm node = MPI_COMM_NULL;
+  if (MPI_Comm_split_type(world, MPI_COMM_TYPE_SHARED, comm->me, MPI_INFO_NULL, &node) != MPI_SUCCESS ||
+      node == MPI_COMM_NULL)
+    throw std::runtime_error("Could not determine the native Curator MPI shared-memory domain");
+  int ranks = 0;
+  const int status = MPI_Comm_size(node, &ranks);
+  if (MPI_Comm_free(&node) != MPI_SUCCESS || status != MPI_SUCCESS)
+    throw std::runtime_error("Could not check the native Curator MPI node size");
+  if (ranks != comm->nprocs)
+    throw std::runtime_error("Native Curator MPI requires all ranks on a single node");
+
+  // CUDA_VISIBLE_DEVICES can map a different physical GPU to ordinal 0 on
+  // each rank. Reject sharing a physical GPU, including separate MIG slices.
+  struct Binding {
+    int ordinal;
+    char pci[32];
+    int staging;
+  };
+  // Report local configuration failures after the collective on every rank.
+  Binding local{gpu_, {}, host_staging(*lmp->kokkos)};
+  if (cudaDeviceGetPCIBusId(local.pci, sizeof(local.pci), gpu_) != cudaSuccess)
+    local.pci[0] = '\0';
+  std::vector<Binding> bindings(ranks);
+  if (MPI_Allgather(&local, sizeof(local), MPI_BYTE, bindings.data(), sizeof(local), MPI_BYTE, world)
+      != MPI_SUCCESS)
+    throw std::runtime_error("Could not gather native Curator MPI device mappings");
+
+  for (int i = 0; i < ranks; ++i) {
+    if (!bindings[i].staging)
+      throw std::runtime_error(fmt::format("{} on rank {}", host_staging_error, i));
+    if (!bindings[i].pci[0])
+      throw std::runtime_error(fmt::format(
+          "Could not read PCI bus ID for Kokkos device {} on rank {}", bindings[i].ordinal, i));
+    for (int j = 0; j < i; ++j)
+      if (std::strcmp(bindings[i].pci, bindings[j].pci) == 0)
+        throw std::runtime_error(fmt::format(
+            "Native Curator MPI requires one GPU per rank. Ranks {} and {} share PCI device {}",
+            j, i, bindings[i].pci));
+  }
+  if (comm->me == 0)
+    for (int i = 0; i < ranks; ++i)
+      utils::logmesg(lmp, "Curator native_cuda MPI rank {}/{} Kokkos device {} PCI {} (gpu/aware off)\n",
+                     i, ranks, bindings[i].ordinal, bindings[i].pci);
+#else
+  throw std::runtime_error("Native Curator multi-rank execution requires MPI 3 or newer");
+#endif
 }
 
 template <class DeviceType>
@@ -230,7 +299,7 @@ auto PairCuratorDescKokkos<DeviceType>::choose_geometry_path() const -> Geometry
 template <class DeviceType>
 void PairCuratorDescKokkos<DeviceType>::settings(int narg, char **)
 {
-  if (narg != 0) error->all(FLERR, "Illegal pair_style curator/kk command");
+  if (narg != 0) throw std::runtime_error("Illegal pair_style curator/kk command");
 }
 
 template <class DeviceType>
@@ -246,14 +315,7 @@ void PairCuratorDescKokkos<DeviceType>::allocate()
 template <class DeviceType>
 void PairCuratorDescKokkos<DeviceType>::load_model(const std::string &path)
 {
-  if constexpr (!std::is_same_v<DeviceType, LMPDeviceType>)
-    error->all(FLERR, "pair_style curator/kk requires a Kokkos device build");
-
-  if (cudaGetDevice(&gpu_) != cudaSuccess)
-    error->all(FLERR, "pair_style curator/kk could not determine its CUDA device");
   const torch::Device device(torch::kCUDA, gpu_);
-  const auto stream = at::cuda::getStreamFromExternal(DeviceType().cuda_stream(), gpu_);
-  c10::cuda::CUDAStreamGuard guard(stream);
   curator::set_cuda_allocator_limit(gpu_);
 
   try {
@@ -296,7 +358,7 @@ void PairCuratorDescKokkos<DeviceType>::load_model(const std::string &path)
     for (const auto &tensor : weights) model_bytes_ += tensor_bytes(tensor);
     model_loaded_ = true;
   } catch (const std::exception &e) {
-    error->all(FLERR, "Could not load native Curator model: {}", e.what());
+    throw std::runtime_error(fmt::format("Could not load native Curator model: {}", e.what()));
   }
 }
 
@@ -314,8 +376,14 @@ void PairCuratorDescKokkos<DeviceType>::coeff(int narg, char **arg)
   if (!allocated) allocate();
   if (narg != atom->ntypes + 3 || std::strcmp(arg[0], "*") != 0 ||
       std::strcmp(arg[1], "*") != 0)
-    error->all(FLERR, "Incorrect args for pair coefficients");
+    throw std::runtime_error("Incorrect args for pair coefficients");
 
+  const DeviceType exec;
+  if (exec.cuda_device() != gpu_)
+    throw std::runtime_error("Kokkos CUDA device changed before loading native Curator");
+  // CUDAStreamGuard selects both the stream and its device for the weights
+  // and subsequent Kokkos type/shift allocations.
+  const c10::cuda::CUDAStreamGuard guard(at::cuda::getStreamFromExternal(exec.cuda_stream(), gpu_));
   load_model(arg[2]);
   topology_list_ = nullptr;
 
@@ -326,7 +394,7 @@ void PairCuratorDescKokkos<DeviceType>::coeff(int narg, char **arg)
   for (int type = 1; type <= atom->ntypes; ++type) {
     const auto found = species_index.find(arg[type + 2]);
     if (found == species_index.end())
-      error->all(FLERR, "Element {} is not present in curator/kk model", arg[type + 2]);
+      throw std::runtime_error(fmt::format("Element {} is not present in curator/kk model", arg[type + 2]));
     type_to_model_[type] = found->second;
   }
 
@@ -359,13 +427,15 @@ double PairCuratorDescKokkos<DeviceType>::init_one(int, int)
 template <class DeviceType>
 void PairCuratorDescKokkos<DeviceType>::init_style()
 {
-  if (!model_loaded_) error->all(FLERR, "Pair style curator/kk model is not loaded");
+  if (!model_loaded_) error->one(FLERR, "Pair style curator/kk model is not loaded");
+  if (comm->nprocs > 1 && !host_staging(*lmp->kokkos))
+    error->one(FLERR, host_staging_error);
   if (!std::is_same_v<DeviceType, LMPDeviceType>)
-    error->all(FLERR, "Pair style curator/kk has no host implementation");
+    error->one(FLERR, "Pair style curator/kk has no host implementation");
   if (!force->newton_pair)
-    error->all(FLERR, "Pair style curator/kk requires newton pair on");
+    error->one(FLERR, "Pair style curator/kk requires newton pair on");
   if (lmp->kokkos->neighflag == FULL)
-    error->all(FLERR,
+    error->one(FLERR,
                "Pair style curator/kk requires Kokkos half neighbor storage "
                "from which it requests a full list");
 
@@ -664,15 +734,18 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
 template <class DeviceType>
 void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
 {
+  const DeviceType exec;
+  if (exec.cuda_device() != gpu_)
+    error->one(FLERR, "Curator Kokkos views and model parameters must use the same CUDA device");
+  const c10::cuda::CUDAStreamGuard guard(at::cuda::getStreamFromExternal(exec.cuda_stream(), gpu_));
   ev_init(eflag, vflag, 0);
   if (!force->newton_pair)
-    error->all(FLERR, "Pair style curator/kk requires newton pair on");
+    error->one(FLERR, "Pair style curator/kk requires newton pair on");
 
   auto *atom_kk = static_cast<AtomKokkos *>(atom);
   atom_kk->sync(execution_space, X_MASK | F_MASK | TYPE_MASK);
   const int nlocal = atom->nlocal;
   const int nall = atom->nlocal + atom->nghost;
-  DeviceType exec;
   const bool profile = profile_stages_;
   if (profile) cudaEventRecord(profile_events_[0], exec.cuda_stream());
   // Neighbor::ncalls is monotonic within one run, but Neighbor::init resets it
@@ -689,10 +762,6 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   update_geometry_and_types();
   if (profile) cudaEventRecord(profile_events_[2], exec.cuda_stream());
 
-  if (exec.cuda_device() != gpu_)
-    error->all(FLERR, "Curator Kokkos views and model parameters must use the same CUDA device");
-  const auto external_stream = at::cuda::getStreamFromExternal(exec.cuda_stream(), gpu_);
-  c10::cuda::CUDAStreamGuard stream_guard(external_stream);
   const auto options = torch::TensorOptions().device(torch::Device(torch::kCUDA, gpu_));
   const auto float_options = options.dtype(torch::kFloat32);
 
@@ -700,7 +769,7 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   if (nlocal == 0) {
     // Empty MPI subdomains contribute no descriptor work, but must continue
     // through the zero-length virial/reduction path below so every rank obeys
-    // the same pressure and CUDA-aware collective contract.
+    // the same pressure and force communication contract.
     output = {torch::empty({0}, float_options),
               torch::empty({0, 3}, float_options)};
   } else {
@@ -851,7 +920,7 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
     cudaEventRecord(profile_events_[4], exec.cuda_stream());
     const cudaError_t sync_status = cudaEventSynchronize(profile_events_[4]);
     if (sync_status != cudaSuccess)
-      error->all(FLERR, fmt::format("Could not synchronize curator/kk profiling "
+      error->one(FLERR, fmt::format("Could not synchronize curator/kk profiling "
                                    "event: {}", cudaGetErrorString(sync_status)));
     float topology_ms = 0.0f;
     float geometry_ms = 0.0f;

@@ -37,6 +37,7 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   enum class NeighborMode { Exact, Full, Auto };
   enum class GeometryPath { Exact, Full, ZeroSkin };
 
+  void validate_mpi_devices() const;
   void allocate();
   void load_model(const std::string &);
   void report_memory_once();
