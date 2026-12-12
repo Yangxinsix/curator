@@ -75,24 +75,14 @@ def _reference(model, atoms):
     }
 
 
-def _input(folder):
+def _write_runs(folder, potential, runs):
     write(folder / "system.data", INITIAL, format="lammps-data", specorder=SPECIES, masses=True)
-    # The moving atom crosses both cutoffs without moving half the skin. Each
-    # following run 0 must rebuild, even at the same step and local atom count.
-    runs = [
-        ("fix sweep moving move linear -250 0 0 units box", 5),
-        ("unfix sweep\nset atom 3 x 0.25", 0),
-        ("set atom 3 type 2", 0),
-        ("set atom 2 x 12 y 12 z 12\nset atom 3 x 1 y 16 z 18", 0),
-        ("set atom 2 x 1.3 y 8.6 z 4.2\nset atom 3 x 22.6 y 6.1 z 5.2", 0),
-    ]
-    script = """units metal
+    script = f"""units metal
 atom_style atomic
 boundary p p p
 newton on
 read_data system.data
-pair_style curator
-pair_coeff * * model.json Si O
+{potential}
 neighbor 3.0 bin
 neigh_modify every 1 delay 0 check yes
 timestep 0.001
@@ -115,38 +105,26 @@ undump d
     return [steps + 1 for _, steps in runs]
 
 
-def _check_frames(folder, stdout, counts, model):
+def _frames(folder, stdout, counts):
     lines = stdout.splitlines()
     headers = [i for i, line in enumerate(lines) if "PotEng" in line and "Volume" in line]
     assert len(headers) == len(counts), stdout
-    edge_counts = []
     for run, (header, count) in enumerate(zip(headers, counts)):
         frames = (folder / f"frames.{run}").read_text().split("ITEM: TIMESTEP\n")[1:]
         assert len(frames) == count
         for step, frame in enumerate(frames):
             thermo = np.fromstring(lines[header + 1 + step], sep=" ")
             rows = frame.splitlines()
-            assert thermo.shape == (9,) and thermo[0] == int(rows[0]) == (5 if run else step)
+            assert thermo.shape == (9,) and thermo[0] == int(rows[0])
             values = np.loadtxt(rows[8:])
             np.testing.assert_array_equal(values[:, 0], [1, 2, 3])
-            np.testing.assert_array_equal(values[:, 1], [1, 2, 2 if run >= 2 else 1])
-            atoms = Atoms([SPECIES[int(t) - 1] for t in values[:, 1]], positions=values[:, 2:5],
-                          cell=INITIAL.cell, pbc=True)
-            edges, expected = _reference(model, atoms)
-            edge_counts.append(edges)
             actual = dict(energy=thermo[1], virial=thermo[2:8] * thermo[8] / BAR_A3_PER_EV,
                           forces=values[:, 5:8], atomic_energy=values[:, 8],
                           atomic_virial=-values[:, 9:15] / BAR_A3_PER_EV)
-            for key, reference in expected.items():
-                np.testing.assert_allclose(actual[key], reference, atol=3.e-5, rtol=3.e-5,
-                                           err_msg=f"run {run}, step {int(thermo[0])}, {key}")
-    # Zero physical edges with a populated skin and with an empty skin.
-    assert edge_counts == [4, 4, 2, 2, 0, 0, 4, 4, 0, 4]
+            yield run, step, int(rows[0]), values, actual
 
 
-@pytest.mark.parametrize("family", ["mtp", "nep"])
-@pytest.mark.parametrize("mode", ["exact", "full"])
-def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, mode):
+def _run_native(tmp_path, monkeypatch, family, mode):
     env = dict(os.environ, CURATOR_DESC_NEIGHBORS=mode, CURATOR_DESC_REPORT_NEIGHBOR_STATS="1")
     env.setdefault("CURATOR_CUDA_MEMORY_FRACTION", "0.55")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
@@ -155,7 +133,6 @@ def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, 
 
     model = _model(family)
     export_lammps_package(model, tmp_path, species=SPECIES, backend="native_cuda", reference_fallback=False)
-    counts = _input(tmp_path)
     assert not torch.cuda.is_initialized()
     command = [EXECUTABLE, "-k", "on", "g", "1", "-sf", "kk", "-pk", "kokkos", "neigh", "half",
                "newton", "on", "-in", "run.in"]
@@ -163,10 +140,57 @@ def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, 
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert result.returncode == 0, result.stdout
     assert "Curator selected backend: native_cuda" in result.stdout
-    _check_frames(tmp_path, result.stdout, counts, model)
-    records = [json.loads(line.split(" ", 1)[1]) for line in result.stdout.splitlines()
+    return model, result.stdout
+
+
+@pytest.mark.parametrize("family", ["mtp", "nep"])
+def test_descriptor_hybrid_overlay(tmp_path, monkeypatch, family):
+    # Establish the LJ term first, then load one native model on the same geometry.
+    coefficients = "0.02 2.9"
+    lj = f"pair_style lj/cut {CUTOFF}\npair_coeff * * {coefficients}"
+    overlay = f"""pair_style hybrid/overlay curator lj/cut {CUTOFF}
+pair_coeff * * curator model.json Si O
+pair_coeff * * lj/cut {coefficients}"""
+    counts = _write_runs(tmp_path, lj, [("", 0), (overlay, 0)])
+    model, stdout = _run_native(tmp_path, monkeypatch, family, "exact")
+    baseline, combined = [values for *_, values in _frames(tmp_path, stdout, counts)]
+    _, expected = _reference(model, INITIAL)
+    for key, value in expected.items():
+        assert np.linalg.norm(baseline[key]) > 1e-4
+        np.testing.assert_allclose(combined[key], value + baseline[key], atol=3e-5, rtol=3e-5,
+                                   err_msg=key)
+
+
+@pytest.mark.parametrize("family", ["mtp", "nep"])
+@pytest.mark.parametrize("mode", ["exact", "full"])
+def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, mode):
+    # The moving atom crosses both cutoffs without moving half the skin. Each
+    # following run 0 must rebuild, even at the same step and local atom count.
+    runs = [
+        ("fix sweep moving move linear -250 0 0 units box", 5),
+        ("unfix sweep\nset atom 3 x 0.25", 0),
+        ("set atom 3 type 2", 0),
+        ("set atom 2 x 12 y 12 z 12\nset atom 3 x 1 y 16 z 18", 0),
+        ("set atom 2 x 1.3 y 8.6 z 4.2\nset atom 3 x 22.6 y 6.1 z 5.2", 0),
+    ]
+    counts = _write_runs(tmp_path, "pair_style curator\npair_coeff * * model.json Si O", runs)
+    model, stdout = _run_native(tmp_path, monkeypatch, family, mode)
+    edge_counts = []
+    for run, step, timestep, values, actual in _frames(tmp_path, stdout, counts):
+        assert timestep == (5 if run else step)
+        np.testing.assert_array_equal(values[:, 1], [1, 2, 2 if run >= 2 else 1])
+        atoms = Atoms([SPECIES[int(t) - 1] for t in values[:, 1]], positions=values[:, 2:5],
+                      cell=INITIAL.cell, pbc=True)
+        edges, expected = _reference(model, atoms)
+        edge_counts.append(edges)
+        for key, reference in expected.items():
+            np.testing.assert_allclose(actual[key], reference, atol=3.e-5, rtol=3.e-5,
+                                       err_msg=f"run {run}, step {timestep}, {key}")
+    # Zero physical edges with a populated skin and with an empty skin.
+    assert edge_counts == [4, 4, 2, 2, 0, 0, 4, 4, 0, 4]
+    records = [json.loads(line.split(" ", 1)[1]) for line in stdout.splitlines()
                if line.startswith("CURATOR_DESC_NEIGHBOR_STATS ")]
-    assert len(records) == 1, result.stdout
+    assert len(records) == 1, stdout
     stats, = records
     assert stats["mode"] == stats["path"] == mode
     assert stats["global_rebuilds"] == len(counts)
