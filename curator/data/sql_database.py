@@ -1,3 +1,5 @@
+from contextlib import closing
+
 import apsw
 import numpy as np
 import operator
@@ -578,52 +580,54 @@ class Sqlite3Dataset(QMDatabase, torch.utils.data.Dataset):
 
         return tensor_dict
 
+
+def _runner_frames(lines):
+    """Decode RuNNer blocks in atomic units, keeping optional labels local."""
+    frame = None
+    for line in lines:
+        fields = line.split()
+        if not fields:
+            continue
+        key = fields[0]
+        if key == "begin":
+            if frame is not None:
+                raise ValueError("RuNNer frame missing end marker")
+            numbers, positions, charges, forces, lattice = [], [], [], [], []
+            frame = {}
+        elif frame is None:
+            continue
+        elif key == "atom":
+            numbers.append(atomic_numbers[fields[4]])
+            positions.append(fields[1:4])
+            charges.append(float(fields[5]))
+            forces.append(fields[-3:])
+        elif key == "energy":
+            frame[properties.energy] = float(fields[1]) * units.Hartree
+        elif key == "charge":
+            frame[properties.total_charge] = float(fields[1])
+        elif key == "lattice":
+            lattice.append(fields[1:4])
+        elif key == "end":
+            if not numbers or len(lattice) not in (0, 3):
+                raise ValueError("A RuNNer frame requires atoms and either zero or three lattice vectors")
+            coords = np.asarray(positions, dtype=float) * units.Bohr
+            if lattice:
+                frame[properties.cell] = np.asarray(lattice, dtype=float) * units.Bohr
+            frame[properties.pbc] = [bool(lattice)] * 3
+            frame[properties.atomic_numbers] = numbers
+            frame[properties.positions] = coords
+            frame[properties.forces] = np.asarray(forces, dtype=float) * (units.Hartree / units.Bohr)
+            frame[properties.atomic_charge] = charges
+            frame[properties.dipole] = np.asarray(charges) @ coords
+            yield frame
+            frame = None
+    if frame is not None:
+        raise ValueError("RuNNer frame missing end marker")
+
+
 def write_runner_to_db(path_to_input, db_path):
     flags = apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE
-    db = QMDatabase(db_path, flags=flags)
-    for line in open(path_to_input):
-        if line.startswith('begin'):
-            PBC = 0
-            C = None
-            R, Z, Q_a, F = [], [], [], []
-        elif line.startswith('atom'):
-            l = line.strip().split()
-            R.append(np.array([l[1], l[2], l[3]], dtype=float))
-            Z.append(atomic_numbers[l[4]])
-            Q_a.append(float(l[5]))
-            F.append(np.array([l[-3], l[-2], l[-1]], dtype=float))
-        elif line.startswith('energy'):
-            E = float(line.strip().split()[1])
-        elif line.startswith('charge'):
-            Q = float(line.strip().split()[1])
-        elif line.startswith('lattice'):
-            PBC = 1
-            l = line.strip().split()
-            if C == None:
-                C = [np.array([l[1], l[2], l[3]], dtype=float)]
-            else:
-                C.append(np.array([l[1], l[2], l[3]], dtype=float))
-        elif line.startswith('end'):
-            R = np.asarray(R)
-            Z = np.asarray(Z)
-            Q_a = np.asarray(Q_a)
-            F = np.asarray(F)
-            D = np.sum(R * Q_a[:, None], axis=0)
-            if C != None:
-                C = np.asarray(C)
-
-            atoms_data = {
-                properties.atomic_numbers: Z,
-                properties.pbc: PBC,
-                properties.positions: R * units.Bohr / units.Angstrom,
-                properties.cell: C * units.Bohr / units.Angstrom,
-                properties.energy: E * units.Hartree / units.eV,
-                properties.forces: F * (units.Hartree / units.Bohr) / (units.eV / units.Angstrom),
-                properties.total_charge: Q,
-                properties.atomic_charge: Q_a,
-                properties.dipole: D * units.Bohr / units.Angstrom,
-            }
-
-            db.add_data(atoms_data)
-            
-    print(f'{len(db)} structures are extracted from {path_to_input} to {db_path}')
+    with open(path_to_input) as source, closing(QMDatabase(db_path, flags=flags)) as db:
+        for frame in _runner_frames(source):
+            db.add_data(frame)
+        print(f"{len(db)} structures are extracted from {path_to_input} to {db_path}")
