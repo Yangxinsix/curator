@@ -5,6 +5,7 @@ ensure_torch_safe_globals()
 
 from .painn import Painn
 from .mtp import MTP
+from .nep import NEP
 from .nequip import Nequip
 from .mace import MACE
 from .base import NeuralNetworkPotential, LitNNP
