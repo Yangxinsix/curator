@@ -15,8 +15,8 @@ import jax.numpy as jnp
 import torch
 
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.mtp import build_mtp
-from curator.backends.jax.nep import build_nep
+from curator.backends.jax.models.mtp import build_mtp
+from curator.backends.jax.models.nep import build_nep
 from curator.core.batching import Bucket
 from curator.model import MTP, NEP
 

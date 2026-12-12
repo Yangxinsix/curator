@@ -11,7 +11,7 @@ except ImportError:
     from jax.experimental import enable_x64
 
 from curator.backends.jax import checkpoint
-from curator.backends.jax.optim import advance, optimizer, schedule_lr
+from curator.backends.jax.train.optim import advance, optimizer, schedule_lr
 
 
 def _params():
@@ -114,10 +114,10 @@ def test_optimizer_rejects_invalid_settings():
 
 def test_painn_lora_update_keeps_frozen_base_and_updates_adapter():
     from curator.backends.jax.data import Frame, collate
-    from curator.backends.jax.finetune import parameter_groups, prepare_model, trainable_mask
-    from curator.backends.jax.painn import PaiNN
-    from curator.backends.jax.step import Calibration
-    from curator.backends.jax.updates import make_update
+    from curator.backends.jax.models.finetune import parameter_groups, prepare_model, trainable_mask
+    from curator.backends.jax.models.painn import PaiNN
+    from curator.backends.jax.tasks.calibration import Calibration
+    from curator.backends.jax.train.updates import make_update
     from curator.core.batching import Bucket
 
     model = prepare_model(PaiNN(4, 1, 3, 3.), {
@@ -152,7 +152,7 @@ def test_painn_lora_update_keeps_frozen_base_and_updates_adapter():
 
 @pytest.mark.parametrize("options", [{"clip": -1.}, {"clip": np.inf}, {"decay": 1.1}])
 def test_step_rejects_invalid_clipping_or_decay(options):
-    from curator.backends.jax.step import Calibration, make_step
+    from curator.backends.jax.train.step import Calibration, make_step
 
     with pytest.raises(ValueError, match="gradient_clip_val|EMA decay"):
         make_step(_Model(), Calibration(), (1., 100.), optimizer(), **options)

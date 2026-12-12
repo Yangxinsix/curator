@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .objectives import active, counts, objective, reduce_loss
+from ..tasks.objectives import active, counts, objective, reduce_loss
 from .optim import advance
 from .step import make_step
 

@@ -10,8 +10,8 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.metrics import evaluator, measure, measure_batches
-from curator.backends.jax.objectives import Target, reduce_loss
+from curator.backends.jax.tasks.metrics import evaluator, measure, measure_batches
+from curator.backends.jax.tasks.objectives import Target, reduce_loss
 from curator.core.batching import Bucket
 
 
@@ -138,7 +138,7 @@ def test_full_hessian_archive_excludes_cross_graph_pairs(tmp_path):
 
 
 def test_configured_per_atom_virial_and_per_species_forces_do_not_change_loss():
-    from curator.backends.jax.objectives import from_config
+    from curator.backends.jax.tasks.objectives import from_config
 
     hydra = pytest.importorskip("hydra")
 

@@ -9,9 +9,9 @@ jax = pytest.importorskip("jax")
 pytest.importorskip("optax")
 
 from ase import Atoms
-from curator.backends.jax import distill
+from curator.backends.jax.tasks import distill
 from curator.backends.jax.data import Frame, capacities, collate
-from curator.backends.jax.distill import HESSIAN, INDICES, PROBES, PROJECTED, SAMPLED
+from curator.backends.jax.tasks.distill import HESSIAN, INDICES, PROBES, PROJECTED, SAMPLED
 
 
 class _Harmonic:
@@ -151,8 +151,8 @@ def test_resume_missing_rows_and_validate_provenance(tmp_path):
 
 def test_real_painn_checkpoint_no_external_loader(tmp_path):
     from curator.backends.jax.models import save_weights
-    from curator.backends.jax.painn import PaiNN
-    from curator.backends.jax.step import Calibration
+    from curator.backends.jax.models.painn import PaiNN
+    from curator.backends.jax.tasks.calibration import Calibration
 
     model = PaiNN(num_features=4, num_interactions=1, num_basis=3, cutoff=2.)
     params = model.initialize(23, "float32")
@@ -168,7 +168,7 @@ def test_real_painn_checkpoint_no_external_loader(tmp_path):
 
 
 def test_online_sampled_products_match_dense_on_shared_graph(tmp_path):
-    from curator.backends.jax.objectives import Target, reference
+    from curator.backends.jax.tasks.objectives import Target, reference
 
     frames = _frames()
     cfg = _config(tmp_path, "online", SAMPLED, "dynamic", "energy")

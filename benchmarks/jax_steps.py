@@ -21,9 +21,9 @@ import optax
 from ase.io.trajectory import TrajectoryReader
 
 from curator.backends.jax.data import Frame, collate, plan, statistics
-from curator.backends.jax.metrics import evaluator
-from curator.backends.jax.painn import PaiNN
-from curator.backends.jax.step import Calibration, make_step, optimizer
+from curator.backends.jax.tasks.metrics import evaluator
+from curator.backends.jax.models.painn import PaiNN
+from curator.backends.jax.train.step import Calibration, make_step, optimizer
 from curator.core.artifacts import git_revision
 from curator.core.batching import Bucket
 from curator.core.index import file_fingerprint

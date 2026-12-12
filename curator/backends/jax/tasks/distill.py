@@ -17,7 +17,7 @@ import numpy as np
 
 from curator.core.index import file_fingerprint
 
-from .labels import ATOM_SHAPES, GRAPH_SHAPES, HESSIAN, PROBES, PROJECTED, SUPPORTED
+from ..data.labels import ATOM_SHAPES, GRAPH_SHAPES, HESSIAN, PROBES, PROJECTED, SUPPORTED
 
 SAMPLED = HESSIAN + "_sampled"
 INDICES = HESSIAN + "_sample_indices"
@@ -170,10 +170,10 @@ def _project(batch, hessian):
 def _predictor(load_teacher, path, cfg, domain):
     import jax
     from .observables import physical, predict
-    from .models import enable_x64
+    from ..models import enable_x64
 
     if load_teacher is None:
-        from .models import load_model as load_teacher
+        from ..models import load_model as load_teacher
     model, params, calibration, metadata = load_teacher(path)
     topology = metadata.get("topology", {})
     spec = metadata.get("model", {})
@@ -267,7 +267,7 @@ class Distillation:
 
 def _generate(frames, plan, predict, batch_size, dtype):
     from dataclasses import replace
-    from .data import capacities, collate
+    from ..data import capacities, collate
 
     # Avoid carrying observed or cached (potentially dense Hessian) labels
     # through teacher inference, even if the source dataset contains them.
@@ -306,7 +306,7 @@ def _geometry(frame):
 
 
 def _read_sqlite(path, frames, columns, split):
-    from .datasets import sqlite_frames
+    from ..data.datasets import sqlite_frames
 
     ids = range(len(frames)) if split else [f.index for f in frames]
     rows = sqlite_frames(path, list(ids))
@@ -489,7 +489,7 @@ def prepare(cfg, frames, *, load_teacher=None, domain=None):
     if domain is not None:
         identity["domain"] = domain
     if teacher:
-        from .checkpoint import resolve
+        from ..checkpoint import resolve
         identity["teacher_sha256"] = file_fingerprint(resolve(teacher))[0]["sha256"]
         identity["dtype"] = cfg.get("jax", {}).get("dtype", "float32")
         identity["topology"] = {key: cfg.get("data", {}).get(key) for key in ("cutoff", "max_neighbors")}

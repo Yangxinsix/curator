@@ -15,9 +15,9 @@ try:
 except ImportError:
     from jax.experimental import enable_x64
 
-from curator.backends.jax.objectives import Target
-from curator.backends.jax.step import Calibration, make_step, optimizer
-from curator.backends.jax.updates import make_update
+from curator.backends.jax.tasks.objectives import Target
+from curator.backends.jax.train.step import Calibration, make_step, optimizer
+from curator.backends.jax.train.updates import make_update
 
 
 class _Harmonic:

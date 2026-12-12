@@ -10,10 +10,10 @@ try:
 except ImportError:
     from jax.experimental import enable_x64
 
-from curator.backends.jax.finetune import prepare_model
+from curator.backends.jax.models.finetune import prepare_model
 from curator.backends.jax.interop import export_torch, from_torch, to_torch
-from curator.backends.jax.painn import PaiNN
-from curator.backends.jax.step import Calibration
+from curator.backends.jax.models.painn import PaiNN
+from curator.backends.jax.tasks.calibration import Calibration
 
 
 def _batch(dtype):

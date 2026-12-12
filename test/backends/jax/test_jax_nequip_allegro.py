@@ -11,9 +11,9 @@ try:
 except ImportError:
     from jax.experimental import enable_x64
 
-from curator.backends.jax.allegro import Allegro, build_allegro
+from curator.backends.jax.models.allegro import Allegro, build_allegro
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.nequip import build_nequip
+from curator.backends.jax.models.nequip import build_nequip
 from curator.core.batching import Bucket
 
 

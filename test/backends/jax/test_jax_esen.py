@@ -18,7 +18,7 @@ except ImportError:
     from jax.experimental import enable_x64
 
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.esen import ESEN, _quadrupole_axes, build_esen
+from curator.backends.jax.models.esen import ESEN, _quadrupole_axes, build_esen
 from curator.core.batching import Bucket
 
 

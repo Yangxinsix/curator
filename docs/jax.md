@@ -223,7 +223,7 @@ python -m curator.backends.jax.interop to-torch ../../runs/jax-painn deployed.pt
 
 The converter handles standard single-domain PaiNN with version-1 global calibration, including merged JAX LoRA updates. Add `--raw` for non-EMA weights. A bare state dictionary needs `--cutoff`. Only pass `--trusted` for a full Torch model from a trusted source. For CPU ML-IAP export, supply `--format mliap --element-types Li Fe P O` in the desired type order. The converter requires a new output path.
 
-Run `python -m pytest -q test/test_jax*.py` from the checkout root for numerical, configuration, checkpoint and training checks.
+Run `python -m pytest -q test/backends/jax` from the checkout root for numerical, configuration, checkpoint and training checks.
 
 ## Measure CPU updates and validation
 

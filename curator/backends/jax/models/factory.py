@@ -8,11 +8,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import checkpoint, finetune
-from .data import species_number
+from .. import checkpoint
+from . import finetune
+from ..data.frames import species_number
 from .painn import PaiNN
-from .registry import TARGETS, model_name
-from .step import Calibration
+from ..registry import TARGETS, model_name
+from ..tasks.calibration import Calibration
 
 try:
     from jax import enable_x64

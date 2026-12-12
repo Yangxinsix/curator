@@ -23,7 +23,7 @@ from curator.model.base import (
     ParameterGroup,
     collect_unique_parameters,
 )
-from curator.layer._painn_update import PainnUpdate
+from curator.layer import PainnUpdate
 from curator.layer.wrappers import collect_adapter_parameter_groups, get_model_wrapper_config
 
 class LitNNP(pl.LightningModule):

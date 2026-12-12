@@ -42,7 +42,7 @@ def test_registry_preset_and_checkpoint_spec(trajectory, tmp_path, name):
     pytest.importorskip("jax")
     pytest.importorskip("optax")
     pytest.importorskip("e3nn_jax")
-    from curator.backends.jax.datasets import training_domains
+    from curator.backends.jax.data.datasets import training_domains
     from curator.backends.jax.models import build_model, model_from_spec
 
     selector = "model=qeq" if name == "qeq" else "model/representation=" + name
@@ -111,8 +111,8 @@ def test_pretrained_model_finetune_and_resume_without_source(trajectory, tmp_pat
     pytest.importorskip("jax")
     pytest.importorskip("optax")
     from curator.backends.jax.models import load_model, save_weights
-    from curator.backends.jax.painn import PaiNN
-    from curator.backends.jax.step import Calibration
+    from curator.backends.jax.models.painn import PaiNN
+    from curator.backends.jax.tasks.calibration import Calibration
 
     base = PaiNN(num_features=4, num_interactions=1, num_basis=3)
     initial = base.initialize(11, "float32")

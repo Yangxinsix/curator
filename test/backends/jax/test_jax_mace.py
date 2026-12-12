@@ -16,7 +16,7 @@ except ImportError:
     from jax.experimental import enable_x64
 
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.mace import MACE, _product_basis, build_mace
+from curator.backends.jax.models.mace import MACE, _product_basis, build_mace
 from curator.core.batching import Bucket
 
 

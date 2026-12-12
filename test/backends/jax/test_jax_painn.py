@@ -12,8 +12,8 @@ except ImportError:
     from jax.experimental import enable_x64
 
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.painn import PaiNN
-from curator.backends.jax.step import Calibration
+from curator.backends.jax.models.painn import PaiNN
+from curator.backends.jax.tasks.calibration import Calibration
 from benchmarks.jax_parity import compare_torch
 from curator.core.batching import Bucket
 

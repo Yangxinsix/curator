@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from curator.backends.jax import objectives as obj
+from curator.backends.jax.tasks import objectives as obj
 
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp
@@ -14,7 +14,7 @@ try:
 except ImportError:
     from jax.experimental import enable_x64
 
-from curator.backends.jax import observables as obs
+from curator.backends.jax.tasks import observables as obs
 
 
 class Quadratic:

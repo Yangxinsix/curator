@@ -5,10 +5,10 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
-from curator.backends.jax.finetune import (
+from curator.backends.jax.models.finetune import (
     initialize_from, merge_lora, parameter_groups, prepare_model, trainable_mask,
 )
-from curator.backends.jax.painn import PaiNN
+from curator.backends.jax.models.painn import PaiNN
 
 
 def _batch():

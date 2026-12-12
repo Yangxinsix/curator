@@ -2,9 +2,10 @@
 
 from dataclasses import asdict, dataclass
 
-from . import data, distill
-from .datasets import training_domains
-from .step import Calibration
+from .. import data
+from ..tasks import distill
+from ..data.datasets import training_domains
+from ..tasks.calibration import Calibration
 
 
 def by_domain(mapping):

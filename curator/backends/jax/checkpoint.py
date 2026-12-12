@@ -71,7 +71,7 @@ def verify_resume(saved, identity):
         raise ValueError("A weights-only checkpoint cannot resume training. Use model_path instead.")
     if saved["format"] == LEGACY_FORMAT:
         from dataclasses import asdict
-        from .objectives import from_config
+        from .tasks.objectives import from_config
 
         targets, _ = from_config({})
         saved = {

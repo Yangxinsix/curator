@@ -12,7 +12,7 @@ try:
 except ImportError:
     from jax.experimental import enable_x64
 
-from curator.backends.jax.qeq import COULOMB, QEq, build_qeq, coulomb_kernel, equilibrate
+from curator.backends.jax.models.qeq import COULOMB, QEq, build_qeq, coulomb_kernel, equilibrate
 
 
 @pytest.fixture
@@ -116,7 +116,7 @@ def test_invalid_charge_hyperparameters(option):
 
 
 def test_periodic_virial_includes_change_of_reciprocal_lattice(batch):
-    from curator.backends.jax.observables import predict
+    from curator.backends.jax.tasks.observables import predict
 
     model = QEq(num_features=4, num_interactions=1, num_basis=3, cutoff=3., reciprocal_shell=2)
     params = model.initialize(42, "float64")

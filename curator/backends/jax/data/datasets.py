@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .cache import statistics_path
-from .data import Frame, read_frames, statistics, species_number
+from .frames import Frame, read_frames, statistics, species_number
 from .sources import dataset_sha256, open_sources, paths
 
 

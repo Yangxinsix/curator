@@ -8,11 +8,10 @@ import numpy as np
 from ase.data import atomic_numbers
 
 from curator.core.artifacts import read_json, write_json
-from curator.core.batching import Bucket, pack_batches, smallest_bucket
 from curator.core.splits import resolve_split
 from curator.core.statistics import TrainingStatistics
 from curator.core.topology import native_edges
-from .labels import collate_labels, read_labels
+from .labels import read_labels
 from .sources import check_geometry, dataset_sha256, open_sources
 from .cache import load_cached_frames
 
@@ -147,90 +146,3 @@ def statistics(train_frames, *, normalize, scale_forces, atomic_energies=None, c
     if refs:
         calibration["atomic_energies"] = [refs.get(z, 0.) for z in range(119)]
     return calibration, summary
-
-
-def capacities(frames, batch_size, buckets, *, max_atoms_per_batch=None, max_edges_per_batch=None):
-    if buckets:
-        return [Bucket(**bucket) for bucket in buckets]
-    if not frames:
-        raise ValueError("Empty dataset")
-    size = min(batch_size, len(frames))
-    atoms = size * max(len(frame.numbers) for frame in frames)
-    edges = size * max(len(frame.edges) for frame in frames)
-    if max_atoms_per_batch is not None:
-        atoms = min(atoms, max_atoms_per_batch)
-    if max_edges_per_batch is not None:
-        edges = min(edges, max_edges_per_batch)
-    return [Bucket(size + 1, atoms + 1, edges)]
-
-
-def plan(frames, batch_size, buckets, *, seed=None, epoch=0, bucket_width=None,
-         bucket_by_pbc=False, **budgets):
-    """Pack compatible training groups. Pass no grouping flags for ordered evaluation."""
-    if bucket_width is not None and (type(bucket_width) is not int or bucket_width < 1):
-        raise ValueError("bucket_width must be a positive integer")
-    sizes = [len(f.numbers) for f in frames]
-    edges = [len(f.edges) for f in frames]
-    groups = {}
-    for i, frame in enumerate(frames):
-        boundary = tuple(frame.pbc) if bucket_by_pbc else None
-        size = (sizes[i] - 1) // bucket_width if bucket_width else None
-        groups.setdefault((frame.domain_id, boundary, size), []).append(i)
-    rng = np.random.default_rng([seed, epoch]) if seed is not None else None
-    batches = []
-    for ids in groups.values():
-        if rng is not None:
-            rng.shuffle(ids)
-        batches.extend(pack_batches(ids, sizes, edges, batch_size, buckets=buckets, **budgets))
-    if rng is not None and len(groups) > 1:
-        rng.shuffle(batches)
-    return batches
-
-
-def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_extra_labels=True):
-    """Leave one dummy graph and one safe endpoint, padding labels separately."""
-    n = sum(len(f.numbers) for f in frames)
-    e = sum(len(f.edges) for f in frames)
-    capacity = smallest_bucket(buckets, len(frames), n, e)
-    g, a, b = capacity.graphs, capacity.atoms, capacity.edges
-    batch = {
-        "atomic_numbers": np.zeros(a, np.int32),
-        "positions": np.zeros((a, 3), dtype),
-        "cell": np.zeros((g, 3, 3), dtype),
-        "pbc": np.zeros((g, 3), bool),
-        "n_atoms": np.zeros(g, np.int32),
-        "_n_pairs": np.zeros(g, np.int32),
-        "_image_index": np.full(a, len(frames), np.int32),
-        "_edge_index": np.full((b, 2), n, np.int32),
-        "_cell_shift": np.zeros((b, 3), np.int32),
-        "graph_mask": np.arange(g) < len(frames),
-        "node_mask": np.arange(a) < n,
-        "edge_mask": np.arange(b) < e,
-        "_domain": np.full(g, frames[0].domain_id, np.int32),
-        "frame_index": np.full(g, -1, np.int32),
-        "domain_weight": np.zeros(g, dtype),
-        "total_charge": np.zeros(g, dtype),
-        "weight": np.zeros(g, dtype),
-    }
-    batch.update(collate_labels(frames, capacity, dtype, target_keys=target_keys, num_probes=num_probes,
-                                include_extra_labels=include_extra_labels))
-    i = j = 0
-    for k, frame in enumerate(frames):
-        nodes = slice(i, i + len(frame.numbers))
-        edges = slice(j, j + len(frame.edges))
-        batch["atomic_numbers"][nodes] = frame.numbers
-        batch["positions"][nodes] = frame.positions
-        batch["cell"][k] = frame.cell
-        batch["pbc"][k] = frame.pbc
-        batch["n_atoms"][k] = len(frame.numbers)
-        batch["_n_pairs"][k] = len(frame.edges)
-        batch["_image_index"][nodes] = k
-        batch["_edge_index"][edges] = frame.edges + i
-        batch["_cell_shift"][edges] = frame.shifts
-        batch["weight"][k] = frame.weight
-        batch["_domain"][k] = frame.domain_id
-        batch["domain_weight"][k] = frame.domain_weight
-        batch["total_charge"][k] = frame.total_charge
-        batch["frame_index"][k] = frame.index
-        i, j = nodes.stop, edges.stop
-    return batch

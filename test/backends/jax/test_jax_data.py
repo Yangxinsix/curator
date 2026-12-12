@@ -13,7 +13,7 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.io import write
 
 from curator.backends.jax.data import Frame, collate, read_frames, statistics
-from curator.backends.jax.datasets import dataset_sha256, domain_configs, sqlite_frames, training_domains
+from curator.backends.jax.data.datasets import dataset_sha256, domain_configs, sqlite_frames, training_domains
 from curator.core.batching import Bucket
 
 
@@ -34,7 +34,7 @@ def shards(tmp_path):
 
 def test_no_training_framework_in_data_import():
     subprocess.run([sys.executable, "-c", """
-from curator.backends.jax.datasets import training_domains
+from curator.backends.jax.data.datasets import training_domains
 import sys
 assert not {'jax', 'torch', 'lightning', 'pytorch_lightning'} & set(sys.modules)
 """], check=True)

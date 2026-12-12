@@ -8,8 +8,8 @@ import jax
 import numpy as np
 
 from curator.backends.jax.data import collate, read_frames
-from curator.backends.jax.painn import PaiNN
-from curator.backends.jax.step import Calibration, make_step, objective, optimizer
+from curator.backends.jax.models.painn import PaiNN
+from curator.backends.jax.train.step import Calibration, make_step, objective, optimizer
 from curator.core.batching import Bucket
 
 

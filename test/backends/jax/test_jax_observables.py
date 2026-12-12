@@ -12,7 +12,7 @@ try:
 except ImportError:
     from jax.experimental import enable_x64
 
-from curator.backends.jax import observables as obs
+from curator.backends.jax.tasks import observables as obs
 
 
 class Bonds:
@@ -144,8 +144,8 @@ def test_domain_calibration_preserves_conservation_and_inverts(batch):
 
 
 def test_painn_mixed_derivatives_on_padded_periodic_graph(batch):
-    from curator.backends.jax.objectives import objective
-    from curator.backends.jax.painn import PaiNN
+    from curator.backends.jax.tasks.objectives import objective
+    from curator.backends.jax.models.painn import PaiNN
 
     model = PaiNN(num_features=4, num_interactions=1, num_basis=3, cutoff=3.)
     params = model.initialize(71, np.float64)

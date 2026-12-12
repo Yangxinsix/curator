@@ -12,9 +12,13 @@ import optax
 from omegaconf import OmegaConf
 
 from curator.core.artifacts import ensure_dir, git_revision, to_jsonable, write_json
-from . import checkpoint, datasets, finetune, models, objectives, optim, pipeline
-from .data import capacities, plan, read_frames
-from .metrics import evaluator, measure_batches
+from .. import checkpoint, models
+from ..data import datasets
+from ..models import finetune
+from ..tasks import objectives
+from . import optim, pipeline
+from ..data import capacities, plan, read_frames
+from ..tasks.metrics import evaluator, measure_batches
 from .updates import make_update
 
 

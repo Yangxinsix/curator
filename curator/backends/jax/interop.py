@@ -12,9 +12,9 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .finetune import merge_lora
-from .painn import PaiNN
-from .step import Calibration
+from .models.finetune import merge_lora
+from .models.painn import PaiNN
+from .tasks.calibration import Calibration
 
 
 def _single_calibration(calibration):

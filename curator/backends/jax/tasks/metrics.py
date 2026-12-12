@@ -8,7 +8,7 @@ import jax
 import numpy as np
 
 from . import objectives, observables
-from .data import collate
+from ..data import collate
 
 
 _DEFAULT = (objectives.Target("energy", per_atom=True), objectives.Target("forces"))

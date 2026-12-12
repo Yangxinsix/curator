@@ -8,8 +8,8 @@ from pathlib import Path
 from omegaconf import OmegaConf
 
 from curator.core.batching import Bucket
-from . import objectives
-from .datasets import domain_configs
+from .tasks import objectives
+from .data.datasets import domain_configs
 from .registry import model_name
 
 
@@ -104,7 +104,7 @@ def _task(cfg, name):
     if any(t.prediction in ("residual_forces", "atomic_charge") for t in targets):
         _require(name == "qeq", "task.outputs", "requires model=qeq for charges and residual forces")
     if task.get("distill") or any(t.label.startswith("teacher_") for t in targets):
-        from . import distill
+        from .tasks import distill
         distill.validate(cfg)
     _require(not cfg.get("distill"), "distill", "must be configured under task.distill")
     _require(any(weights[t.name] for t in targets if not t.only_train),
@@ -192,7 +192,7 @@ def _run(config, evaluate):
     os.environ.setdefault("JAX_PLATFORMS", "cpu" if device == "cpu" else "cuda")
     try:
         import jax
-        from . import engine
+        from .train import engine
     except ModuleNotFoundError as exc:
         if exc.name not in ("jax", "jaxlib", "optax", "e3nn_jax"):
             raise
