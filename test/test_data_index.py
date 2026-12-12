@@ -247,3 +247,33 @@ def test_lightning_checkpoint_replays_exactly_20_vs_10_plus_10(tmp_path):
     assert len(full.seen) == 20
     assert full.seen[10:] == restart.seen
     assert torch.equal(full.scale, restart.scale)
+
+
+def test_cache_tracks_units_type_map_and_slices(tmp_path):
+    from curator.data import NativeNeighborList, TypeMapper, UnitTransform
+
+    source = make_dm(tmp_path).datapath
+    units = UnitTransform({p.energy: 2., p.positions: 1.5, p.forces: .25})
+    mapping = TypeMapper(species=["H", "C", "O"])
+    topology = NativeNeighborList(cutoff=2.5)
+    options = dict(datapath=source + "@0:6", transforms=[units, mapping, topology])
+    direct = make_dm(tmp_path, **options)
+    options.update(cache_dir=tmp_path / "cache", cache_topology=True)
+    cached = make_dm(tmp_path, **options)
+    plain = make_dm(tmp_path, **{**options, "transforms": [mapping, topology]})
+    assert cached.train_dataset.directory != plain.train_dataset.directory
+    assert direct._get_scale_shift() == pytest.approx(cached._get_scale_shift())
+    assert cached._get_scale_shift() == pytest.approx((2., np.sqrt(2.) * .25))
+    sample = cached.train_dataset[0]
+    for key in (p.atomic_types, p.positions, p.cell, p.edge_idx, p.edge_diff):
+        torch.testing.assert_close(sample[key], direct.train_dataset[0][key])
+    other = make_dm(tmp_path, **{**options, "datapath": source + "@::-1"})
+    assert cached.train_dataset.directory != other.train_dataset.directory
+    with pytest.raises(ValueError, match="after unit conversion"):
+        make_dm(tmp_path, **{**options, "transforms": [topology, units]})
+
+
+def test_force_only_stats_keep_energy_offset_zero():
+    dm = AtomsDataModule(batch_size=1, scale_forces=True, num_workers=0)
+    dm._train_dataset = [{p.Z: torch.tensor([1]), p.forces: torch.full((1, 3), 2.)}]
+    assert dm._get_scale_shift() == (0., 2.)

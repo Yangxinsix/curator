@@ -9,20 +9,28 @@ from pathlib import Path
 import numpy as np
 
 
-def file_fingerprint(source):
+def file_fingerprint(source, *, allow_slice=False):
     """Digest all input bytes, including a SQLite write-ahead log if present."""
     if isinstance(source, (str, Path)):
         source = [source]
     result = []
     for name in source:
-        path = Path(name).resolve()
+        if not isinstance(name, (str, Path)) or str(name).startswith(("http://", "https://")):
+            raise ValueError("Static caching requires local dataset files")
+        base, spec = str(name), None
+        if allow_slice and "@" in base:
+            base, spec = base.rsplit("@", 1)
+        path = Path(base).resolve()
         digest = hashlib.sha256()
         for part in (path, Path(f"{path}-wal")):
             if part == path or part.is_file():
                 with part.open("rb") as stream:
                     while chunk := stream.read(1 << 20):
                         digest.update(chunk)
-        result.append({"path": str(path), "sha256": digest.hexdigest()})
+        record = {"path": str(path), "sha256": digest.hexdigest()}
+        if spec is not None:
+            record["slice"] = spec
+        result.append(record)
     return result
 
 
