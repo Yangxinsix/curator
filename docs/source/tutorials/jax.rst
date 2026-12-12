@@ -65,6 +65,37 @@ The output directory is ``runs/jax-painn`` under the checkout root.
      - Best EMA validation checkpoint across completed epochs. Before the
        first epoch finishes, this file can hold a provisional result.
 
+Use Lightning logs and TorchMetrics
+-----------------------------------
+
+Both integrations are optional. This example logs one row per optimizer step
+and one row for validation. Early stopping and checkpoint ranking can use
+different metrics.
+
+.. code-block:: bash
+
+   curator-train cfg=jax.yaml run_path=../../runs/jax-logged \
+       jax.lightning_logger=true trainer/logger=csv trainer.log_every_n_steps=1 \
+       jax.torchmetrics=true \
+       trainer.callbacks.early_stopping.monitor=val_energy_mae \
+       trainer.callbacks.model_checkpoint.monitor=val_forces_rmse
+
+In a fresh run, read ``logs/curator-train/version_0/metrics.csv`` under the run
+directory. Select rows with ``val_total_loss`` for validation. Step rows have
+``train_total_loss_step``. Both can share the same step number.
+
+* ``jax.lightning_logger`` constructs one Lightning logger from
+  ``trainer.logger``. The standard JAX files remain available.
+* ``jax.torchmetrics`` evaluates configured scalar ``torchmetrics.regression``
+  metrics on CPU per validation domain, using valid physical components.
+  Results appear under each output's ``torchmetrics`` key in
+  ``metrics.json``. Native per-atom and per-species metrics stay available.
+* JAX handles the preset early stopping, best checkpoint, learning rate
+  monitor and EMA settings directly. The checkpoint layout remains
+  ``checkpoints/{best,last}.npz``. Use ``run_path`` to choose the directory.
+  Callback hooks requiring a Lightning Trainer or LightningModule are
+  unsupported. Keep monitored metrics unchanged on resume.
+
 Train on your own trajectory
 -----------------------------
 

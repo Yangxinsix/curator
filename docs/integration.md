@@ -9,8 +9,9 @@ are independent options. The choice of equivariant wrapper stays in
 ## Run the two CPU examples
 
 From a source checkout, install the extras needed for the checks you want.
-The base package retains its Torch dependency. The JAX runner and its input
-pipeline do not import a Torch model or Lightning.
+The base package retains its Torch dependency. By default the JAX runner and its
+input pipeline import neither Torch nor Lightning. See the [optional logging
+settings](jax.md#lightning-loggers-callbacks-and-metrics).
 
 ```sh
 python -m pip install -e '.[jax,selection,mcp]' pytest

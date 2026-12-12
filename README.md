@@ -106,6 +106,8 @@ fine-tuning, local devices, resume and evaluation. Start with the YAML for
 [custom data](example/train/jax_custom.yaml), [MACE](example/train/jax_mace.yaml),
 [stress](example/train/jax_stress.yaml), [multiple domains](example/train/jax_multi_domain.yaml)
 or [distillation](example/train/jax_distill.yaml).
+To reuse a Lightning logger add `jax.lightning_logger=true`. For CPU validation
+metrics add `jax.torchmetrics=true`. See [logging and callback support](docs/jax.md#lightning-loggers-callbacks-and-metrics).
 The quick start below uses the default Torch backend.
 
 ## Quick start
@@ -225,6 +227,7 @@ curator/configs/
 
 - [Documentation](https://curator-gnn.readthedocs.io/en/latest/)
 - [Training tutorial](https://curator-gnn.readthedocs.io/en/latest/tutorials/training.html)
+- [Code map and import compatibility](docs/code-layout.md)
 - [Training Curator models with JAX](docs/jax.md)
 - [Fine-tuning and knowledge distillation](https://curator-gnn.readthedocs.io/en/latest/tutorials/fine_tuning_and_distillation.html)
 - [LAMMPS interface guide](interface/README.md)
