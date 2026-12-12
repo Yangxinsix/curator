@@ -343,8 +343,17 @@ def find_best_model(run_path: Union[str, Path], *, resume=False) -> Optional[Tup
         # Older runs may have no manifest or an incomplete training record.
         pass
 
-    # Keep the legacy preference for files directly in the supplied directory.
+    # A stopped Lightning process may have written checkpoints but no
+    # completed manifest. An explicit resume still wants the latest state.
     folders = [run_path] if directory != run else [run_path, run_path / "model_path"]
+    if resume:
+        for folder in folders:
+            candidates = [p for p in folder.glob("last*.ckpt")
+                          if re.fullmatch(r"last(?:-v\d+)?", p.stem) and is_checkpoint(p)]
+            if candidates:
+                return max(candidates, key=lambda p: p.stat().st_mtime_ns), None
+
+    # Keep the legacy preference for files directly in the supplied directory.
     for folder in folders:
         checkpoints = [p for p in folder.glob("*.ckpt") if is_checkpoint(p)]
         best_path, best_score = None, float("inf")

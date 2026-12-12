@@ -86,6 +86,16 @@ def test_legacy_fallback_scans_supplied_directory_first(models):
     assert find_best_model(models / "missing") is None
 
 
+def test_resume_after_interruption_before_manifest_is_written(models):
+    latest = models / "last-v1.ckpt"
+    latest.touch()
+    os.utime(models / "last.ckpt", (1, 1))
+    (models / "last-unrelated.ckpt").touch()
+    for source in (models, models.parent):
+        assert find_best_model(source, resume=True) == (latest, None)
+        assert find_best_model(source) == (models / "best_model_val_total_loss=0.02.ckpt", 0.02)
+
+
 def test_no_eligible_validation_does_not_select_an_old_best(models):
     artifacts = dict(best_checkpoint=None, last_checkpoint="model_path/last.ckpt")
     training = dict(schema=1, status="completed", artifacts=artifacts)
