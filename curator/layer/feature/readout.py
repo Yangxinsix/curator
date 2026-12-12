@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch import nn
 
+from ..wrappers.scalar import ScalarLinearLayer
+
 
 def readout_parameter_layout(module: nn.Module) -> Dict[str, Any]:
     """Describe supported native parameters without rejecting legacy features.
@@ -25,19 +27,25 @@ mapping requests it.
         "supported": False,
         "kind": "unsupported",
         "module_type": type(module).__name__,
-        "reason": "Only torch Linear and single-path scalar e3nn Linear readouts are supported.",
+        "reason": "Only Curator scalar, torch Linear and single-path scalar e3nn Linear readouts are supported.",
     }
-    if isinstance(module, nn.Linear):
+    if isinstance(module, (nn.Linear, ScalarLinearLayer)):
+        native = isinstance(module, ScalarLinearLayer)
+        if native and module.activation is not None:
+            layout["reason"] = "A fused scalar activation requires its preactivation adjoint."
+            return layout
         layout.update(
             supported=True,
-            kind="torch_linear",
+            kind="curator_scalar_linear" if native else "torch_linear",
             input_width=int(module.in_features),
             output_width=int(module.out_features),
             has_bias=module.bias is not None,
-            weight_scale=1.0,
+            weight_scale=module.weight_multiplier / module.weight_divisor if native else 1.0,
             parameter_count=int(module.weight.numel() + (module.bias.numel() if module.bias is not None else 0)),
             coordinate_order="input-major weight outer product, then bias coordinates",
         )
+        if native:
+            layout["output_scale"] = module.output_multiplier
         layout.pop("reason")
         return layout
     try:
@@ -116,13 +124,15 @@ output must still be projected jointly before any nonlinear transform.
         expected_size = (input_width + int(has_bias)) * output_width
         if int(layout["parameter_count"]) != expected_size:
             raise ValueError(f"Readout layer {index} parameter count disagrees with its factors.")
-        if has_bias and scale != 1.0:
-            raise ValueError("Scaled readout weights with bias require an explicit bias parameterization.")
         if not torch.equal(feat[:, -1], torch.ones_like(feat[:, -1])):
             raise ValueError(f"Readout layer {index} is missing the captured constant bias coordinate.")
         corrected = feat if has_bias else feat[:, :-1]
         if scale != 1.0:
-            corrected = corrected * scale
-        pairs.append((corrected, grad))
+            # Curator scales the matrix before adding the unscaled bias.
+            corrected = torch.cat((feat[:, :-1] * scale, feat[:, -1:]), dim=1) if has_bias else corrected * scale
+        output_scale = float(layout.get("output_scale", 1.0))
+        if not math.isfinite(output_scale):
+            raise ValueError(f"Readout layer {index} has a nonfinite output scale.")
+        pairs.append((corrected, grad if output_scale == 1.0 else grad * output_scale))
         atom_count, device, dtype = feat.shape[0], feat.device, feat.dtype
     return pairs

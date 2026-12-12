@@ -113,3 +113,70 @@ def test_joint_conversion_rejects_missing_or_misaligned_factors():
         parameter_gradient_factors([a], [b[:2]], [layout])
     with pytest.raises(ValueError, match="constant bias"):
         parameter_gradient_factors([torch.zeros_like(a)], [b], [layout])
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_curator_scalar_linear_includes_weight_and_output_scales(bias):
+    from curator.layer.wrappers.scalar import build_scalar_linear
+
+    model = nn.Module()
+    model.readout = build_scalar_linear(
+        4, 3, bias=bias, weight_multiplier=1.5, weight_divisor=2.5,
+        output_multiplier=3.0,
+    ).double()
+    extractor = FeatureExtractor(model)
+    inputs = torch.randn(5, 4, dtype=torch.float64)
+    energy = model.readout(inputs).sin().sum()
+    native = torch.autograd.grad(energy, tuple(model.parameters()))
+    captured = extractor({})
+    extractor.detach()
+    (a, b), = parameter_gradient_factors(
+        captured[properties.feature], captured[properties.gradient],
+        captured["readout_layouts"],
+    )
+    expected = torch.cat([item.flatten() for item in native])
+    torch.testing.assert_close((a.T @ b).flatten(), expected)
+
+
+def test_default_painn_joint_sketch_runs_on_ase_trajectory(tmp_path):
+    from ase import Atoms
+    from ase.io import write
+    from curator.layer import GradientOutput, PairwiseDistance
+    from curator.model.base import NeuralNetworkPotential
+    from curator.model.painn import Painn
+    from curator.select import GeneralActiveLearning
+
+    model = NeuralNetworkPotential(
+        representation=Painn(num_interactions=1, num_features=8, cutoff=3.0),
+        input_modules=[PairwiseDistance()],
+        output_modules=[GradientOutput()],
+    ).eval()
+    trajectory = tmp_path / "sample.traj"
+    write(trajectory, [Atoms("H2", positions=[[0, 0, 0], [r, 0, 0]]) for r in (0.8, 1.1, 1.5)])
+    selector = GeneralActiveLearning(
+        [model], selection="max_dist_greedy", selection_feature="fg-sketch",
+        feature_specs=[{"preset": "fg-sketch", "seed": 5}], device="cpu", batch_size=2,
+    )
+    assert selector.selection_feature == "fg-readout-sketch-v1"
+    indices = selector.select(trajectory, select_batch_size=2)
+    assert len(set(indices)) == 2
+    assert selector.select(trajectory, select_batch_size=2) == indices
+
+
+def test_feature_store_detects_projection_seed_change(tmp_path):
+    from curator.layer.feature.statistics import FeatureStatistics
+    from curator.layer.feature.store import H5Feature
+
+    model = nn.Module()
+    model.readout = nn.Linear(1, 1)
+    store = H5Feature(tmp_path / "features.h5", num_models=1)
+
+    def check(seed):
+        stats = FeatureStatistics(
+            [model], [], kernels=[{"preset": "fg-rff", "seed": seed}], device="cpu", store=store,
+        )
+        stats._compute_store(*stats._resolve_calculators())
+
+    check(12)
+    with pytest.raises(ValueError, match="mapping identities"):
+        check(13)

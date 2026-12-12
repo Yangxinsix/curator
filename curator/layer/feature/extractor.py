@@ -223,7 +223,8 @@ class FeatureExtractor(nn.Module):
 
     @staticmethod
     def _resolve_linear_types() -> Sequence[type]:
-        types: List[type] = [nn.Linear]
+        from ..wrappers.scalar import ScalarLinearLayer as CuratorScalarLinear
+        types: List[type] = [nn.Linear, CuratorScalarLinear]
         if util.find_spec("e3nn.o3"):
             from e3nn import o3
 
