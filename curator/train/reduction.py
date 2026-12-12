@@ -59,6 +59,11 @@ def observation_layout(batch, key, value, *, label=None, sample_indices=None, bl
     valid = valid.reshape(row_shape).expand_as(value)
     if label is not None:
         valid = valid & torch.isfinite(value)
+        if key == p.stress and p.cell in batch:
+            cell = batch[p.cell].detach().reshape(-1, 3, 3)
+            volume = (cell[:, 0] * cell[:, 1].cross(cell[:, 2], dim=-1)).sum(dim=1).abs()
+            if ((volume[graph] == 0) & valid.reshape(len(graph), -1).any(dim=1)).any():
+                raise ValueError("A stress label requires a nonzero cell volume.")
     return valid, weight[graph].reshape(row_shape), graph
 
 
