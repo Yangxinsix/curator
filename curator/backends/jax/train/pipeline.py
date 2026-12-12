@@ -102,6 +102,23 @@ def prepare(cfg, seed, targets):
     return domains, streams
 
 
+def legacy_batch_count(streams, progress):
+    """Recover the old cursor only when shuffling cannot change epoch length."""
+    if not progress["epoch"]:
+        return progress["batch"]
+    for stream in streams.values():
+        if stream.seed is None:
+            continue
+        capacity, = data.capacities(stream.domain.train, stream.size, [])
+        if any(value is not None for value in stream.budgets.values()) or not any(
+            bucket.fits(capacity.graphs - 1, capacity.atoms - 1, capacity.edges)
+            for bucket in stream.buckets
+        ):
+            return None
+    length = max(len(stream.plan(0)) for stream in streams.values())
+    return progress["epoch"] * length + progress["batch"]
+
+
 def epoch_windows(streams, progress, width, targets):
     """Cycle shorter domains, with one batch from each per position in the window."""
     plans = {name: stream.plan(progress["epoch"]) for name, stream in streams.items()}

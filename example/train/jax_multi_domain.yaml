@@ -2,6 +2,7 @@
 defaults:
   - data: multi_domain
 training_backend: jax
+monitor: val_forces_rmse_global  # pool valid force components across replay and target
 run_path: ../../runs/jax-domains
 device: cpu
 data:

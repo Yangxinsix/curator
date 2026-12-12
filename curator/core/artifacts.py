@@ -15,6 +15,24 @@ def ensure_dir(path: Union[str, Path]) -> Path:
     return path
 
 
+def training_paths(root, *, training_log, best, last=None, metrics_json=None, log_dir=None):
+    """Prefer portable run-relative paths, preserving external log/checkpoint directories."""
+    root = Path(root).resolve()
+
+    def local(path):
+        if not path:
+            return None
+        path = Path(path).expanduser().resolve()
+        return str(path.relative_to(root) if path.is_relative_to(root) else path)
+
+    metrics_csv = Path(log_dir) / "metrics.csv" if log_dir else None
+    if metrics_csv and not metrics_csv.is_file():
+        metrics_csv = None
+    return dict(config="config.yaml", training_log=training_log,
+                metrics_json=metrics_json, metrics_csv=local(metrics_csv),
+                best_checkpoint=local(best), last_checkpoint=local(last))
+
+
 def single_or_list(values: List[Any]) -> Any:
     return values[0] if len(values) == 1 else values
 

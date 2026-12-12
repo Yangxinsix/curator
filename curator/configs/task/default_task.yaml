@@ -5,7 +5,7 @@ defaults:
   - optional distill: null           # optional offline teacher-label generation
 
 _target_: curator.model.LitNNP       # LightningModule wrapper around the model
-scheduler_monitor: val_total_loss    # metric monitored by the scheduler
+scheduler_monitor: ${oc.select:monitor,val_total_loss}
 warmup_steps: 0                      # optional linear warmup steps for optimizer
 save_entire_model: True              # save full model object (not just state dict)
 optimizer_groups: null               # optional per-group optimizer overrides, e.g. backbone/readout/output_modules

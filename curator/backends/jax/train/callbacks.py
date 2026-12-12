@@ -3,10 +3,13 @@
 import math
 from pathlib import Path
 
+from curator.core.training import Monitor, Policy, TrainingState, Validation, decide
+from ..tasks import torchmetrics
+
 
 _SUPPORTED = {
     "EarlyStopping": {"monitor", "mode", "patience", "min_delta"},
-    "ModelCheckpoint": {"monitor", "mode", "save_top_k", "dirpath", "filename"},
+    "ModelCheckpoint": {"monitor", "mode", "save_top_k", "save_last", "dirpath", "filename"},
     "LearningRateMonitor": {"logging_interval"},
     "ExponentialMovingAverage": {"decay", "use_num_updates"},
 }
@@ -43,6 +46,8 @@ def resolve(trainer):
             raise ValueError("EarlyStopping needs nonnegative integer patience and finite min_delta")
         if entry.get("save_top_k", 1) != 1:
             raise ValueError("JAX ModelCheckpoint requires save_top_k=1 (best.npz and last.npz)")
+        if entry.get("save_last", True) is not True:
+            raise ValueError("JAX ModelCheckpoint requires save_last=true for resume")
         # The default Torch preset contains both fields. JAX uses a fixed NPZ
         # layout so that a run directory alone is sufficient for resume.
         if entry.get("dirpath") and Path(entry["dirpath"]) != Path(trainer.get("default_root_dir", ".")) / "model_path":
@@ -89,7 +94,11 @@ def settings(cfg, callbacks):
     for key, policy in (("stop", stop), ("best", callbacks.get("ModelCheckpoint", {}))):
         if policy.get("monitor", _DEFAULT) != _DEFAULT or policy.get("mode", "min") != "min":
             options[key] = dict(monitor=policy.get("monitor", _DEFAULT), mode=policy.get("mode", "min"))
-    if cfg["jax"].get("torchmetrics") and ("stop" in options or "best" in options):
+    if options["lr_patience"] is not None and options["gamma"] is None:
+        monitor = task.get("scheduler_monitor", _DEFAULT)
+        if monitor != _DEFAULT:
+            options["scheduler_monitor"] = monitor
+    if any(k in options for k in ("stop", "best", "scheduler_monitor")) and torchmetrics.enabled(cfg):
         # Changing the definition of a monitored metric invalidates saved scores.
         outputs = task.get("outputs") or []
         entries = outputs.values() if isinstance(outputs, dict) else outputs
@@ -97,32 +106,50 @@ def settings(cfg, callbacks):
     return options
 
 
-def _improved(metrics, policy, best, delta=0.):
-    name = policy.get("monitor", _DEFAULT)
-    if name not in metrics or not math.isfinite(metrics[name]):
-        raise ValueError(f"JAX callback monitor {name!r} is missing or non-finite. Available: {sorted(metrics)}")
-    value = metrics[name]
-    gain = 0 if best is None else (best - value if policy.get("mode", "min") == "min" else value - best)
-    return best is None or gain > delta, value
+def policy(settings, min_epochs=0):
+    def monitor(key):
+        spec = settings.get(key, {})
+        return Monitor(spec.get("monitor", _DEFAULT), spec.get("mode", "min"))
+
+    return Policy(
+        checkpoint=monitor("best"),
+        early_stopping=monitor("stop") if settings["patience"] is not None else None,
+        patience=settings["patience"] or 0, min_delta=settings["min_delta"], min_epochs=min_epochs,
+    )
+
+
+def restore_reporting(cfg, saved):
+    """Keep scores from older native-only runs comparable on implicit resume."""
+    options = cfg["jax"]
+    old = saved.get("settings", {})
+    if options.get("torchmetrics") is None and "metrics" not in old:
+        if "stop" in old or "best" in old or "scheduler_monitor" in old or "torchmetrics" not in options:
+            options["torchmetrics"] = False
+    if "lightning_logger" not in options and "reporting" not in saved:
+        options["lightning_logger"] = False
 
 
 def advance(progress, settings, metrics):
-    """Advance callback state only at completed epoch boundaries."""
-    improved, value = _improved(metrics, settings.get("best", {}), progress["best"])
-    if improved:
-        progress["best"] = value
+    """Legacy Python helper for one completed validation."""
+    state = TrainingState(best=progress["best"], stop_best=progress.get("stop_best"),
+                          bad_epochs=progress.get("bad_epochs", 0))
+    state, decision = decide(policy(settings), state, Validation(1, 1, None, None, 0, metrics))
+    progress["best"] = state.best
     if settings["patience"] is not None:
-        better, score = _improved(metrics, settings.get("stop", {}), progress["stop_best"], settings["min_delta"])
-        if better:
-            progress.update(bad_epochs=0, stop_best=score)
-        else:
-            progress["bad_epochs"] += 1
-    value = metrics[_DEFAULT]
+        progress.update(stop_best=state.stop_best, bad_epochs=state.bad_epochs)
+    step_scheduler(progress, settings, metrics)
+    return decision.save_best
+
+
+def step_scheduler(progress, settings, metrics):
+    """Only the native engine owns Optax's next learning rate."""
     if settings["gamma"] is not None:
         progress["lr"] *= settings["gamma"]
-    elif settings["lr_patience"] is None:
-        return improved
-    elif progress["lr_best"] is None or value < progress["lr_best"] * (1 - settings["lr_threshold"]):
+        return
+    if settings["lr_patience"] is None:
+        return
+    value = Monitor(settings.get("scheduler_monitor", _DEFAULT)).value(metrics)
+    if progress["lr_best"] is None or value < progress["lr_best"] * (1 - settings["lr_threshold"]):
         progress.update(lr_best=value, lr_bad_epochs=0)
     else:
         progress["lr_bad_epochs"] += 1
@@ -131,4 +158,3 @@ def advance(progress, settings, metrics):
             if progress["lr"] - new_lr > 1.0e-8:
                 progress["lr"] = new_lr
             progress["lr_bad_epochs"] = 0
-    return improved

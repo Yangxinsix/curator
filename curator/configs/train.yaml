@@ -11,6 +11,7 @@ defaults:
 
 # Some parameters that are important for training
 seed: 3407                         # random seed for reproducibility
+monitor: val_total_loss            # shared checkpoint, early stopping and plateau default
 cfg: null                          # optional path to an existing config to merge
 model_path: null                   # null | string path/spec | dict {path, mode, transform}
                                    # mode: model | weights | resume

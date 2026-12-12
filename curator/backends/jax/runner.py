@@ -82,8 +82,8 @@ def _model(cfg):
 
 def _task(cfg, name):
     task = cfg["task"]
-    _require(task.get("scheduler_monitor", "val_total_loss") == "val_total_loss",
-             "task.scheduler_monitor", "must be val_total_loss")
+    monitor = task.get("scheduler_monitor", "val_total_loss")
+    _require(isinstance(monitor, str) and monitor, "task.scheduler_monitor", "requires a metric name")
     optimizer = task.get("optimizer") or {}
     _module(optimizer, "task.optimizer", "torch.optim.AdamW")
     groups = task.get("optimizer_groups") or {}

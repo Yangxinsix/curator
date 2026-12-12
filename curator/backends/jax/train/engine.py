@@ -11,7 +11,8 @@ import numpy as np
 import optax
 from omegaconf import OmegaConf
 
-from curator.core.artifacts import ensure_dir, git_revision, to_jsonable, write_json
+from curator.core.artifacts import ensure_dir, git_revision, to_jsonable, training_paths, write_json
+from curator.core.training import TrainingState, Validation, decide, training_record
 from curator.core.validation import summarize
 from .. import checkpoint, models
 from ..data import capacities, datasets, plan, read_frames
@@ -75,6 +76,8 @@ def _train(cfg, devices):
     resume = cfg["jax"].get("resume")
     path = checkpoint.resolve(resume, name="last") if resume else None
     saved = checkpoint.metadata(path) if resume else None
+    if saved:
+        callbacks.restore_reporting(cfg, saved)
     targets, weights = objectives.from_config(cfg)
     metric_specs = torchmetrics.from_config(cfg)
     domains, streams = pipeline.prepare(cfg, seed, targets)
@@ -88,6 +91,7 @@ def _train(cfg, devices):
     validation = tuple(t for t in targets if not t.only_train)
     policies = callbacks.resolve(cfg["trainer"])
     settings = callbacks.settings(cfg, policies)
+    policy = callbacks.policy(settings, cfg["trainer"].get("min_epochs") or 0)
     groups = settings["optimizer_groups"]
     tx = optim.optimizer(
         **settings["optimizer"], amsgrad=settings["amsgrad"], lr=settings["lr"], optimizer_groups=groups,
@@ -113,13 +117,15 @@ def _train(cfg, devices):
         checkpoint.verify_resume(saved, identity)
         params, ema, state = checkpoint.restore(path, model, dtype, tx)
         progress = saved["progress"]
+        if "batches" not in progress:
+            progress["batches"] = pipeline.legacy_batch_count(streams, progress)
         prior = path.with_name("best.npz")
     else:
         params = model.initialize(seed, dtype) if initial is None else initial
         ema, state = params, tx.init(params)
         progress = dict(
-            epoch=0, batch=0, step=0, lr=optim.schedule_lr(settings["lr"], groups),
-            best=None, bad_epochs=0, lr_best=None, lr_bad_epochs=0, stop_best=None,
+            epoch=0, batch=0, batches=0, step=0, lr=optim.schedule_lr(settings["lr"], groups),
+            **asdict(TrainingState()), lr_best=None, lr_bad_epochs=0,
             train_totals={}, bucket_usage={},
         )
     del initial
@@ -130,7 +136,7 @@ def _train(cfg, devices):
         units={"energy": "eV", "forces": "eV/Angstrom", "stress": "eV/Angstrom^3", "virial": "eV"},
         jax_version=jax.__version__, optax_version=optax.__version__,
         device=str(jax.config.jax_default_device), fallback=None,
-        best_model_path=str(best), last_model_path=str(last),
+        best_model_path=None, last_model_path=str(last),
     )
     max_epochs = cfg["trainer"].get("max_epochs", 1)
     max_steps = cfg["trainer"].get("max_steps", -1)
@@ -140,8 +146,14 @@ def _train(cfg, devices):
         if not prior.is_file():
             info["fallback"] = "Prior best.npz unavailable. Selecting best among resumed epochs."
             progress["best"] = None
+            progress["best_validation"] = None
         elif prior.resolve() != best.resolve():
             shutil.copyfile(prior, best)
+    control = TrainingState(
+        last_validation=progress.get("last_validation", progress["epoch"]),
+        best=progress["best"], best_validation=progress.get("best_validation"),
+        stop_best=progress.get("stop_best"), bad_epochs=progress["bad_epochs"],
+    )
     OmegaConf.save(OmegaConf.create(cfg), root / "config.yaml")
     write_json(root / "split.json", identity["splits"])
     width = settings["devices"] * settings["accumulation"]
@@ -152,9 +164,12 @@ def _train(cfg, devices):
         loggers.lightning_logger(cfg, root, spec.get("name", "painn"), seed) as logger,
         (root / "train.log").open("a" if resume else "w", encoding="utf-8") as log,
     ):
+        info["reporting"] = dict(logger=type(logger).__name__ if logger else None, torchmetrics=bool(metric_specs))
         while progress["epoch"] < max_epochs:
             totals = progress["train_totals"]
             for stop, complete, batches in pipeline.epoch_windows(streams, progress, width, targets):
+                if progress.get("batches") is not None:
+                    progress["batches"] += stop - progress["batch"]
                 progress["batch"] = stop
                 rate = progress["lr"] * min(1., (progress["step"] + 1) / max(1, settings["warmup_steps"]))
                 params, ema, state, loss, parts, used = update(
@@ -178,6 +193,13 @@ def _train(cfg, devices):
             if not totals:
                 raise ValueError("No valid weighted labels in the training split")
             metrics, scalars = _validate(predict, ema, streams, validation, weights, progress["step"], metric_specs)
+            event = Validation(
+                sequence=control.last_validation + 1, epoch=progress["epoch"] + 1,
+                batches=progress.get("batches"), updates=progress["step"], global_step=progress["step"],
+                metrics=scalars.copy(), eligible=complete,
+            )
+            control, decision = decide(policy, control, event)
+            progress.update(asdict(control))
             row = dict(epoch=progress["epoch"], step=progress["step"], lr=rate, complete=complete,
                        train_total_loss=float(objectives.reduce_loss(totals, weights)),
                        val_total_loss=metrics["total_loss"],
@@ -194,22 +216,29 @@ def _train(cfg, devices):
                 "JAX step %d, training loss %.6g, validation loss %.6g",
                 row["step"], row["train_total_loss"], row["val_total_loss"],
             )
-            is_best = progress["best"] is None
             if complete:
                 progress.update(epoch=progress["epoch"] + 1, batch=0, train_totals={})
-                is_best = callbacks.advance(progress, settings, scalars)
-            if is_best:
+                callbacks.step_scheduler(progress, settings, scalars)
+            info["best_model_path"] = str(best) if control.best is not None else None
+            if decision.save_best:
                 checkpoint.save(best, info, params, ema, state)
             checkpoint.save(last, info, params, ema, state)
             write_json(root / "metrics.json", metrics, atomic=True)
-            write_json(root / "manifest.json", info, atomic=True)
-            if progress["step"] == max_steps or (
-                settings["patience"] is not None and progress["bad_epochs"] > 0
-                and progress["bad_epochs"] >= settings["patience"]
-                and progress["epoch"] >= (cfg["trainer"].get("min_epochs") or 0)
-            ):
+            record = training_record(
+                "jax", policy, control, event, status="running",
+                properties={target.name: target.prediction for target in validation},
+                domains={name: domain.weight for name, domain in domains.items()},
+                artifacts=training_paths(root, best=info["best_model_path"], last=last,
+                                         training_log="train.log", metrics_json="metrics.json",
+                                         log_dir=getattr(logger, "log_dir", None)),
+            )
+            write_json(root / "manifest.json", dict(info, training=record), atomic=True)
+            if progress["step"] == max_steps or decision.should_stop:
                 break
-    return to_jsonable(dict(best_model_path=best, last_model_path=last, metrics=metrics, **progress))
+    record["status"] = "completed"
+    write_json(root / "manifest.json", dict(info, training=record), atomic=True)
+    return to_jsonable(dict(best_model_path=info["best_model_path"], last_model_path=last,
+                            metrics=metrics, training=record, **progress))
 
 
 def _evaluation_targets(info, properties):

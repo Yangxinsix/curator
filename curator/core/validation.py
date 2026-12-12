@@ -50,3 +50,29 @@ def summarize(domains: Mapping[str, Totals]) -> dict[str, float]:
     for key, parts in pooled.items():
         scalars.update(_scores(key, parts, "_global"))
     return scalars
+
+
+def metric_info(name, metrics, properties, *, engine, domains):
+    """Identify the denominator and units of a monitored validation scalar."""
+    if name == "val_total_loss":
+        reduction = "sum_of_target_losses"
+        if len(domains) > 1:
+            reduction = "domain_structure_weighted" if engine == "lightning" else "pooled_by_target"
+        return dict(aggregation=reduction, unit=None)
+    for target in sorted(properties, key=len, reverse=True):
+        prefix = f"val_{target}_"
+        if not name.startswith(prefix):
+            continue
+        metric = name[len(prefix):]
+        score, _, _ = metric.partition("_")
+        if score.partition("/")[0] not in ("mae", "rmse"):
+            break
+        unit = UNITS.get(properties[target])
+        if unit and metric.startswith(("mae_pa", "rmse_pa")):
+            unit += "/atom"
+        if metric.endswith("_global") or "/domain/" in metric:
+            suffix = metric[len(score.partition("/")[0]):]
+            return dict(aggregation="valid_components", unit=unit,
+                        count=metrics.get(prefix + "component_count" + suffix))
+        return dict(aggregation="configured", unit=unit)
+    return dict(aggregation="configured", unit=None)
