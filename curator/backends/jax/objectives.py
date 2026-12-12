@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 
-OUTPUTS = ("energy", "atomic_energy", "forces", "stress", "virial", "energy_hessian",
+OUTPUTS = ("energy", "atomic_energy", "forces", "residual_forces", "stress", "virial", "energy_hessian",
            "energy_hessian_sampled", "energy_hessian_projected")
 _LOSSES = {"MSELoss": "mse", "L1Loss": "mae", "HuberLoss": "huber", "SmoothL1Loss": "smooth_l1",
            "VectorL2MAELoss": "vector_mae", "VectorHuberLoss": "vector_huber"}
@@ -21,10 +21,16 @@ class Target:
     reduction: str = "mean"
     delta: float = 1.0
     only_train: bool = False
+    is_penalty: bool = False
+    domain_loss: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "prediction", self.prediction or self.name)
         object.__setattr__(self, "label", self.label or self.prediction)
+        if self.prediction == "residual_forces":
+            object.__setattr__(self, "is_penalty", True)
+        if self.domain_loss not in (None, "auto", "physical", "relative"):
+            raise ValueError("task.normalize_domain_loss must be boolean, physical or relative")
         if self.prediction not in OUTPUTS:
             raise ValueError(f"Unsupported JAX task.outputs prediction {self.prediction!r}")
         if self.loss not in _LOSSES.values() or self.delta <= 0 or not math.isfinite(self.delta):
@@ -59,6 +65,11 @@ def _loss(spec):
 def from_config(cfg):
     """Translate resolved Hydra output entries without instantiating Torch modules."""
     task = cfg.get("task", {})
+    mode = task.get("normalize_domain_loss")
+    if mode is None:
+        mode = "auto"
+    elif isinstance(mode, bool):
+        mode = "physical" if mode else None
     entries = task.get("outputs") or ("energy", "forces")
     if isinstance(entries, Mapping):
         entries = [dict(out, name=out.get("name", key)) for key, out in entries.items() if out is not None]
@@ -83,6 +94,7 @@ def from_config(cfg):
         target = Target(
             name, prop, label, bool(out.get("per_atom_loss", per_atom)), loss,
             out.get("reduction", reduction), delta, bool(out.get("only_train", distill)),
+            bool(out.get("is_penalty", False)), mode,
         )
         targets.append(target)
         default = 100. if prop == "forces" else 1.
@@ -119,7 +131,7 @@ def reference(batch, target):
     from .observables import sampled_rows
 
     key = target.prediction
-    values = batch["targets"].get(target.label)
+    values = None if target.is_penalty else batch.get("targets", {}).get(target.label)
     n, g = len(batch["_image_index"]), len(batch["graph_mask"])
     if key == "energy_hessian_sampled" and values is not None and values.ndim == 4:
         row, axis, _ = sampled_rows(batch)
@@ -128,7 +140,7 @@ def reference(batch, target):
     if values is not None:
         return jnp.asarray(values)
     shapes = {"energy": (g,), "atomic_energy": (n,), "forces": (n, 3),
-              "stress": (g, 6), "virial": (g, 6), "energy_hessian": (n, 3, n, 3)}
+              "residual_forces": (n, 3), "stress": (g, 6), "virial": (g, 6), "energy_hessian": (n, 3, n, 3)}
     if key == "energy_hessian_projected":
         shape = batch["energy_hessian_probe_vectors"].shape
     elif key == "energy_hessian_sampled":
@@ -150,7 +162,7 @@ def _index(batch, prop):
         return graphs[:, None]
     if prop == "atomic_energy":
         return image
-    if prop == "forces":
+    if prop in ("forces", "residual_forces"):
         return image[:, None]
     if prop == "energy_hessian":
         return image[:, None, None, None]
@@ -164,20 +176,20 @@ def valid_mask(batch, target):
 
     prop = target.prediction
     truth = reference(batch, target)
-    if target.label not in batch["targets"]:
+    if not target.is_penalty and target.label not in batch.get("targets", {}):
         return jnp.zeros_like(truth, dtype=bool)
     image = batch["_image_index"]
     graph = _index(batch, prop)
     graphs = jnp.asarray(batch["graph_mask"])
     available = batch.get("masks", {}).get(target.label)
     valid = jnp.isfinite(truth) & graphs[graph]
-    if available is not None:
+    if available is not None and not target.is_penalty:
         valid &= jnp.asarray(available)[graph] if available.shape == graphs.shape else available
     if prop == "stress":
         valid &= (volume(batch["cell"]) > 0)[:, None]
     elif prop == "atomic_energy":
         valid &= node_mask(batch)
-    elif prop == "forces":
+    elif prop in ("forces", "residual_forces"):
         valid &= node_mask(batch)[:, None]
     elif prop == "energy_hessian":
         nodes = node_mask(batch)
@@ -267,7 +279,7 @@ def _penalty(error, target):
 def errors(predictions, batch, calibration, targets=None):
     """Standardized weighted error sums with unweighted observation counts."""
     import jax.numpy as jnp
-    from .observables import standardized
+    from .observables import graph_value, standardized
 
     if not isinstance(predictions, Mapping):
         predictions = dict(zip(("energy", "forces"), predictions))
@@ -280,11 +292,22 @@ def errors(predictions, batch, calibration, targets=None):
             raise ValueError(f"{target.name}: expected label shape {value.shape}, got {truth.shape}")
         valid, graph, weight = _layout(batch, target)
         components = valid[..., None] if target.loss.startswith("vector_") else valid
-        labels = standardized({prop: jnp.where(components, truth, 0.)}, batch, calibration)
-        residual = jnp.where(components, value - labels[prop], 0.)
+        if target.is_penalty:
+            residual = jnp.where(components, value, 0.)
+        else:
+            labels = standardized({prop: jnp.where(components, truth, 0.)}, batch, calibration)
+            residual = jnp.where(components, value - labels[prop], 0.)
         if target.per_atom:
             divisor = jnp.maximum(jnp.asarray(batch["n_atoms"])[_index(batch, prop)], 1)
             residual = residual / divisor
+        mode = target.domain_loss
+        if mode == "auto":
+            mode = "physical" if jnp.ndim(calibration.scale) else None
+        if mode and not target.is_penalty:
+            # Match Torch LitNNP's weighting after computing the standardized loss.
+            scale = graph_value(calibration.scale, batch)[graph]
+            power = 1 if target.loss == "mae" else 2
+            weight = weight * scale ** (power if mode == "physical" else -power)
         values = weight * _penalty(residual, target)
         numerator, count = _parts(values, valid, graph, batch, target)
         totals[target.name + "_sum"] = numerator

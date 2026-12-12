@@ -62,6 +62,8 @@ def predict(model, params, batch, outputs=("energy", "forces")):
     image = batch["_image_index"]
     nodes = node_mask(batch)
     result = {}
+    if "residual_forces" in keys:
+        result["residual_forces"] = jnp.where(nodes[:, None], model.residual_forces(params, batch), 0)
     need_strain = bool(keys & {"stress", "virial"})
     need_forces = "forces" in keys
 
@@ -122,26 +124,28 @@ def predict(model, params, batch, outputs=("energy", "forces")):
     return {name: result[name] for name in outputs}
 
 
+def graph_value(value, batch):
+    """Broadcast global statistics or select a per-domain statistic per graph."""
+    x = jnp.asarray(value, dtype=batch["positions"].dtype)
+    if x.ndim == 0:
+        return jnp.broadcast_to(x, batch["graph_mask"].shape)
+    return x[batch["_domain"].reshape(-1)]
+
+
 def _calibrate(values, batch, calibration, inverse):
     image = batch["_image_index"]
     graphs = batch["graph_mask"]
     nodes = node_mask(batch)
-    domain = batch.get("_domain", jnp.zeros_like(batch["n_atoms"])).reshape(-1)
-
-    def graph_value(value):
-        x = jnp.asarray(value, dtype=batch["positions"].dtype)
-        return jnp.broadcast_to(x, graphs.shape) if x.ndim == 0 else x[domain]
-
-    scale = graph_value(calibration.scale)
+    scale = graph_value(calibration.scale, batch)
     if "energy" in values or "atomic_energy" in values:
-        shift = graph_value(calibration.shift)
+        shift = graph_value(calibration.shift, batch)
         atomic_shift = shift[image]
         energy_shift = shift * batch["n_atoms"]
         references = getattr(calibration, "atomic_energies", None)
         if references is not None:
             table = jnp.asarray(references, dtype=scale.dtype)
             z = batch["atomic_numbers"]
-            ref = table[z] if table.ndim == 1 else table[domain[image], z]
+            ref = table[z] if table.ndim == 1 else table[batch["_domain"][image], z]
             ref = jnp.where(nodes, ref, 0)
             atomic_shift = atomic_shift + ref
             energy_shift = energy_shift + jax.ops.segment_sum(ref, image, num_segments=len(graphs))
@@ -152,8 +156,8 @@ def _calibrate(values, batch, calibration, inverse):
             valid, factor, offset = graphs, scale, energy_shift
         elif key == "atomic_energy":
             valid, factor, offset = nodes, scale[image], atomic_shift
-        elif key == "forces":
-            valid, factor = nodes[:, None], scale[image, None]
+        elif key in ("forces", "residual_forces"):
+            valid, factor = nodes[:, None], scale[image, None] if key == "forces" else 1.
         elif key in ("stress", "virial"):
             valid, factor = graphs[:, None], scale[:, None]
         elif key == "energy_hessian":
