@@ -6,7 +6,7 @@ import torch
 from curator.data import properties as p
 from curator.data.collate_atoms_data import collate_atoms_data
 from curator.data.padding import PaddedCollate, micro_pad, physical_batch
-from curator.layer import GradientOutput, PairwiseDistance
+from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
 from curator.model.base import NeuralNetworkPotential
 from curator.model.painn import Painn
 
@@ -115,3 +115,20 @@ def test_padded_painn_energy_force_and_parameter_gradient_parity(use_positions, 
 
     for actual, expected in zip(evaluate(padded), evaluate(batch), strict=True):
         torch.testing.assert_close(actual, expected, atol=1e-11, rtol=1e-10)
+
+
+@pytest.mark.parametrize("per_atom", [False, True])
+def test_shifted_painn_keeps_padded_outputs_zero_in_physical_units(per_atom):
+    """A graph-level bias must not turn masked predictions back into observations."""
+    torch.manual_seed(171)
+    heads = [dict(key="energy", scale_by=1.7, shift_by=-2.5, atomwise_normalization=per_atom)]
+    model = NeuralNetworkPotential(
+        Painn(num_interactions=1, num_features=8, num_basis=4, cutoff=5.0, heads=heads),
+        [PairwiseDistance()], [GradientOutput(), GlobalRescaleShift(heads=heads)],
+    ).double().eval()
+    batch = collate_atoms_data([_frame(3, True)])
+    padded = micro_pad(batch, buckets=[dict(graphs=4, atoms=8, edges=16)])
+    baseline, actual = model(batch), model(padded)
+    for key, mask in [(p.energy, "graph_mask"), (p.forces, "node_mask")]:
+        torch.testing.assert_close(actual[key][padded[mask]], baseline[key])
+        assert torch.count_nonzero(actual[key][~padded[mask]]) == 0
