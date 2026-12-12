@@ -1,228 +1,204 @@
-/* Curator single-rank TorchScript pair style.
-   References: https://github.com/mir-group/pair_nequip and LAMMPS. */
 #include "pair_curator.h"
+#include "pair_curator_torch.h"
+#include "curator_model_manifest.h"
 #include "compute_uncertainty_atom.h"
-
 #include "atom.h"
 #include "comm.h"
-#include "domain.h"
 #include "error.h"
 #include "force.h"
 #include "memory.h"
-#include "neigh_list.h"
-#include "neighbor.h"
 #include "update.h"
 #include "utils.h"
-#include <torch/cuda.h>
-#include <cmath>
-#include <cstdlib>
+#ifdef CURATOR_HAS_MLIAP
+#include "pair_mliap.h"
+#ifdef CURATOR_HAS_KOKKOS
+#include "pair_mliap_kokkos.h"
+#endif
+#endif
+#ifdef CURATOR_NATIVE_CUDA
+#include "pair_curator_desc_kokkos.h"
+#endif
 #include <cstring>
-
+#include <cmath>
+#include <stdexcept>
 using namespace LAMMPS_NS;
-
-PairCurator::PairCurator(LAMMPS *lmp) : Pair(lmp)
-{
-  restartinfo = 0;
-  manybody_flag = 1;
-  single_enable = 0;
-  // A ghost has already contributed to its owner. Owner positions alone
-  // cannot reconstruct the periodic part of the virial from the folded forces.
-  no_virial_fdotr_compute = 1;
-  if (!std::getenv("CURATOR_FORCE_CPU") && torch::cuda::is_available()) device = torch::kCUDA;
+namespace {
+std::vector<char *> arguments(std::vector<std::string> &values) {
+  std::vector<char *> result;
+  for (auto &value : values) result.push_back(value.data());
+  return result;
 }
-
-PairCurator::~PairCurator()
-{
-  clear_pair_uncertainty_arrays(this);
-  if (allocated) {
-    memory->destroy(setflag);
-    memory->destroy(cutsq);
-  }
 }
-
-void PairCurator::init_style()
-{
-  if (comm->nprocs != 1)
-    error->all(FLERR, "Curator TorchScript requires one MPI rank");
-  if (!atom->tag_enable) error->all(FLERR, "Curator TorchScript requires atom IDs");
-  if (force->newton_pair) error->all(FLERR, "Raw Curator TorchScript requires newton pair off");
-  if (strcmp(update->unit_style, "metal") != 0)
-    error->all(FLERR, "Curator requires units metal");
-  neighbor->add_request(this, NeighConst::REQ_FULL);
+PairCurator::PairCurator(LAMMPS *lmp, bool kokkos) : Pair(lmp), use_kokkos_(kokkos) {
+  restartinfo = 0; single_enable = 0; manybody_flag = 1; one_coeff = 1;
 }
-
-void PairCurator::settings(int narg, char **arg)
-{
-  uncertainties.clear();
-  if (narg == 0) return;
-  if (strcmp(arg[0], "uncertainty") != 0)
-    error->all(FLERR, "Unknown Curator pair_style keyword {}", arg[0]);
-  if (narg == 1) uncertainties["force_sd"] = 0.0;
-  for (int k = 1; k < narg; ++k) uncertainties[arg[k]] = 0.0;
+PairCurator::~PairCurator() {
+  // Output arrays are borrowed; the Pair base must not release them twice.
+  eatom = nullptr; vatom = nullptr; cvatom = nullptr; cutghost = nullptr;
+  delete executor_;
+  if (allocated) { memory->destroy(setflag); memory->destroy(cutsq); }
 }
-
+void PairCurator::settings(int narg, char **arg) {
+  settings_.clear();
+  for (int i = 0; i < narg; ++i) settings_.emplace_back(arg[i]);
+}
 void PairCurator::coeff(int narg, char **arg)
 {
-  const int n = atom->ntypes;
-  if (narg != n+3 || strcmp(arg[0], "*") || strcmp(arg[1], "*"))
-    error->all(FLERR, "Expected pair_coeff * * file.pt followed by one atomic number per type");
-  if (!allocated) {
-    memory->create(setflag, n+1, n+1, "curator:setflag");
-    memory->create(cutsq, n+1, n+1, "curator:cutsq");
-    allocated = 1;
-  }
-  type_mapper.resize(n+1);
-  for (int i = 1; i <= n; ++i) {
-    int z = utils::inumeric(FLERR, arg[i+2], false, lmp);
-    if (z < 1 || z > 118) error->all(FLERR, "Invalid atomic number {}", z);
-    type_mapper[i] = z;
-    for (int j = i; j <= n; ++j) setflag[i][j] = 1;
-  }
-  torch::jit::ExtraFilesMap metadata{{"cutoff", ""}};
+  if (narg != atom->ntypes + 3 || std::strcmp(arg[0], "*") || std::strcmp(arg[1], "*"))
+    error->all(FLERR, "Expected pair_coeff * * MODEL followed by one element per atom type");
+  if (executor_) error->all(FLERR, "Curator model coefficients may only be set once");
+  if (std::strcmp(update->unit_style, "metal"))
+    error->all(FLERR, "Curator requires units metal");
+
+  const std::string path = arg[2];
+  const std::vector<std::string> elements(arg+3, arg+narg);
+  legacy_ = path.size() < 5 || path.substr(path.size()-5) != ".json";
+  if (legacy_ && force->newton_pair)
+    error->all(FLERR, "Raw Curator TorchScript requires newton pair off and numeric atomic numbers");
+  if (!legacy_ && !force->newton_pair)
+    error->all(FLERR, "Curator model packages require newton pair on");
+
   try {
-    model = torch::jit::load(arg[2], device, metadata);
-    model.eval();
-    cutoff = std::stod(metadata["cutoff"]);
+    if (legacy_) {
+      model_.backend = "torchscript";
+      model_.payload = path;
+      model_.species = elements;
+    } else {
+#ifdef CURATOR_NATIVE_CUDA
+      constexpr bool native_cuda = true;
+#else
+      constexpr bool native_cuda = false;
+#endif
+      model_ = curator::read_manifest(path, use_kokkos_, native_cuda);
+      if (model_.species != elements)
+        throw std::runtime_error("LAMMPS type order must match manifest species exactly");
+      if (!settings_.empty())
+        throw std::runtime_error("Curator model packages declare uncertainty in model.json");
+    }
+    if (comm->nprocs > 1 && (!model_.mpi || model_.backend == "torchscript"))
+      throw std::runtime_error("This Curator deployment supports one MPI rank");
+    create_executor();
   } catch (const std::exception &e) {
-    error->all(FLERR, "Cannot load Curator TorchScript model and cutoff: {}", e.what());
+    error->all(FLERR, "Could not load Curator deployment: {}", e.what());
   }
-  if (!std::isfinite(cutoff) || cutoff <= 0.0)
-    error->all(FLERR, "Invalid Curator model cutoff");
-  for (const auto &p : model.parameters()) {
-    if (p.is_floating_point()) {
-      precision = p.scalar_type();
-      break;
-    }
-  }
-  if (precision != torch::kFloat32 && precision != torch::kFloat64)
-    error->all(FLERR, "Curator TorchScript requires FP32 or FP64 parameters");
-  if (comm->me == 0) utils::logmesg(lmp, "Curator TorchScript on {} (cutoff {})\n", device.str(), cutoff);
+  if (comm->me == 0)
+    utils::logmesg(lmp, "Curator selected backend: {}{}\n", model_.backend,
+                   model_.fallback ? " (packaged reference fallback)" : "");
+
+  memory->create(setflag, atom->ntypes + 1, atom->ntypes + 1, "curator:setflag");
+  memory->create(cutsq, atom->ntypes + 1, atom->ntypes + 1, "curator:cutsq");
+  allocated = 1;
+  for (int i = 1; i <= atom->ntypes; ++i)
+    for (int j = i; j <= atom->ntypes; ++j) setflag[i][j] = executor_->setflag[i][j];
+  copy_contract();
 }
 
-c10::Dict<std::string, torch::Tensor> PairCurator::graph()
+void PairCurator::create_executor()
 {
-  const int n = atom->nlocal;
-  if (list->inum != n) error->all(FLERR, "Curator requires a full neighbor list for all local atoms");
-  std::unordered_map<tagint, int> owners;
-  owners.reserve(n);
-  auto numbers = torch::empty({n}, torch::kInt64);
-  auto z = numbers.accessor<int64_t, 1>();
-  int64_t capacity = 0;
-  for (int i = 0; i < n; ++i) {
-    if (atom->tag[i] <= 0 || !owners.emplace(atom->tag[i], i).second)
-      error->all(FLERR, "Curator requires unique positive owned atom IDs");
-    z[i] = type_mapper[atom->type[i]];
-    capacity += list->numneigh[i];
-  }
-  auto indices = torch::empty({capacity, 2}, torch::kInt64);
-  auto vectors = torch::empty({capacity, 3}, torch::kFloat64);
-  auto edge = indices.accessor<int64_t, 2>();
-  auto diff = vectors.accessor<double, 2>();
-  int64_t count = 0;
-  for (int ii = 0; ii < list->inum; ++ii) {
-    const int i = list->ilist[ii];
-    for (int jj = 0; jj < list->numneigh[i]; ++jj) {
-      const int j = list->firstneigh[i][jj] & NEIGHMASK;
-      double rsq = 0.0;
-      for (int k = 0; k < 3; ++k) {
-        double dx = atom->x[j][k] - atom->x[i][k];
-        diff[count][k] = dx;
-        rsq += dx*dx;
+  std::vector<std::string> coefficients = {"*", "*"};
+  if (model_.backend == "torchscript") {
+    executor_ = new PairCuratorTorch(lmp);
+    for (const auto &keys : {model_.scalar_uncertainty, model_.per_atom_uncertainty})
+      for (const auto &key : keys) {
+        if (settings_.empty()) settings_.push_back("uncertainty");
+        settings_.push_back(key);
       }
-      // Keep nonzero self-images in small periodic boxes.
-      if (rsq >= cutoff*cutoff || rsq <= 1e-20) continue;
-      auto owner = owners.find(atom->tag[j]);
-      if (owner == owners.end()) error->all(FLERR, "Missing local owner for Curator periodic image");
-      edge[count][0] = i;
-      edge[count][1] = owner->second;
-      ++count;
-    }
-  }
-  const auto *h = domain->h;
-  auto cell = torch::tensor({h[0], 0., 0., h[5], h[1], 0., h[4], h[3], h[2]}, torch::kFloat64);
-  auto ids = torch::TensorOptions().dtype(torch::kInt64).device(device);
-  c10::Dict<std::string, torch::Tensor> input;
-  input.insert("n_atoms", torch::full({1}, n, ids));
-  input.insert("_n_pairs", torch::full({1}, count, ids));
-  input.insert("_edge_index", indices.narrow(0, 0, count).to(device));
-  input.insert("_edge_difference", vectors.narrow(0, 0, count).to(device, precision));
-  input.insert("_image_index", torch::zeros({n}, ids));
-  input.insert("atomic_numbers", numbers.to(device));
-  input.insert("cell", cell.view({1, 3, 3}).to(device, precision));
-  return input;
+    coefficients.push_back(model_.payload);
+    for (const auto &s : model_.species)
+      coefficients.push_back(legacy_ ? s : std::to_string(curator::atomic_number(s)));
+  } else if (model_.backend == "mliap") {
+#ifdef CURATOR_HAS_MLIAP
+    if (comm->nprocs > 1 && !use_kokkos_)
+      throw std::runtime_error("Distributed Curator ML-IAP requires Kokkos halo exchange");
+#ifdef CURATOR_HAS_KOKKOS
+    if (use_kokkos_) executor_ = new PairMLIAPKokkos<LMPDeviceType>(lmp);
+    else
+#endif
+      executor_ = new PairMLIAP(lmp);
+    settings_ = {"unified", model_.payload, "0"};
+    coefficients.insert(coefficients.end(), model_.species.begin(), model_.species.end());
+#else
+    throw std::runtime_error("Curator ML-IAP requires a build with ML-IAP Python support");
+#endif
+  } else if (model_.backend == "native_cuda") {
+#ifdef CURATOR_NATIVE_CUDA
+    executor_ = new PairCuratorDescKokkos<LMPDeviceType>(lmp);
+    coefficients.push_back(model_.payload);
+    coefficients.insert(coefficients.end(), model_.species.begin(), model_.species.end());
+#else
+    throw std::runtime_error("Curator native CUDA requires a Kokkos CUDA build");
+#endif
+  } else throw std::runtime_error("Unsupported Curator executor");
+
+  auto options = arguments(settings_);
+  executor_->settings(options.size(), options.data());
+  auto values = arguments(coefficients);
+  executor_->coeff(values.size(), values.data());
+#ifdef CURATOR_NATIVE_CUDA
+  if (auto *native = dynamic_cast<PairCuratorDescKokkos<LMPDeviceType> *>(executor_))
+    native->validate_payload(model_.model_species, model_.parameter_sha256);
+#endif
 }
 
-void PairCurator::compute(int eflag, int vflag)
+
+void PairCurator::copy_contract() {
+  kokkosable = executor_->kokkosable; execution_space = executor_->execution_space;
+  datamask_read = executor_->datamask_read; datamask_modify = executor_->datamask_modify;
+  no_virial_fdotr_compute = executor_->no_virial_fdotr_compute;
+  reverse_comm_device = executor_->reverse_comm_device;
+  fuse_force_clear_flag = executor_->fuse_force_clear_flag;
+  atomic_energy_enable = executor_->atomic_energy_enable;
+  centroidstressflag = executor_->centroidstressflag;
+  ghostneigh = executor_->ghostneigh; cutghost = executor_->cutghost;
+  comm_forward = executor_->comm_forward; comm_reverse = executor_->comm_reverse;
+}
+void PairCurator::init_style() {
+  if (!executor_) error->all(FLERR, "Curator model has not been loaded");
+  if (static_cast<bool>(force->newton_pair) == legacy_)
+    error->all(FLERR, "Incompatible newton setting for Curator deployment");
+  executor_->init(); copy_contract();
+}
+double PairCurator::init_one(int i, int j)
 {
-  ev_init(eflag, vflag);
-  if (vflag_atom || cvflag_atom)
-    error->all(FLERR, "Curator TorchScript does not supply per-atom virials");
-  clear_pair_uncertainty_arrays(this);
-  const int n = atom->nlocal;
-  if (!n) return;
-  const auto output = model.forward({graph()}).toGenericDict();
-  auto read = [&](const std::string &key) {
-    auto it = output.find(key);
-    if (it == output.end() || !it->value().isTensor())
-      error->all(FLERR, "Missing Curator output '{}'. Re-export the model for LAMMPS", key);
-    return it->value().toTensor().detach().to(torch::kCPU, torch::kFloat64).contiguous();
-  };
-  const auto forces = read("forces");
-  if (forces.dim() != 2 || forces.size(0) != n || forces.size(1) != 3)
-    error->all(FLERR, "Curator forces must have shape (nlocal, 3)");
-  if (eflag_global) {
-    const auto energy = read("energy");
-    if (energy.numel() != 1) error->all(FLERR, "Curator energy must be a scalar");
-    eng_vdwl += energy.item<double>();
-  }
-  if (eflag_atom) {
-    const auto values = read("atomic_energy");
-    if (values.numel() != n) error->all(FLERR, "Expected one Curator energy per atom");
-    for (int i = 0; i < n; ++i) eatom[i] += values.data_ptr<double>()[i];
-  }
-  if (vflag_global) {
-    const auto values = read("virial");
-    if (values.numel() != 6 || values.size(-1) != 6)
-      error->all(FLERR, "Curator requires a six-component global virial");
-    // ASE [xx yy zz yz xz xy] -> LAMMPS [xx yy zz xy xz yz].
-    constexpr int order[] = {0, 1, 2, 5, 4, 3};
-    for (int k = 0; k < 6; ++k) virial[k] += values.data_ptr<double>()[order[k]];
-  }
-  for (auto &entry : uncertainties) {
-    const auto values = read(entry.first);
-    if (values.numel() == 1) entry.second = values.item<double>();
-    else if (values.numel() == n)
-      set_pair_uncertainty_array(this, entry.first, values.data_ptr<double>(), n);
-    else error->all(FLERR, "Curator uncertainty {} must be scalar or per atom", entry.first);
-  }
-  auto f = forces.accessor<double, 2>();
-  for (int i = 0; i < n; ++i)
-    for (int k = 0; k < 3; ++k) atom->f[i][k] += f[i][k];
+  const auto cutoff = executor_->init_one(i, j);
+  if (!legacy_ && std::abs(cutoff - model_.cutoff) > 1e-6 * model_.cutoff)
+    error->all(FLERR, "Curator payload cutoff does not match the manifest");
+  return cutoff;
 }
-
-double PairCurator::get_uncertainty(const std::string &name) const {
-  int nvalues = 0;
-  if (get_pair_uncertainty_array_ptr(const_cast<PairCurator *>(this), name, nvalues) != nullptr) {
-    std::string error_msg =
-      "Uncertainty '" + name + "' is per-atom; use compute uncertainty/atom instead.";
-    error->all(FLERR, error_msg.c_str());
-  }
-  auto it = uncertainties.find(name);
-  if (it != uncertainties.end()) {
-    return it->second;
-  } else {
-    std::string error_msg = "Uncertainty '" + name + "' not found in PairCurator.";
-    error->all(FLERR, error_msg.c_str());
-    return 0.0; // This line will not be reached due to error->all()
-  }
+void PairCurator::compute(int eflag, int vflag) {
+  if (!model_.production_md && update->nsteps > 0)
+    error->all(FLERR, "Diagnostic Curator package only supports run 0");
+  if (!legacy_ && (vflag & (VIRIAL_PAIR | VIRIAL_FDOTR)) && !model_.outputs.count("virial"))
+    error->all(FLERR, "Curator package does not declare a global virial");
+  if (!legacy_ && (eflag & ENERGY_ATOM) && !model_.outputs.count("atomic_energy"))
+    error->all(FLERR, "Curator package does not declare atomic energies");
+  executor_->compute(eflag, vflag);
+  eng_vdwl = executor_->eng_vdwl; eng_coul = executor_->eng_coul;
+  for (int i = 0; i < 6; ++i) virial[i] = executor_->virial[i];
+  eatom = executor_->eatom; vatom = executor_->vatom; cvatom = executor_->cvatom;
+  evflag = executor_->evflag;
+  eflag_either = executor_->eflag_either; eflag_global = executor_->eflag_global; eflag_atom = executor_->eflag_atom;
+  vflag_either = executor_->vflag_either; vflag_global = executor_->vflag_global; vflag_atom = executor_->vflag_atom;
 }
-
-void *PairCurator::extract(const char *name, int &dim)
-{
-  dim = 0;
-  int nvalues = 0;
-  if (get_pair_uncertainty_array_ptr(this, std::string(name), nvalues) != nullptr) return nullptr;
-  auto it = uncertainties.find(std::string(name));
-  if (it == uncertainties.end()) return nullptr;
-  return static_cast<void *>(&it->second);
+void *PairCurator::extract(const char *name, int &dim) {
+  if (!executor_) return nullptr;
+#ifdef CURATOR_HAS_MLIAP
+  if (auto *mliap = dynamic_cast<PairMLIAP *>(executor_)) {
+    void *result = mliap->extract(name, dim);
+    if (result) return result;
+    int columns = 0;
+    if (mliap->extract_peratom(name, columns)) return nullptr;
+    if (!model_.scalar_uncertainty.count(name)) return nullptr;
+    dim = 0; return mliap->ensure_uncertainty_ptr(name);
+  }
+#endif
+  return executor_->extract(name, dim);
 }
+void *PairCurator::extract_peratom(const char *name, int &columns) {
+  if (!executor_) return nullptr;
+  void *result = executor_->extract_peratom(name, columns);
+  if (result) return result;
+  int nvalues = 0; columns = 0;
+  return get_pair_uncertainty_array_ptr(executor_, name, nvalues);
+}
+double PairCurator::memory_usage() { return executor_ ? executor_->memory_usage() : 0.0; }

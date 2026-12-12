@@ -1,0 +1,30 @@
+#ifndef LMP_CURATOR_MODEL_MANIFEST_H
+#define LMP_CURATOR_MODEL_MANIFEST_H
+
+#include <set>
+#include <string>
+#include <vector>
+
+namespace curator {
+
+// Validated package metadata. Reading this never executes a model.
+struct Deployment {
+  std::string backend;
+  std::string payload;
+  std::string parameter_sha256;
+  std::vector<std::string> species;
+  std::vector<std::string> model_species;
+  std::set<std::string> outputs;
+  std::set<std::string> scalar_uncertainty;
+  std::set<std::string> per_atom_uncertainty;
+  double cutoff = 0.0;
+  bool mpi = false;
+  bool production_md = true;
+  bool fallback = false;
+};
+
+int atomic_number(const std::string &symbol);
+Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda);
+
+}  // namespace curator
+#endif

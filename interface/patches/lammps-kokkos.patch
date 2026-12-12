@@ -1,0 +1,400 @@
+--- a/src/KOKKOS/mliap_data_kokkos.h
++++ b/src/KOKKOS/mliap_data_kokkos.h
+@@ -19,6 +19,7 @@
+ #define LMP_MLIAP_DATA_KOKKOS_H
+
+ #include "mliap_data.h"
++#include <cstdint>
+
+ #include "kokkos_type.h"
+ #include "memory_kokkos.h"
+@@ -58,6 +59,11 @@
+   void generate_neighdata(class NeighList *, int = 0, int = 0) override;
+   void grow_neigharrays() override;
+
++  // A borrowed device view. Only one rank can resolve every periodic image
++  // to an owned atom; distributed models keep their normal halo exchange.
++  int *get_single_rank_owner_map();
++  uint64_t get_owner_map_epoch();
++
+   void modified(ExecutionSpace space, unsigned int mask, bool ignore_auto_sync = false);
+
+   void sync(ExecutionSpace space, unsigned int mask, bool ignore_auto_sync = false);
+@@ -86,6 +92,17 @@
+   double *f_device;
+
+  protected:
++  Kokkos::View<int *, DeviceType> curator_single_rank_owner_map;
++  bool curator_owner_map_valid = false;
++  uint64_t curator_owner_map_epoch = 0;
++  bigint curator_owner_map_ncalls = -1;
++  bigint curator_owner_map_lastcall = -1;
++  bigint curator_owner_map_nextsort = -1;
++  int curator_owner_map_nlocal = -1;
++  int curator_owner_map_ntotal = -1;
++  const NeighList *curator_owner_map_list = nullptr;
++  const tagint *curator_owner_map_tags = nullptr;
++
+   class LAMMPS *lmp;
+ };
+
+@@ -133,6 +150,7 @@
+     graddesc(base.k_graddesc.d_view.data()),
+     eflag(base.eflag),
+     vflag(base.vflag),
++    curator_owner(&base),
+     pairmliap(dynamic_cast<PairMLIAPKokkos<LMPDeviceType> *>(base.pairmliap)),
+ #if defined(KOKKOS_ENABLE_CUDA)
+     dev(1)
+@@ -187,10 +205,30 @@
+   double *graddesc;
+   int eflag;
+   int vflag;
++  MLIAPDataKokkos<LMPDeviceType> *curator_owner = nullptr;
+
+   class PairMLIAPKokkos<LMPDeviceType> *pairmliap;    // access to pair tally functions
+
+   int dev;
++
++  int mpi_ranks() { return curator_owner ? curator_owner->mpi_ranks() : 1; }
++  int *get_single_rank_owner_map()
++  {
++    return curator_owner ? curator_owner->get_single_rank_owner_map() : nullptr;
++  }
++  uint64_t get_owner_map_epoch()
++  {
++    return curator_owner ? curator_owner->get_owner_map_epoch() : 0;
++  }
++
++  uintptr_t get_kokkos_cuda_stream() const
++  {
++#if defined(KOKKOS_ENABLE_CUDA)
++    return reinterpret_cast<uintptr_t>(Kokkos::Cuda().cuda_stream());
++#else
++    return 0;
++#endif
++  }
+
+   //forward_exchange writes into ghosts
+   template <typename CommType>
+--- a/src/KOKKOS/mliap_data_kokkos.cpp
++++ b/src/KOKKOS/mliap_data_kokkos.cpp
+@@ -19,14 +19,24 @@
+ #include "mliap_data_kokkos.h"
+
+ #include "atom_kokkos.h"
++#include "atom_masks.h"
++#include "error.h"
++#include "kokkos.h"
+ #include "kokkos_type.h"
++#include "neighbor.h"
+ #include "pair_mliap_kokkos.h"
+-#include "atom_masks.h"
+-#include "kokkos.h"
+-
+-/* ---------------------------------------------------------------------- */
++#include "update.h"
++
++#include <atomic>
+
+ namespace LAMMPS_NS {
++
++namespace {
++// A Python wrapper can outlive a pair/data instance. Do not reuse generation
++// 1 for a new map whose previous borrowed device view has already been freed.
++std::atomic<uint64_t> curator_owner_mapping_generation{0};
++}
++
+ template<class DeviceType>
+ MLIAPDataKokkos<DeviceType>::MLIAPDataKokkos(LAMMPS *lmp_in, int gradgradflag_in, int *map_in,
+     class MLIAPModel* model_in,
+@@ -52,6 +62,7 @@
+   memoryKK->destroy_kokkos(k_gamma,gamma);
+   memoryKK->destroy_kokkos(k_iatoms,iatoms);
+   memoryKK->destroy_kokkos(k_ielems,ielems);
++  memoryKK->destroy_kokkos(k_ij);
+   memoryKK->destroy_kokkos(k_numneighs,numneighs);
+   memoryKK->destroy_kokkos(k_jatoms,jatoms);
+   memoryKK->destroy_kokkos(k_pair_i,pair_i);
+@@ -59,6 +70,68 @@
+   memoryKK->destroy_kokkos(k_elems,elems);
+   memoryKK->destroy_kokkos(k_rij,rij);
+   memoryKK->destroy_kokkos(k_graddesc,graddesc);
++}
++
++/* ---------------------------------------------------------------------- */
++
++template<class DeviceType>
++int *MLIAPDataKokkos<DeviceType>::get_single_rank_owner_map()
++{
++  if (mpi_ranks() != 1 || !atom->tag_enable || ntotal == 0) return nullptr;
++  if (curator_owner_map_valid) return curator_single_rank_owner_map.data();
++
++  // Build from owned tags, rather than LAMMPS' optional atom map, which need
++  // not exist for atomic systems. Sparse and nonconsecutive IDs are valid.
++  atomKK->sync(execution_space, TAG_MASK);
++  const auto tags = atomKK->k_tag.template view<DeviceType>();
++  Kokkos::UnorderedMap<tagint,int,DeviceType> owners(2u * nlocal + 1u);
++  int invalid = 0;
++  Kokkos::parallel_reduce(
++      Kokkos::RangePolicy<DeviceType>(0,nlocal),
++      KOKKOS_LAMBDA (int i, int &errors) {
++        const auto inserted = owners.insert(tags(i), i);
++        if (tags(i) <= 0 || inserted.failed() || inserted.existing()) ++errors;
++      }, invalid);
++  if (invalid)
++    error->all(FLERR,"Curator owner mapping requires unique positive owned atom IDs");
++
++  if (curator_single_rank_owner_map.extent(0) != static_cast<size_t>(ntotal))
++    curator_single_rank_owner_map =
++        Kokkos::View<int *, DeviceType>("mliap:single_rank_owner_map", ntotal);
++  const auto owner_map = curator_single_rank_owner_map;
++  const int owned = nlocal;
++  Kokkos::parallel_reduce(
++      Kokkos::RangePolicy<DeviceType>(0,ntotal),
++      KOKKOS_LAMBDA (int i, int &errors) {
++        const auto entry = owners.find(tags(i));
++        if (!owners.valid_at(entry)) {
++          owner_map(i) = -1;
++          ++errors;
++        } else {
++          const int owner = owners.value_at(entry);
++          owner_map(i) = owner;
++          if (owner < 0 || owner >= owned || (i < owned && owner != i)) ++errors;
++        }
++      }, invalid);
++  if (invalid)
++    error->all(FLERR,"Curator could not map a periodic ghost atom to its owned atom");
++
++  curator_owner_map_valid = true;
++  curator_owner_map_epoch = ++curator_owner_mapping_generation;
++  curator_owner_map_ncalls = neighbor->ncalls;
++  curator_owner_map_lastcall = neighbor->lastcall;
++  curator_owner_map_nextsort = atom->nextsort;
++  curator_owner_map_nlocal = nlocal;
++  curator_owner_map_ntotal = ntotal;
++  curator_owner_map_list = list;
++  curator_owner_map_tags = tags.data();
++  return curator_single_rank_owner_map.data();
++}
++
++template<class DeviceType>
++uint64_t MLIAPDataKokkos<DeviceType>::get_owner_map_epoch()
++{
++  return get_single_rank_owner_map() ? curator_owner_map_epoch : 0;
+ }
+
+ /* ---------------------------------------------------------------------- */
+@@ -83,6 +156,17 @@
+   int nall = atom->nlocal + atom->nghost;
+   nlocal = atom->nlocal;
+   ntotal = nall;
++  // Rebuild/setup and atom sorting can preserve every array shape while
++  // changing the meaning of its indices. Setup also handles repeated run 0,
++  // where Neighbor::init can reset ncalls to the same previous value.
++  if (update->setupflag || neighbor->ago == 0 ||
++      curator_owner_map_ncalls != neighbor->ncalls ||
++      curator_owner_map_lastcall != neighbor->lastcall ||
++      curator_owner_map_nextsort != atom->nextsort ||
++      curator_owner_map_nlocal != nlocal || curator_owner_map_ntotal != ntotal ||
++      curator_owner_map_list != list ||
++      curator_owner_map_tags != atomKK->k_tag.template view<DeviceType>().data())
++    curator_owner_map_valid = false;
+   if (gradgradflag > -1){
+     auto d_gradforce = k_gradforce.template view<DeviceType>();
+     Kokkos::deep_copy(d_gradforce, 0.);
+@@ -183,7 +267,7 @@
+     d_ielems[ii] = ielem;
+   });
+
+-  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,nmax), KOKKOS_LAMBDA (int i)  {
++  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,nall), KOKKOS_LAMBDA (int i)  {
+     const int itype = type(i);
+     d_elems(i) = map(itype);
+   });
+--- a/src/KOKKOS/pair_mliap_kokkos.cpp
++++ b/src/KOKKOS/pair_mliap_kokkos.cpp
+@@ -30,6 +30,7 @@
+ #include "neigh_request.h"
+ #include "lammps.h"
+ #include "kokkos.h"
++#include "comm_kokkos.h"
+ #include "pointers.h"
+
+ using namespace LAMMPS_NS;
+@@ -97,9 +98,9 @@
+   }
+
+   if (vflag_atom) {
+-    if ((int)k_vatom.h_view.extent(0) < maxeatom) {
++    if ((int)k_vatom.h_view.extent(0) < maxvatom) {
+       memoryKK->destroy_kokkos(k_vatom,vatom);
+-      memoryKK->create_kokkos(k_vatom,vatom,maxeatom,6,"pair:eatom");
++      memoryKK->create_kokkos(k_vatom,vatom,maxvatom,6,"pair:vatom");
+     } else {
+       Kokkos::deep_copy(k_vatom.template view<DeviceType>(),0);
+       k_vatom.modify<DeviceType>();
+@@ -108,6 +109,7 @@
+   }
+
+   data->generate_neighdata(list, eflag, vflag);
++  data->energy = 0.0;
+
+   // compute descriptors, if needed
+   if (model->nonlinearflag || eflag)  {
+@@ -355,11 +357,31 @@
+   copy_from = copy_from_;
+   comm_forward = vec_len=vl;
+
+-  Kokkos::parallel_for((atom->nlocal+atom->nghost)*vl, KOKKOS_LAMBDA (int i) {
+-    copy_to_[i] = copy_from_[i];
+-  });
+-  //call comm
+-  comm->forward_comm(this);
++  auto *comm_kk = dynamic_cast<CommKokkos *>(comm);
++  const bool host_comm = execution_space == Host || !comm_kk ||
++      comm_kk->forward_pair_comm_classic;
++  const size_t count = static_cast<size_t>(atom->nlocal + atom->nghost) * vl;
++  const size_t owned = static_cast<size_t>(atom->nlocal) * vl;
++  using DeviceView = Kokkos::View<CommType *, DeviceType,
++      Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
++  if (host_comm) {
++    // Classic CommBrick callbacks dereference their feature pointers on the
++    // host. Keep their whole exchange on a host view, including self swaps,
++    // then publish the completed owned/ghost features back to the device.
++    Kokkos::View<CommType *, Kokkos::HostSpace> staged("mliap:forward_host", count);
++    auto staged_owned = Kokkos::subview(staged, std::make_pair(size_t(0), owned));
++    Kokkos::deep_copy(staged_owned, DeviceView(copy_from_, owned));
++    copy_to = staged.data();
++    comm->forward_comm(this);
++    Kokkos::deep_copy(DeviceView(copy_to_, count), staged);
++    copy_to = copy_to_;
++  } else {
++    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0, count), KOKKOS_LAMBDA (size_t i) {
++      copy_to_[i] = i < owned ? copy_from_[i] : CommType(0);
++    });
++    comm->forward_comm(this);
++    DeviceType().fence("mliap:forward_features_ready");
++  }
+
+   return 0;
+ }
+@@ -381,17 +403,31 @@
+   copy_from = copy_from_;
+   comm_reverse = vec_len = vl;
+
+-  Kokkos::parallel_for((atom->nlocal+atom->nghost)*vl, KOKKOS_LAMBDA (int i) {
+-    copy_to_[i] = copy_from_[i]; // Copy inputs
+-  });
+-
+-  comm->reverse_comm(this);
+-
+-  Kokkos::parallel_for(
+-    Kokkos::RangePolicy<>( (atom->nlocal)*vl,(atom->nlocal + atom->nghost)*vl),
+-    KOKKOS_LAMBDA (int i) {
+-    copy_to_[i] = 0; //Zero out ghosts
+-  });
++  auto *comm_kk = dynamic_cast<CommKokkos *>(comm);
++  const bool host_comm = execution_space == Host || !comm_kk ||
++      !reverse_comm_device || comm_kk->reverse_pair_comm_classic;
++  const size_t count = static_cast<size_t>(atom->nlocal + atom->nghost) * vl;
++  const size_t owned = static_cast<size_t>(atom->nlocal) * vl;
++  using DeviceView = Kokkos::View<CommType *, DeviceType,
++      Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
++  if (host_comm) {
++    Kokkos::View<CommType *, Kokkos::HostSpace> staged("mliap:reverse_host", count);
++    Kokkos::deep_copy(staged, DeviceView(copy_from_, count));
++    copy_to = staged.data();
++    comm->reverse_comm(this);
++    for (size_t i = owned; i < count; ++i) staged(i) = CommType(0);
++    Kokkos::deep_copy(DeviceView(copy_to_, count), staged);
++    copy_to = copy_to_;
++  } else {
++    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0, count), KOKKOS_LAMBDA (size_t i) {
++      copy_to_[i] = copy_from_[i];
++    });
++    comm->reverse_comm(this);
++    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(owned, count), KOKKOS_LAMBDA (size_t i) {
++      copy_to_[i] = CommType(0);
++    });
++    DeviceType().fence("mliap:reverse_features_ready");
++  }
+
+   return 0;
+ }
+@@ -440,11 +476,6 @@
+ int PairMLIAPKokkos<DeviceType>::pack_forward_comm(int nv, int* idx_v, double *fill,
+                                                    int int2, int *intp)
+ {
+-  static bool first=true;
+-  if (first) {
+-    error->warning(FLERR,"PackForwardComm has only been tested on Kokkos devices");
+-    first=false;
+-  }
+   switch( comm_type ) {
+     case COMM_TYPE::FLOAT:
+       return pack_forward_comm(nv,idx_v,fill,int2,intp,std::get<float*>(copy_to));
+--- a/src/comm_brick.cpp
++++ b/src/comm_brick.cpp
+@@ -1000,6 +1000,13 @@
+   if (size) nsize = size;
+   else nsize = pair->comm_forward;
+
++  // ML-IAP feature widths can be set after init()/borders(), particularly
++  // when the public pair dispatches to an internal executor. Reserve using
++  // the current width before any pack callback writes into these buffers.
++  maxforward = MAX(maxforward,nsize);
++  if (nsize*smax > maxsend) grow_send(nsize*smax,0);
++  if (nsize*rmax > maxrecv) grow_recv(nsize*rmax);
++
+   for (iswap = 0; iswap < nswap; iswap++) {
+
+     // pack buffer
+@@ -1041,6 +1048,12 @@
+
+   if (size) nsize = size;
+   else nsize = MAX(pair->comm_reverse,pair->comm_reverse_off);
++
++  // Reverse swaps send ghost rows and receive owned rows, so the buffer
++  // bounds use rmax/smax in the opposite order to forward communication.
++  maxreverse = MAX(maxreverse,nsize);
++  if (nsize*rmax > maxsend) grow_send(nsize*rmax,0);
++  if (nsize*smax > maxrecv) grow_recv(nsize*smax);
+
+   for (iswap = nswap-1; iswap >= 0; iswap--) {
+
+--- a/src/KOKKOS/comm_kokkos.cpp
++++ b/src/KOKKOS/comm_kokkos.cpp
+@@ -689,19 +689,20 @@
+     // exchange with another proc
+     // if self, set recv buffer to send buffer
+
+-    double* buf_send_pair;
+-    double* buf_recv_pair;
+-    if (lmp->kokkos->gpu_aware_flag) {
+-      buf_send_pair = k_buf_send_pair.view<DeviceType>().data();
+-      buf_recv_pair = k_buf_recv_pair.view<DeviceType>().data();
+-    } else {
+-      k_buf_send_pair.modify<DeviceType>();
+-      k_buf_send_pair.sync<LMPHostType>();
+-      buf_send_pair = k_buf_send_pair.h_view.data();
+-      buf_recv_pair = k_buf_recv_pair.h_view.data();
+-    }
+-
+     if (sendproc[iswap] != me) {
++      // Periodic self swaps consume the device buffer directly. Only stage
++      // for an actual MPI transfer when that MPI cannot access device memory.
++      double* buf_send_pair;
++      double* buf_recv_pair;
++      if (lmp->kokkos->gpu_aware_flag) {
++        buf_send_pair = k_buf_send_pair.view<DeviceType>().data();
++        buf_recv_pair = k_buf_recv_pair.view<DeviceType>().data();
++      } else {
++        k_buf_send_pair.modify<DeviceType>();
++        k_buf_send_pair.sync<LMPHostType>();
++        buf_send_pair = k_buf_send_pair.h_view.data();
++        buf_recv_pair = k_buf_recv_pair.h_view.data();
++      }
+       if (sendnum[iswap])
+         MPI_Irecv(buf_recv_pair,nsize*sendnum[iswap],MPI_DOUBLE,sendproc[iswap],0,world,&request);
+       if (recvnum[iswap])

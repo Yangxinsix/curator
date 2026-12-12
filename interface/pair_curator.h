@@ -1,39 +1,35 @@
-/* Curator single-rank TorchScript pair style.
-   References: https://github.com/mir-group/pair_nequip and LAMMPS. */
 #ifdef PAIR_CLASS
-PairStyle(curator,PairCurator)
+PairStyle(curator,PairCurator);
 #else
 #ifndef LMP_PAIR_CURATOR_H
 #define LMP_PAIR_CURATOR_H
-
 #include "pair.h"
-#include <torch/script.h>
 #include <string>
-#include <unordered_map>
 #include <vector>
-
+#include "curator_model_manifest.h"
 namespace LAMMPS_NS {
-
+// Executors retain their neighbor requests and optimized kernels.
 class PairCurator : public Pair {
  public:
-  explicit PairCurator(class LAMMPS *);
+  explicit PairCurator(class LAMMPS *, bool = false);
   ~PairCurator() override;
-  void compute(int, int) override;
   void settings(int, char **) override;
   void coeff(int, char **) override;
-  double init_one(int, int) override { return cutoff; }
   void init_style() override;
+  double init_one(int, int) override;
+  void compute(int, int) override;
   void *extract(const char *, int &) override;
-  double get_uncertainty(const std::string &) const;
-
+  void *extract_peratom(const char *, int &) override;
+  double memory_usage() override;
+  Pair *executor() const { return executor_; }
  private:
-  double cutoff = 0.0;
-  torch::jit::Module model;
-  torch::Device device = torch::kCPU;
-  c10::ScalarType precision = torch::kFloat32;
-  std::vector<int> type_mapper;
-  std::unordered_map<std::string, double> uncertainties;
-  c10::Dict<std::string, torch::Tensor> graph();
+  Pair *executor_ = nullptr;
+  bool use_kokkos_ = false;
+  bool legacy_ = false;
+  curator::Deployment model_;
+  std::vector<std::string> settings_;
+  void create_executor();
+  void copy_contract();
 };
 }
 #endif

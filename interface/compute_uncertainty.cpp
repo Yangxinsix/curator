@@ -2,8 +2,11 @@
 #include "atom.h"
 #include "error.h"
 #include "force.h"
+#include "pair.h"
 #include "modify.h"
+#ifdef CURATOR_HAS_MLIAP
 #include "pair_mliap.h"
+#endif
 #include "update.h"
 #include <cstring>
 #include <cstdlib>
@@ -48,11 +51,13 @@ void ComputeUncertainty::init() {
     );
   }
 
+#ifdef CURATOR_HAS_MLIAP
   PairMLIAP *pair_mliap = dynamic_cast<PairMLIAP *>(pair_ptr);
   if (pair_mliap != NULL) {
     uncertainty_ptr = pair_mliap->ensure_uncertainty_ptr(uncertainty_name);
     return;
   }
+#endif
 
   error->all(
     FLERR,

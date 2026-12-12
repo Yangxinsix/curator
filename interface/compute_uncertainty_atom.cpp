@@ -5,7 +5,10 @@
 #include "force.h"
 #include "memory.h"
 #include "pair_curator.h"
+#include "pair_curator_torch.h"
+#ifdef CURATOR_HAS_MLIAP
 #include "pair_mliap.h"
+#endif
 #include "update.h"
 
 #include <cstdlib>
@@ -85,8 +88,12 @@ void ComputeUncertaintyAtom::init()
   if (pair_ptr == nullptr)
     error->all(FLERR, "Compute uncertainty/atom requires a pair style to be defined");
 
-  if (dynamic_cast<PairMLIAP *>(pair_ptr) == nullptr &&
-      dynamic_cast<PairCurator *>(pair_ptr) == nullptr) {
+  bool supported = dynamic_cast<PairCurator *>(pair_ptr) != nullptr ||
+      dynamic_cast<PairCuratorTorch *>(pair_ptr) != nullptr;
+#ifdef CURATOR_HAS_MLIAP
+  supported = supported || dynamic_cast<PairMLIAP *>(pair_ptr) != nullptr;
+#endif
+  if (!supported) {
     error->all(
       FLERR,
       "Compute uncertainty/atom currently requires pair_style mliap or curator with the CURATOR bridge"

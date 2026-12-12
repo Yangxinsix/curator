@@ -24,6 +24,7 @@ class MLIAPData : protected Pointers {
   MLIAPData(class LAMMPS *, int, int *, class MLIAPModel *, class MLIAPDescriptor *,
             class PairMLIAP * = nullptr);
   ~MLIAPData() override;
+  int mpi_ranks() const;
 
   void init();
   virtual void generate_neighdata(class NeighList *, int = 0, int = 0);

@@ -18,6 +18,7 @@
 #include "mliap_data.h"
 
 #include "atom.h"
+#include "comm.h"
 #include "error.h"
 #include "memory.h"
 #include "mliap_descriptor.h"
@@ -314,3 +315,5 @@ double MLIAPData::memory_usage()
 
   return bytes;
 }
+
+int MLIAPData::mpi_ranks() const { return comm->nprocs; }
