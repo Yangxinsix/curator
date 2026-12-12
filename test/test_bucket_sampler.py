@@ -129,3 +129,43 @@ def test_replay_after_prefetch_and_checkpoint_validation():
 def test_invalid_options_rejected_before_iteration(kwargs):
     with pytest.raises(ValueError):
         BucketBatchSampler([2], 2, **kwargs)
+
+
+def _gloo_replay(rank, rendezvous):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=rendezvous, timeout=timedelta(seconds=45),
+    )
+    try:
+        samples = ReplicaAwareDataset([_sample(i) for i in range(9)])
+        options = dict(n_atoms=list(range(1, 10)), batch_size=2)
+        sampler = BucketBatchSampler(**options, seed=3407)
+        loader = DataLoader(samples, batch_sampler=sampler, collate_fn=collate_atoms_data)
+        reference = list(loader)
+        assert len(reference) == 3
+        sampler.mark_consumed()
+        state = [sampler.state_dict() if rank == 0 else None]
+        dist.broadcast_object_list(state, src=0)
+        resumed = BucketBatchSampler(**options)
+        resumed.load_state_dict(state[0])
+        replay = DataLoader(samples, batch_sampler=resumed, collate_fn=collate_atoms_data)
+        seen = torch.zeros(len(samples), dtype=torch.long)
+        for expected, actual in zip(reference, [reference[0], *replay], strict=True):
+            torch.testing.assert_close(expected[p.energy], actual[p.energy])
+            assert torch.equal(expected["graph_mask"], actual["graph_mask"])
+            ids = actual[p.energy][actual["graph_mask"]].long()
+            seen.index_add_(0, ids, torch.ones_like(ids))
+        dist.all_reduce(seen)
+        assert seen.tolist() == [1] * len(samples)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires CPU Gloo support",
+)
+def test_two_rank_gloo_replay_and_coverage(tmp_path):
+    torch.multiprocessing.spawn(_gloo_replay, args=((tmp_path / "store").as_uri(),), nprocs=2)
