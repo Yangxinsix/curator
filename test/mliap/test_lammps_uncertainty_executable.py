@@ -12,6 +12,7 @@ from curator.data import AseDataReader
 from curator.model import EnsembleModel
 from curator.simulate.lammps_package import export_lammps_package, read_manifest
 from test_lammps_executable import EXECUTABLE, cpu, model, pytestmark  # noqa: F401
+from test_ensemble_ghosts import make_ensemble
 
 SCALARS = ("energy_min", "energy_max", "energy_var", "energy_sd", "force_var", "force_sd")
 PER_ATOM = ("atomic_energy_sd", "force_sd_per_atom")
@@ -24,6 +25,10 @@ def exported(model, tmp_path):
     with torch.no_grad():
         other.representation.atom_embedding.weight.mul_(1.4)
     ensemble = EnsembleModel([model, other], per_atom_uncertainty=True)
+    return _export(ensemble, tmp_path)
+
+
+def _export(ensemble, tmp_path):
     path = export_lammps_package(
         ensemble, tmp_path, species=SPECIES, backend="mliap", uncertainty_spec={"method": "ensemble"}
     )
@@ -65,6 +70,17 @@ run {steps}
     (Atoms("SiO", positions=[[.3, 2, 2], [10.6, 2.7, 2.25]], cell=[12] * 3, pbc=True), 3),
 ], ids=["isolated", "moving_periodic_pair"])
 def test_ensemble_uncertainties_match_exported_torch(exported, tmp_path, atoms, steps):
+    _check_ensemble(exported, tmp_path, atoms, steps)
+
+
+@pytest.mark.parametrize("family", ["mtp", "nep"])
+def test_descriptor_ensemble_moving_periodic_pair(family, tmp_path):
+    exported = _export(make_ensemble(family), tmp_path)
+    atoms = Atoms("SiO", positions=[[.3, 2, 2], [10.6, 2.7, 2.25]], cell=[12] * 3, pbc=True)
+    _check_ensemble(exported, tmp_path, atoms, 3)
+
+
+def _check_ensemble(exported, tmp_path, atoms, steps):
     result = _run(tmp_path, atoms, steps)
     assert result.returncode == 0, result.stdout
     lines = result.stdout.splitlines()
@@ -73,7 +89,7 @@ def test_ensemble_uncertainties_match_exported_torch(exported, tmp_path, atoms, 
     np.testing.assert_array_equal(thermo[:, 0], np.arange(steps + 1))
     frames = read(tmp_path / "dump", index=":", format="lammps-dump-text", specorder=SPECIES)
     assert len(frames) == steps + 1
-    reader = AseDataReader(cutoff=4., default_dtype=torch.double)
+    reader = AseDataReader(cutoff=2 * exported.rcutfac, default_dtype=torch.double)
     for step, frame in enumerate(frames):
         assert frame.info["timestep"] == step
         np.testing.assert_array_equal(frame.numbers, atoms.numbers)

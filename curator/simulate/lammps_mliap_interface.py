@@ -389,8 +389,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
             yield True
 
     def _single_rank_owners(self, data, nlocal, n_ghost):
-        if (not getattr(self, "_fold_painn", False)
-                or getattr(data, "nprocs", None) != 1 or not nlocal
+        if (getattr(data, "nprocs", None) != 1 or not nlocal
                 or getattr(data, "natomneigh", nlocal) != nlocal):
             return None
         if not n_ghost:
@@ -436,6 +435,9 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.step += 1
         self._manage_profiling()
 
+        if (isinstance(self.model, EnsembleModel) and self.model.compute_uncertainty
+                and getattr(data, "nprocs", 1) != 1):
+            raise ValueError("ML-IAP ensemble uncertainty requires a single MPI rank")
         descriptor = getattr(self, "_neighbor_species", False)
         exchange = self._supports_ghost_exchange(data)
         if n_ghost and exchange and getattr(self, "_mixed_species_modes", False):
@@ -455,7 +457,9 @@ class LAMMPS_MLIAP(MLIAPUnified):
             # Local descriptors consume ghost species but do not exchange features.
             use_ghost_exchange = descriptor or exchange
             with timer("prepare_batch", enabled=self.config.debug_time):
-                owners = self._single_rank_owners(data, natoms, n_ghost) if exchange else None
+                owners = None
+                if exchange and getattr(self, "_fold_painn", False):
+                    owners = self._single_rank_owners(data, natoms, n_ghost)
                 if owners is not None:
                     use_ghost_exchange = False
                     n_ghost = 0
@@ -514,7 +518,31 @@ class LAMMPS_MLIAP(MLIAPUnified):
             for member in self.model.models:
                 self._call_model(member, batch, data, natoms, n_ghost, use_ghost_exchange)
             return {}
+        if (use_ghost_exchange and n_ghost and isinstance(self.model, EnsembleModel)
+                and self.model.compute_uncertainty):
+            edges = batch[properties.edge_idx]
+            # Only the uncertainty reduction needs the owner of each ghost.
+            # Keep the native graph for descriptor species, halos and writeback.
+            force_edges = self._ensemble_force_edges(data, edges, natoms, n_ghost)
+            return self.model.forward_with_lammps(
+                batch, lammps_data=data, n_local=natoms, n_ghost=n_ghost,
+                force_edge_index=force_edges,
+            )
         return self._call_model(self.model, batch, data, natoms, n_ghost, use_ghost_exchange)
+
+    def _ensemble_force_edges(self, data, edges, natoms, n_ghost):
+        if not edges.numel():
+            return edges
+        owners = self._single_rank_owners(data, natoms, n_ghost)
+        if owners is not None:
+            mapped_j = owners.index_select(0, edges[:, 1]).long()
+        elif not bool((edges[:, 1] >= natoms).any()):
+            return edges
+        elif self.device.type == "cpu" and getattr(data, "tags", None) is not None:
+            mapped_j = self._map_local_tags(data, edges[:, 1], natoms)
+        else:
+            raise ValueError("ML-IAP ensemble force uncertainty requires a valid ghost owner map")
+        return torch.stack((edges[:, 0], mapped_j), dim=1)
 
     @staticmethod
     def _to_scalar_uncertainty(value) -> Optional[float]:
