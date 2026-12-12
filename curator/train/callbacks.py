@@ -105,7 +105,8 @@ class ExponentialMovingAverage(Callback):
         self._restore_weights()
 
     def on_train_batch_end(self, trainer, pl_module, *args, **kwargs):
-        self.ema.update()
+        if getattr(pl_module, '_optimizer_updated', True):
+            self.ema.update()
 
     def on_validation_epoch_start(self, trainer, pl_module):
         if trainer.state.fn == "fit":

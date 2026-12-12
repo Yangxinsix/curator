@@ -123,3 +123,169 @@ def test_sample_indices_select_weights_masks_and_normalization():
     out = ModelOutput(p.energy, nn.MSELoss(), per_atom_loss=True, sample_indices=[2, 1])
     loss, count = out.calculate_loss(predict(batch, torch.tensor(1.)), batch)
     assert count == 1 and loss.item() == pytest.approx(3 * (4/3)**2)
+
+
+class LinearModel(nn.Module):
+    """Minimal shared parameter so objective and optimizer updates are explicit."""
+    def __init__(self):
+        super().__init__()
+        self.x = nn.Parameter(torch.tensor(1.))
+
+    def forward(self, batch):
+        return predict(batch, self.x)
+
+
+def model():
+    from curator.model.base import NeuralNetworkPotential
+
+    result = NeuralNetworkPotential(LinearModel(), model_outputs=[p.energy, p.forces])
+    result._initialized = True
+    return result
+
+
+def fit(batch_size, accumulation, *, graph_mask=None):
+    from functools import partial
+    from torch.utils.data import DataLoader
+    from pytorch_lightning import Trainer
+    from curator.model.lit_module import LitNNP
+    from curator.train import ExponentialMovingAverage
+
+    def collate(samples):
+        batch = collate_atoms_data(samples)
+        if graph_mask is not None:
+            batch["graph_mask"] = graph_mask
+        return batch
+
+    data = DataLoader(samples(), batch_size=batch_size, collate_fn=collate)
+    task = LitNNP(model(), outputs(), partial(torch.optim.AdamW, lr=.001, weight_decay=.2))
+    ema = ExponentialMovingAverage(decay=0.5)
+    trainer = Trainer(
+        accelerator="cpu", devices=1, logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, enable_model_summary=False, max_epochs=1,
+        num_sanity_val_steps=0, accumulate_grad_batches=accumulation, callbacks=[ema],
+    )
+    trainer.fit(task, data, data)
+    return task.model.representation.x, trainer.callback_metrics, ema.ema.num_updates
+
+
+@pytest.mark.parametrize("batch_size,accumulation", [(1, 3), (2, 3)])
+def test_lightning_accumulation_and_epoch_metrics_match_full_batch(batch_size, accumulation):
+    full, full_metrics, updates = fit(3, 1)
+    split, split_metrics, split_updates = fit(batch_size, accumulation)
+    assert updates == split_updates == 1
+    assert full != 1.
+    torch.testing.assert_close(full, split)
+    for stage in ("train", "val"):
+        for suffix in ("energy_loss", "forces_loss", "energy_mae", "energy_rmse", "forces_mae", "total_loss"):
+            key = f"{stage}_{suffix}"
+            torch.testing.assert_close(full_metrics[key], split_metrics[key])
+        assert split_metrics[f"{stage}_energy_count"] == 2
+        assert split_metrics[f"{stage}_forces_count"] == 9
+
+
+def test_lightning_no_observations_no_adamw_decay_or_ema_step():
+    x, metrics, updates = fit(3, 1, graph_mask=torch.zeros(3, dtype=torch.bool))
+    assert x == 1. and updates == 0
+    assert metrics["train_total_loss"] == 0
+
+
+def test_tmptrain_callback_and_missing_validation():
+    from curator.train import train
+
+    network = model()
+    data = [collate_atoms_data(samples())]
+    records = []
+    for validation in (None, [], data):
+        train(network, outputs(), torch.optim.SGD(network.parameters(), lr=1e-5),
+              train_loader=data, val_loader=validation, device="cpu", num_epochs=1,
+              on_validation_end=lambda m, i, loss: records.append((m, i, loss)))
+    assert len(records) == 1
+    network_at_validation, epoch, losses = records[0]
+    assert network_at_validation is network and epoch == 0
+    assert losses["num_obs"] == 11
+    assert losses["Total_loss"] == losses["energy_loss"] + losses["forces_loss"]
+
+
+def _ddp_worker(rank, rendezvous):
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous)
+    try:
+        distributed = torch.nn.parallel.DistributedDataParallel(LinearModel())
+        local = collate_atoms_data(samples()[:1] if rank == 0 else samples()[1:])
+        # One rank has no valid forces. All ranks must still participate.
+        local["masks"][p.forces].fill_(rank == 0)
+        losses, count = loss_fn(outputs(), distributed(local), local, "train")
+        losses["train_total_loss"].backward()
+        assert count["train_energy_loss"] == 2
+        assert count["train_forces_loss"] == 6
+        batch = collate_atoms_data(samples())
+        batch["masks"][p.forces][1:] = False
+        reference = LinearModel()
+        expected, _ = loss_fn(outputs(), reference(batch), batch, "train", sync=False)
+        expected["train_total_loss"].backward()
+        torch.testing.assert_close(losses, expected)
+        torch.testing.assert_close(distributed.module.x.grad, reference.x.grad)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+                    reason="CPU distributed backend unavailable")
+def test_ddp_means_and_gradients_match_serial(tmp_path):
+    torch.multiprocessing.spawn(
+        _ddp_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2,
+    )
+
+
+def test_combined_cycle_domains_sum_objectives_and_keep_validation_sizes():
+    from functools import partial
+    from types import SimpleNamespace
+
+    from pytorch_lightning import LightningDataModule, Trainer
+    from pytorch_lightning.utilities.combined_loader import CombinedLoader
+    from torch.utils.data import DataLoader
+
+    from curator.model.lit_module import LitNNP
+
+    def collate_domain(items, weight):
+        batch = collate_atoms_data(items)
+        batch["domain_weight"] = torch.full((len(items),), weight)
+        return batch
+
+    class Domains(LightningDataModule):
+        def __init__(self):
+            super().__init__()
+            self.domain_modules = {
+                "A": SimpleNamespace(val_dataset=samples()[:1]),
+                "B": SimpleNamespace(val_dataset=samples()[1:]),
+            }
+            self.consumed = 0
+
+        def mark_consumed(self):
+            self.consumed += 1
+
+        def train_dataloader(self):
+            return CombinedLoader(dict(zip(self.domain_modules, self.val_dataloader())), mode="max_size_cycle")
+
+        def val_dataloader(self):
+            return [
+                DataLoader(dm.val_dataset, batch_size=1, collate_fn=partial(collate_domain, weight=w))
+                for w, dm in zip((.2, 2.), self.domain_modules.values())
+            ]
+
+    dm = Domains()
+    task = LitNNP(model(), outputs(), partial(torch.optim.SGD, lr=1e-5))
+    trainer = Trainer(
+        accelerator="cpu", devices=1, logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, enable_model_summary=False, max_epochs=1,
+        num_sanity_val_steps=0, accumulate_grad_batches=2,
+    )
+    trainer.fit(task, datamodule=dm)
+    metrics = trainer.callback_metrics
+    assert dm.consumed == 2
+    assert metrics["train_forces_count/dataloader_idx_0"] == 12
+    assert metrics["train_forces_count/dataloader_idx_1"] == 3
+    assert metrics["train_total_loss"].item() == pytest.approx(245.025 + 400 + 2 * 3 * (4/3)**2)
+    expected = (metrics["val_total_loss/dataloader_idx_0"] + 2 * metrics["val_total_loss/dataloader_idx_1"]) / 3
+    torch.testing.assert_close(metrics["val_total_loss"], expected)
