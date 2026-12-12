@@ -63,6 +63,7 @@ class FeatureCalculator(nn.Module):
         self.output_features = output_features
         self.model_outputs = [properties.feature] if self.output_features else []
         self.compute_maha_dist = compute_maha_dist
+        self.uncertainty_keys = (properties.maha_dist,) if compute_maha_dist else ()
         self.dataset = dataset
         self._resolved_distance_kernel: Optional[KernelName] = None
         self._distance_kernel: Optional[KernelName] = None
@@ -86,7 +87,9 @@ class FeatureCalculator(nn.Module):
         )
 
     def register_repr_callback(self, repr_callback: nn.Module) -> None:
-        self.repr_callback = repr_callback
+        if self.repr_callback is repr_callback and self.extractor.hooks and hasattr(self, "maha_dist"):
+            return
+        object.__setattr__(self, "repr_callback", repr_callback)
         self.extractor.attach(repr_callback)
         self._resolved_distance_kernel = None
         if self.compute_maha_dist and self.dataset is not None:
@@ -157,7 +160,7 @@ class FeatureCalculator(nn.Module):
             models=[self.repr_callback],
             dataset=dataset,
             calculators=[self],
-            batch_size=self.max_dataset_size or 1,
+            batch_size=min(self.max_dataset_size or 1, 8),
             device=str(next(self.repr_callback.parameters()).device),
         )
         metrics = DistanceMetrics(regularization=self.regularization)
@@ -213,7 +216,8 @@ class FeatureCalculator(nn.Module):
     def _resolve_dataset(self, dataset: Union[torch.utils.data.Dataset, str, Path]) -> torch.utils.data.Dataset:
         if isinstance(dataset, (str, Path)):
             cutoff = find_layer_by_name_recursive(self.repr_callback, "cutoff") if self.repr_callback else None
-            return AseDataset(dataset, cutoff=cutoff or 5.0)
+            dtype = next(self.repr_callback.parameters()).dtype
+            return AseDataset(dataset, cutoff=cutoff or 5.0, default_dtype=dtype)
         return dataset
 
     @staticmethod
