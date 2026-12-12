@@ -62,6 +62,8 @@ def predict(model, params, batch, outputs=("energy", "forces")):
     image = batch["_image_index"]
     nodes = node_mask(batch)
     result = {}
+    if "atomic_charge" in keys:
+        result["atomic_charge"] = jnp.where(nodes, model.atomic_charge(params, batch, pos), 0)
     if "residual_forces" in keys:
         result["residual_forces"] = jnp.where(nodes[:, None], model.residual_forces(params, batch), 0)
     need_strain = bool(keys & {"stress", "virial"})
@@ -154,6 +156,8 @@ def _calibrate(values, batch, calibration, inverse):
         offset = 0
         if key == "energy":
             valid, factor, offset = graphs, scale, energy_shift
+        elif key == "atomic_charge":
+            valid, factor = nodes, 1.
         elif key == "atomic_energy":
             valid, factor, offset = nodes, scale[image], atomic_shift
         elif key in ("forces", "residual_forces"):
