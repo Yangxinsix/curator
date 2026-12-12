@@ -46,10 +46,11 @@ def _evaluate(predict, params, batch, targets):
     estimates, parts = predict(params, batch)
     if not isinstance(estimates, Mapping):
         estimates = dict(zip(("energy", "forces"), estimates))
-    observed = {
-        t.name: (estimates[t.prediction], objectives.reference(batch, t), objectives.valid_mask(batch, t))
-        for t in targets
-    }
+    observed = {}
+    for target in targets:
+        truth = objectives.reference(batch, target)
+        mask = objectives.valid_mask(batch, target, truth=truth)
+        observed[target.name] = estimates[target.prediction], truth, mask
     return observed, parts
 
 
@@ -81,11 +82,14 @@ class _Score:
     norms: _Errors = field(default_factory=_Errors)
     elements: dict = field(default_factory=dict)
 
-    def update(self, residual, valid, n_atoms, numbers=None):
+    def update(self, residual, valid, n_atoms, numbers=None, *, per_atom=False):
         self.rows += int(_row_mask(valid).sum())
         self.components.update(residual[valid])
-        if self.prop == "energy":
-            self.per_atom.update(residual[valid] / n_atoms[valid])
+        if per_atom:
+            # Normalize each extensive component by its own graph size before
+            # masking, without treating missing Voigt components as zeros.
+            size = n_atoms.reshape((-1,) + (1,) * (residual.ndim - 1))
+            self.per_atom.update((residual / np.maximum(size, 1))[valid])
         if self.prop in ("forces", "residual_forces"):
             self.norms.update(np.linalg.norm(residual[valid.all(axis=1)], axis=1))
         if numbers is not None:
@@ -165,7 +169,10 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None)
                 _unpad(prop, array, graphs, nodes, image) for array in observations[key]
             )
             residual = np.subtract(pred, true, dtype=np.float64, where=mask, out=np.zeros(pred.shape))
-            scores[key].update(residual, mask, n_atoms, numbers if prop in _NODE else None)
+            scores[key].update(
+                residual, mask, n_atoms, numbers if prop in _NODE else None,
+                per_atom=prop == "energy" or target.per_atom_metrics,
+            )
             if save_to is not None:
                 record[key + "_pred"] = pred
                 record[key + "_true"] = np.where(mask, true, 0.)
@@ -186,7 +193,9 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None)
     for target in targets:
         score = scores[target.name]
         if score.rows:
-            result[target.name] = score.metrics(per_species=target.reduction == "per_species")
+            result[target.name] = score.metrics(
+                per_species=target.per_species_metrics or target.reduction == "per_species",
+            )
     if any(weight and np.any(totals[key + "_count"]) for key, weight in selected.items()):
         result["total_loss"] = float(objectives.reduce_loss(totals, selected))
     return result, totals
