@@ -9,7 +9,8 @@ import numpy as np
 
 from curator.core.artifacts import to_jsonable
 
-FORMAT = "curator.jax.painn.v1"
+LEGACY_FORMAT = "curator.jax.painn.v1"
+FORMAT = "curator.jax.v2"
 
 
 def resolve(path, name="best"):
@@ -38,13 +39,13 @@ def save(path, metadata, params, ema, state):
 def metadata(path):
     with np.load(path, allow_pickle=False) as archive:
         info = json.loads(str(archive["metadata"]))
-    if info.get("format") != FORMAT or info["calibration"]["version"] != 1:
+    if info.get("format") not in (FORMAT, LEGACY_FORMAT) or info["calibration"]["version"] != 1:
         raise ValueError(f"Unsupported JAX checkpoint format or calibration in {path}")
     return info
 
 
-def restore(path, model, dtype, tx=None):
-    """Evaluation reads only EMA. Resume reconstructs the optimizer from its schema."""
+def restore(path, model, dtype, tx=None, *, raw=False):
+    """Evaluation defaults to EMA. Resume reconstructs the optimizer from its schema."""
     with np.load(path, allow_pickle=False) as archive:
         def array(key, shape, expected_dtype):
             value = archive[key]
@@ -55,9 +56,9 @@ def restore(path, model, dtype, tx=None):
         def parameters(prefix):
             return {name: array(prefix + name, shape, dtype) for name, shape in model.shapes().items()}
 
-        ema = parameters("ema.")
         if tx is None:
-            return ema
+            return parameters("raw." if raw else "ema.")
+        ema = parameters("ema.")
         params = parameters("raw.")
         leaves, tree = jax.tree.flatten(tx.init(params))
         slots = [array(f"opt.{i}", x.shape, x.dtype) for i, x in enumerate(leaves)]

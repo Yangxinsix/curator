@@ -74,8 +74,8 @@ class PaiNN:
             raise ValueError(f"Unsupported PaiNN parameters: {sorted(extra)}")
         return params
 
-    def energy(self, params, batch, positions):
-        """Per-structure energy in standardized units on a fixed-size graph."""
+    def node_features(self, params, batch, positions):
+        """Invariant features before the atomwise readout."""
         center, neighbor = batch["_edge_index"].T
         image = batch["_image_index"]
         cell = batch["cell"][image[center]]
@@ -119,9 +119,21 @@ class PaiNN:
             s = s + (sv * jnp.sum(u * w, axis=1) + ss)
             v = v + vv[:, None] * u
 
-        hidden = jax.nn.silu(linear("readout.readout_mlp.0.linear", s))
-        atomic = linear("readout.readout_mlp.1.linear", hidden)[:, 0]
-        atomic = jnp.where(batch["node_mask"], atomic, 0.0)
+        return s
+
+    def atomic_energy(self, params, batch, positions):
+        s = self.node_features(params, batch, positions)
+
+        def linear(index, x):
+            name = f"readout.readout_mlp.{index}.linear"
+            return x @ params[name + ".weight"] + params[name + ".bias"]
+
+        atomic = linear(1, jax.nn.silu(linear(0, s)))[:, 0]
+        return jnp.where(batch["node_mask"], atomic, 0.0)
+
+    def energy(self, params, batch, positions):
+        atomic = self.atomic_energy(params, batch, positions)
+        image = batch["_image_index"]
         return jax.ops.segment_sum(atomic, image, num_segments=batch["n_atoms"].shape[0])
 
     def predict(self, params, batch):

@@ -28,7 +28,7 @@ def trainable_mask(model):
     return dict.fromkeys(model.shapes(), True)
 
 
-def _linear_targets(model):
+def linear_targets(model):
     """Only opt in actual linear maps, never arbitrary rank-two tensors."""
     from .painn import PaiNN
 
@@ -50,7 +50,7 @@ def _linear_targets(model):
 
 
 def _select_targets(model, requested):
-    available = _linear_targets(model)
+    available = linear_targets(model)
     if not available:
         raise ValueError(f"{type(model).__name__} has no declared LoRA linear maps")
     if not requested:
@@ -150,6 +150,9 @@ class FineTune:
             rank = params[a].shape[1]
             effective[name] = effective[name] + (params[a] @ params[b]) * (self.alpha / rank)
         return effective
+
+    def residual_forces(self, params, batch):
+        return self.base.residual_forces(self.effective_params(params), batch)
 
     def atomic_energy(self, params, batch, positions):
         return self.base.atomic_energy(self.effective_params(params), batch, positions)
