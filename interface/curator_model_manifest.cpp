@@ -42,21 +42,28 @@ void validate_digest(const std::string &value)
           "Invalid SHA-256 digest in Curator manifest");
 }
 
-std::string sha256(const fs::path &path)
+constexpr auto manifest_size_error = "Expected a Curator manifest of at most 1 MiB";
+
+std::string sha256(const fs::path &path, std::string *manifest = nullptr)
 {
   std::ifstream file(path, std::ios::binary);
-  require(file.good(), "Cannot open Curator payload " + path.string());
+  const std::string kind = manifest ? "manifest" : "payload";
+  require(file.good(), "Cannot open Curator " + kind + " " + path.string());
   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
   require(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1, "Cannot initialize SHA-256");
   std::array<char, 65536> buffer;
   while (file) {
     file.read(buffer.data(), buffer.size());
+    if (manifest) {
+      require(manifest->size() + file.gcount() <= 1024 * 1024, manifest_size_error);
+      manifest->append(buffer.data(), file.gcount());
+    }
     require(EVP_DigestUpdate(ctx.get(), buffer.data(), file.gcount()) == 1, "SHA-256 update failed");
   }
   std::array<unsigned char, 32> digest;
   unsigned int length = 0;
   require(file.eof() && EVP_DigestFinal_ex(ctx.get(), digest.data(), &length) == 1 &&
-          length == digest.size(), "Cannot hash Curator payload");
+          length == digest.size(), "Cannot hash Curator " + kind);
   const char *hex = "0123456789abcdef";
   std::string result;
   for (const auto byte : digest) {
@@ -103,11 +110,12 @@ Entry read_entry(const json &entry, const fs::path &root)
           runtime.value("mpi_requires_kokkos_halo", false), runtime.value("mpi_host_only", false)};
 }
 
-json parse(const std::string &path)
+json parse(const std::string &path, std::string &digest)
 {
-  require(fs::is_regular_file(path) && fs::file_size(path) <= 1024 * 1024,
-          "Expected a Curator manifest of at most 1 MiB");
-  std::ifstream file(path);
+  require(fs::is_regular_file(path), manifest_size_error);
+  // Hash exactly the bytes we parse, including when the file is replaced.
+  std::string contents;
+  digest = sha256(path, &contents);
   std::vector<std::set<std::string>> keys;
   auto check = [&](int depth, json::parse_event_t event, json &value) {
     require(depth <= 64, "Curator manifest nesting is too deep");
@@ -117,13 +125,14 @@ json parse(const std::string &path)
       require(keys.back().insert(value.get<std::string>()).second, "Duplicate key in Curator manifest");
     return true;
   };
-  return json::parse(file, check);
+  return json::parse(contents, check);
 }
 }  // namespace
 
 Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda)
 {
-  const auto doc = parse(path);
+  Deployment model;
+  const auto doc = parse(path, model.manifest_sha256);
   require(doc.at("schema") == "curator.lammps.model", "Unknown Curator model schema");
   for (auto name : {"version", "schema_version", "energy_derivative_scaling_version"}) {
     if (std::string(name) != "version" && !doc.contains(name)) continue;
@@ -132,7 +141,6 @@ Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda)
   require(doc.at("units") == "metal", "Curator requires units metal");
   const auto dtype = doc.value("dtype", "float32");
   require(dtype == "float32" || dtype == "float64", "Unsupported Curator model precision");
-  Deployment model;
   require(doc.at("cutoff").is_number(), "Expected a numeric Curator cutoff");
   model.cutoff = doc.at("cutoff").get<double>();
   require(std::isfinite(model.cutoff) && model.cutoff > 0, "Invalid Curator cutoff");

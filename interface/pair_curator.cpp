@@ -27,6 +27,7 @@
 #include <cstring>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 using namespace LAMMPS_NS;
 namespace {
 // Keep the executor's full/ghost/Kokkos request but expose its enclosing
@@ -54,127 +55,180 @@ PairCurator::PairCurator(LAMMPS *lmp, bool kokkos) : Pair(lmp), use_kokkos_(kokk
 PairCurator::~PairCurator() {
   // Output arrays are borrowed; the Pair base must not release them twice.
   eatom = nullptr; vatom = nullptr; cvatom = nullptr; cutghost = nullptr;
-  delete executor_;
   if (allocated) { memory->destroy(setflag); memory->destroy(cutsq); }
 }
 void PairCurator::settings(int narg, char **arg) {
+  // Repeating pair_style must not invalidate arguments retained by ML-IAP.
+  if (executor_) return;
   settings_.clear();
   for (int i = 0; i < narg; ++i) settings_.emplace_back(arg[i]);
 }
+
+void PairCurator::check_load_error(std::string message) const
+{
+  // In library mode error->one can return control to just one caller. Report
+  // the first failure on every rank before starting the next collective.
+  if (comm->nprocs > 1) {
+    int rank = message.empty() ? comm->nprocs : comm->me;
+    int first;
+    int status = MPI_Allreduce(&rank, &first, 1, MPI_INT, MPI_MIN, world);
+    if (status != MPI_SUCCESS)
+      error->one(FLERR, "Curator MPI load check failed ({}): {}", status, message);
+    if (first == comm->nprocs) return;
+    int size = static_cast<int>(message.size());
+    status = MPI_Bcast(&size, 1, MPI_INT, first, world);
+    if (status == MPI_SUCCESS) {
+      message.resize(size);
+      status = MPI_Bcast(message.data(), size, MPI_CHAR, first, world);
+    }
+    if (status != MPI_SUCCESS)
+      error->one(FLERR, "Could not broadcast Curator load error ({}): {}", status, message);
+  }
+  if (!message.empty()) error->all(FLERR, message);
+}
+
 void PairCurator::coeff(int narg, char **arg)
 {
+  const std::string path = narg > 2 ? arg[2] : "";
+  const bool legacy = path.size() < 5 || path.substr(path.size()-5) != ".json";
+  std::string failure;
   if (narg != atom->ntypes + 3 || std::strcmp(arg[0], "*") || std::strcmp(arg[1], "*"))
-    error->all(FLERR, "Expected pair_coeff * * MODEL followed by one element per atom type");
-  if (executor_) error->all(FLERR, "Curator model coefficients may only be set once");
-  if (std::strcmp(update->unit_style, "metal"))
-    error->all(FLERR, "Curator requires units metal");
+    failure = "Expected pair_coeff * * MODEL followed by one element per atom type";
+  else if (executor_) failure = "Curator model coefficients may only be set once";
+  else if (std::strcmp(update->unit_style, "metal"))
+    failure = "Curator requires units metal";
+  else if (legacy && force->newton_pair)
+    failure = "Raw Curator TorchScript requires newton pair off and numeric atomic numbers";
+  else if (!legacy && !force->newton_pair)
+    failure = "Curator model packages require newton pair on";
+  check_load_error(failure);
 
-  const std::string path = arg[2];
-  const std::vector<std::string> elements(arg+3, arg+narg);
-  legacy_ = path.size() < 5 || path.substr(path.size()-5) != ".json";
-  if (legacy_ && force->newton_pair)
-    error->all(FLERR, "Raw Curator TorchScript requires newton pair off and numeric atomic numbers");
-  if (!legacy_ && !force->newton_pair)
-    error->all(FLERR, "Curator model packages require newton pair on");
-
+  curator::Deployment model;
   try {
-    if (legacy_) {
-      model_.backend = "torchscript";
-      model_.payload = path;
-      model_.species = elements;
+    const std::vector<std::string> elements(arg+3, arg+narg);
+    if (legacy) {
+      model.backend = "torchscript";
+      model.payload = path;
+      model.species = elements;
     } else {
 #ifdef CURATOR_NATIVE_CUDA
       constexpr bool native_cuda = true;
 #else
       constexpr bool native_cuda = false;
 #endif
-      model_ = curator::read_manifest(path, use_kokkos_, native_cuda);
-      if (model_.species != elements)
+      model = curator::read_manifest(path, use_kokkos_, native_cuda);
+      if (model.species != elements)
         throw std::runtime_error("LAMMPS type order must match manifest species exactly");
       if (!settings_.empty())
         throw std::runtime_error("Curator model packages declare uncertainty in model.json");
     }
-    if (comm->nprocs > 1) {
-      if (!model_.mpi || model_.backend == "torchscript")
-        throw std::runtime_error("This Curator deployment supports one MPI rank");
-      // Different files on different ranks must not dispatch into different
-      // executor collectives. The loader has already verified the 64 hex digits.
-      std::array<char, 65> key{};
-      key[0] = model_.backend == "native_cuda";
-      std::memcpy(key.data() + 1, model_.payload_sha256.data(), 64);
-      auto root_key = key;
-      MPI_Bcast(root_key.data(), root_key.size(), MPI_CHAR, 0, world);
-      if (key != root_key)
-        throw std::runtime_error("MPI ranks selected different Curator executors or payloads");
-    }
-    create_executor();
-  } catch (const LAMMPSException &) {
-    throw;
+    if (comm->nprocs > 1 && (!model.mpi || model.backend == "torchscript"))
+      throw std::runtime_error("This Curator deployment supports one MPI rank");
   } catch (const std::exception &e) {
-    if (comm->nprocs > 1)
-      error->one(FLERR, "Could not load Curator deployment: {}", e.what());
-    error->all(FLERR, "Could not load Curator deployment: {}", e.what());
+    failure = fmt::format("Could not load Curator deployment: {}", e.what());
   }
-  if (comm->me == 0)
-    utils::logmesg(lmp, "Curator selected backend: {}{}\n", model_.backend,
-                   model_.fallback ? " (packaged reference fallback)" : "");
+  check_load_error(failure);
+
+  if (comm->nprocs > 1) {
+    // The manifest includes all validated payload hashes. Identical packages
+    // may still select different executors through the Kokkos fallback.
+    std::array<char, 66> key{};
+    key[0] = model.backend == "native_cuda";
+    key[1] = use_kokkos_;
+    std::memcpy(key.data() + 2, model.manifest_sha256.data(), 64);
+    auto root_key = key;
+    const int status = MPI_Bcast(root_key.data(), root_key.size(), MPI_CHAR, 0, world);
+    if (status != MPI_SUCCESS)
+      error->one(FLERR, "Could not broadcast Curator deployment identity ({})", status);
+    if (key != root_key)
+      failure = "Could not load Curator deployment: MPI ranks selected different Curator executors or payloads";
+    check_load_error(failure);
+  }
+
+  auto settings = settings_;
+  std::unique_ptr<Pair> candidate;
+  try {
+    candidate = create_executor(model, legacy, settings);
+  } catch (const LAMMPSAbortException &e) {
+    if (comm->nprocs == 1) throw;
+    failure = e.what();
+  } catch (const LAMMPSException &) {
+    throw;  // error->all already synchronized all ranks.
+  } catch (const std::exception &e) {
+    failure = fmt::format("Could not load Curator deployment: {}", e.what());
+  }
+  check_load_error(failure);
 
   memory->create(setflag, atom->ntypes + 1, atom->ntypes + 1, "curator:setflag");
   memory->create(cutsq, atom->ntypes + 1, atom->ntypes + 1, "curator:cutsq");
   allocated = 1;
   for (int i = 1; i <= atom->ntypes; ++i)
-    for (int j = i; j <= atom->ntypes; ++j) setflag[i][j] = executor_->setflag[i][j];
-  copy_contract();
-}
+    for (int j = i; j <= atom->ntypes; ++j) setflag[i][j] = candidate->setflag[i][j];
 
-void PairCurator::create_executor()
-{
-  std::vector<std::string> coefficients = {"*", "*"};
-  if (model_.backend == "torchscript") {
-    executor_ = new PairCuratorTorch(lmp);
-    for (const auto &keys : {model_.scalar_uncertainty, model_.per_atom_uncertainty})
-      for (const auto &key : keys) {
-        if (settings_.empty()) settings_.push_back("uncertainty");
-        settings_.push_back(key);
-      }
-    coefficients.push_back(model_.payload);
-    for (const auto &s : model_.species)
-      coefficients.push_back(legacy_ ? s : std::to_string(curator::atomic_number(s)));
-  } else if (model_.backend == "mliap") {
-#ifdef CURATOR_HAS_MLIAP
-#ifdef CURATOR_HAS_KOKKOS
-    if (use_kokkos_) executor_ = new PairMLIAPKokkos<LMPDeviceType>(lmp);
-    else
-#endif
-      executor_ = new PairMLIAP(lmp);
-    settings_ = {"unified", model_.payload, "0"};
-    coefficients.insert(coefficients.end(), model_.species.begin(), model_.species.end());
-#else
-    throw std::runtime_error("Curator ML-IAP requires a build with ML-IAP Python support");
-#endif
-  } else if (model_.backend == "native_cuda") {
-#ifdef CURATOR_NATIVE_CUDA
-    executor_ = new PairCuratorDescKokkos<LMPDeviceType>(lmp);
+  // Publish only after validation. Swapping the vector preserves any char *
+  // arguments borrowed by the executor for the lifetime of the model.
+  legacy_ = legacy;
+  model_ = std::move(model);
+  settings_.swap(settings);
+  executor_ = std::move(candidate);
+  if (model_.backend == "native_cuda") {
     const char *serial = std::getenv("CURATOR_DESC_SYNC_SWAPS");
     ordered_self_reverse_ = !std::strcmp(atom->atom_style, "atomic/kk") &&
         !(serial && !std::strcmp(serial, "1"));
-    coefficients.push_back(model_.payload);
-    coefficients.insert(coefficients.end(), model_.species.begin(), model_.species.end());
+  }
+  copy_contract();
+  if (comm->me == 0)
+    utils::logmesg(lmp, "Curator selected backend: {}{}\n", model_.backend,
+                   model_.fallback ? " (packaged reference fallback)" : "");
+}
+
+std::unique_ptr<Pair> PairCurator::create_executor(const curator::Deployment &model, bool legacy,
+                                                   std::vector<std::string> &settings)
+{
+  std::vector<std::string> coefficients = {"*", "*"};
+  std::unique_ptr<Pair> executor;
+  if (model.backend == "torchscript") {
+    executor = std::make_unique<PairCuratorTorch>(lmp);
+    for (const auto &keys : {model.scalar_uncertainty, model.per_atom_uncertainty})
+      for (const auto &key : keys) {
+        if (settings.empty()) settings.push_back("uncertainty");
+        settings.push_back(key);
+      }
+    coefficients.push_back(model.payload);
+    for (const auto &s : model.species)
+      coefficients.push_back(legacy ? s : std::to_string(curator::atomic_number(s)));
+  } else if (model.backend == "mliap") {
+#ifdef CURATOR_HAS_MLIAP
+#ifdef CURATOR_HAS_KOKKOS
+    if (use_kokkos_) executor = std::make_unique<PairMLIAPKokkos<LMPDeviceType>>(lmp);
+    else
+#endif
+      executor = std::make_unique<PairMLIAP>(lmp);
+    settings = {"unified", model.payload, "0"};
+    coefficients.insert(coefficients.end(), model.species.begin(), model.species.end());
+#else
+    throw std::runtime_error("Curator ML-IAP requires a build with ML-IAP Python support");
+#endif
+  } else if (model.backend == "native_cuda") {
+#ifdef CURATOR_NATIVE_CUDA
+    executor = std::make_unique<PairCuratorDescKokkos<LMPDeviceType>>(lmp);
+    coefficients.push_back(model.payload);
+    coefficients.insert(coefficients.end(), model.species.begin(), model.species.end());
 #else
     throw std::runtime_error("Curator native CUDA requires a Kokkos CUDA build");
 #endif
   } else throw std::runtime_error("Unsupported Curator executor");
 
-  auto options = arguments(settings_);
-  executor_->settings(options.size(), options.data());
+  auto options = arguments(settings);
+  executor->settings(options.size(), options.data());
   auto values = arguments(coefficients);
-  executor_->coeff(values.size(), values.data());
+  executor->coeff(values.size(), values.data());
 #ifdef CURATOR_NATIVE_CUDA
-  if (auto *native = dynamic_cast<PairCuratorDescKokkos<LMPDeviceType> *>(executor_))
-    native->validate_payload(model_.model_species, model_.parameter_sha256);
+  if (auto *native = dynamic_cast<PairCuratorDescKokkos<LMPDeviceType> *>(executor.get()))
+    native->validate_payload(model.model_species, model.parameter_sha256);
 #endif
+  return executor;
 }
-
 
 void PairCurator::copy_contract() {
   kokkosable = executor_->kokkosable; execution_space = executor_->execution_space;
@@ -214,7 +268,7 @@ void PairCurator::init_style() {
   copy_contract();
   for (int i = first; i < neighbor->nrequest; ++i) {
     auto *&request = neighbor->requests[i];
-    if (request->get_requestor() != executor_) continue;
+    if (request->get_requestor() != executor_.get()) continue;
     auto *replacement = new CuratorRequest(request, this, instance_me);
     delete request;
     request = replacement;
@@ -256,7 +310,7 @@ void PairCurator::compute(int eflag, int vflag) {
 void *PairCurator::extract(const char *name, int &dim) {
   if (!executor_) return nullptr;
 #ifdef CURATOR_HAS_MLIAP
-  if (auto *mliap = dynamic_cast<PairMLIAP *>(executor_)) {
+  if (auto *mliap = dynamic_cast<PairMLIAP *>(executor_.get())) {
     void *result = mliap->extract(name, dim);
     if (result) return result;
     int columns = 0;

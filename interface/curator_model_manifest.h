@@ -12,6 +12,7 @@ struct Deployment {
   std::string backend;
   std::string payload;
   std::string payload_sha256;
+  std::string manifest_sha256;
   std::string parameter_sha256;
   std::vector<std::string> species;
   std::vector<std::string> model_species;
