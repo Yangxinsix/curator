@@ -39,8 +39,14 @@ frame zero. An explicit `--skin` in Å must cover the same motion.
 
 `--backend both` runs `native` and the Torch autograd `reference` serially.
 Compare `max_abs_difference` for total energy, force components and virial
-components before interpreting speed. Both paths update geometry, compact
-active edges for nonzero skin, apply FP32 calibration and accumulate in FP64.
+components before interpreting speed. Both paths update geometry, apply
+FP32 calibration and accumulate in FP64. With `--neighbors exact` (the
+default), a positive skin triggers compaction on each call. `--neighbors full`
+reuses the entire candidate list. Both enforce the descriptor cutoffs.
+Pass the **same** explicit skin, for example `--skin 0.3`, in both runs.
+Without it, full mode reserves at least 0.3 Å and exact mode uses the minimum
+required by the frames. Do not start with coincident atoms. Edges excluded
+at list construction cannot reappear on later frames.
 The timed loop excludes compilation, initial transfers, list construction,
 integration, communication and LAMMPS write-back.
 
@@ -114,7 +120,57 @@ inside that radius. Sampling can miss a transient between dumps. Check
 the trajectory and the expected distances for your material separately
 before using any benchmark potential for science.
 
+## Single-node multi-GPU checks
+
+The [MPI driver](lammps_multigpu.py) uses only the Python standard library
+and a [native MTP or NEP export](../../interface/README.md#native-mtp-and-nep-on-multiple-gpus).
+Use a LAMMPS data file in metal units with consecutive atom IDs, masses and
+types in manifest order. The following dry run prepares the input decks and
+`plan.json` in a new directory. It does not start LAMMPS.
+
+```bash
+launcher='mpirun -n {ranks} lmp -k on g {ranks} -sf kk -pk kokkos neigh half newton on gpu/aware off'
+python -m scripts.benchmarks.lammps_multigpu --command "$launcher" \
+  --model package/model.json --data atoms.data --out plan --mode both --ranks 1 2 4
+```
+
+Run the next example **inside an allocation on one cluster node with four
+distinct GPUs** visible to every rank. Adjust the launcher to the MPI
+installation. With per-rank GPU masking, replace `g {ranks}` with `g 1`.
+For two GPUs pass `--ranks 1 2`. Include the one-rank baseline.
+
+```bash
+launcher='mpirun -n {ranks} lmp -k on g {ranks} -sf kk -pk kokkos neigh half newton on gpu/aware off'
+CURATOR_DESC_NEIGHBORS=exact python -m scripts.benchmarks.lammps_multigpu \
+  --confirm-cluster-job --command "$launcher" --model package/model.json \
+  --data atoms.data --out measured --mode both --ranks 1 2 4 \
+  --warmup 60 --steps 60 --windows 9 --skin 0.3
+python -m scripts.benchmarks.lammps_multigpu --summarize measured
+```
+
+- `--mode check` runs a short NVE trajectory with sorting, plus a separate
+  forced migration across a processor boundary and a periodic face with
+  initially empty partitions. The driver checks global and per-atom energy
+  and virial, forces and unwrapped positions against the one-rank run. It
+  checks initial velocities and reports later differences. It also verifies
+  the rank grid and physical GPU identifiers in the logs.
+- `--mode scale` holds the total number of atoms fixed. Each timing is a loop
+  duration divided by its step count. P50 and P95 summarize measured windows
+  after warmup. Speedup divides the one-rank median by the current median.
+  Use a larger input for scaling when the small correctness case would be
+  dominated by communication. Keep the starting data, skin, outputs and
+  number of steps identical when comparing implementations.
+- `--mode both` runs all three inputs. The driver returns a nonzero status
+  on a failed comparison. `--summarize` recomputes the results from saved
+  logs and dumps without invoking MPI or reading the original model.
+
 ## Optional native LAMMPS diagnostics
+
+Use `CURATOR_DESC_NEIGHBORS=exact` to compact the active directed edges on
+the GPU or `full` to reuse candidate rows until the next rebuild. With a
+zero skin and no larger pair cutoff, both take the same fast path. Inspect
+the actual rows with `CURATOR_DESC_REPORT_NEIGHBOR_STATS=1`. Multi-rank
+edge statistics describe rank zero.
 
 Set a switch to `1` for a separate diagnostic run and unset it before timing.
 The first three switches write JSON records to standard output.
@@ -125,6 +181,8 @@ The first three switches write JSON records to standard output.
 | `CURATOR_DESC_REPORT_NEIGHBOR_STATS` | Report edge counts, topology rebuilds and compactions |
 | `CURATOR_DESC_PROFILE_STAGES` | Synchronize each call and report stage means including setup and warmup. Topology time is per rebuild |
 | `CURATOR_DESC_BENCHMARK_DEVICE_VIRIAL` | In `ef` mode, add a device-only virial reduction without requesting host pressure |
+| `CURATOR_DESC_SYNC_SWAPS` | Force the original fence after each single-rank `atomic/kk` reverse swap |
+| `CURATOR_MTP_SERIAL` | Disable the cooperative MTP row kernel for comparison |
 
 For a separate PaiNN ML-IAP package, omit `--control`. Compare the default
 with `CURATOR_PAINN_SINGLE_RANK=1` (fold periodic ghosts on eligible single-rank

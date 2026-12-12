@@ -58,6 +58,23 @@ and Ninja. It caches builds and failures per process and ABI version.
    [MTP](../curator/model/mtp_backend.py) and [NEP](../curator/model/nep_backend.py)
    replay their Torch formulas with the original inputs, even in `native` mode.
 
+## How the CUDA kernels share work
+
+[MTP](../curator/native/mtp/mtp_cuda.cu) can assign one 128-thread block
+to a center. Threads share moments, evaluate invariants and, when needed,
+form edge gradients. The energy-only path retains the features required by
+the linear readout. The block path requires at least 128 invariants and at
+most 128 channels. Mixed derivatives and deterministic-algorithm mode use
+the original kernels. Set `CURATOR_MTP_SERIAL=1` to compare paths. Floating
+point sums can differ slightly with thread order.
+
+[NEP](../curator/native/nep/nep_cuda.cu) reuses basis values for matching
+radial and angular cutoffs. The explicit-row CDESC path uses a warp per
+center for readout. Native LAMMPS passes the active edge count at the end
+of its device-side row pointers. A compacted graph may therefore use a
+larger allocation than its active edge count. Ordinary Python training
+still passes a validated, unpadded graph to the extension.
+
 ## Check correctness and measure training
 
 From the repository root, run the tests and CPU benchmarks separately. C++17
@@ -92,8 +109,9 @@ python -m scripts.benchmarks.descriptor_runtime model.pth frames.traj --frames 4
 
 [Replay](../scripts/benchmarks/descriptor_runtime.py) compares the [LAMMPS CDESC](../interface/README.md)
 edge kernels with Torch reference serially on one GPU. It updates geometry
-on a fixed neighbor list, compacts active edges for nonzero skin, applies FP32
-calibration and reduces in FP64. `ef` computes energy and forces, `virial` adds
+on a fixed neighbor list and reduces in FP64 after FP32 calibration.
+Use `--neighbors exact` to compact active edges or `--neighbors full` to
+retain candidates. Pass the same `--skin` to compare them. `ef` computes energy and forces, `virial` adds
 the device virial, and `pressure` reads configurational pressure every step.
 CUDA event medians and P95 include launch gaps. The run excludes neighbor rebuilds, integration
 and MPI. See the [code map](code-layout.md#how-to-trace-an-operator) for implementation paths.
