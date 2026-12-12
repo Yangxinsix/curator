@@ -166,9 +166,12 @@ python -m scripts.benchmarks.lammps_multigpu --summarize measured
 
 ## Optional native LAMMPS diagnostics
 
-Use `CURATOR_DESC_NEIGHBORS=exact` to compact the active directed edges on
-the GPU or `full` to reuse candidate rows until the next rebuild. With a
-zero skin and no larger pair cutoff, both take the same fast path. Inspect
+The native executor defaults to `CURATOR_DESC_NEIGHBORS=exact` and
+compacts active directed edges on the GPU. Use `full` to reuse candidate
+rows until the next rebuild. The optional `auto` heuristic chooses `full`
+when the maximum neighbor radius is at most 1.05 times the descriptor
+cutoff and `exact` otherwise. With zero skin and no larger pair cutoff,
+all three modes take the same fast path. Inspect
 the actual rows with `CURATOR_DESC_REPORT_NEIGHBOR_STATS=1`. Multi-rank
 edge statistics describe rank zero.
 

@@ -130,7 +130,9 @@ This experimental path uses one MPI rank per physical GPU on **one node**.
 It needs MPI 3 or newer, the native CUDA build and a new export with
 `runtime.mpi` and `runtime.mpi_single_node` both set to `true`. Older
 single-rank packages continue to run on one GPU. Re-export from the
-checkpoint to enable MPI. The following example requires the native
+checkpoint to enable MPI. All ranks must read byte-identical `model.json`
+files and select the same backend. Use a shared package directory or copy
+the entire export unchanged to each location. The following example requires the native
 executor and avoids loading a reference model.
 
 ```bash
