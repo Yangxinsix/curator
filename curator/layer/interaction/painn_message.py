@@ -1,3 +1,5 @@
+import os
+
 import torch
 from torch import nn
 from .._ops import ScalarLinear
@@ -5,7 +7,6 @@ from .base import Interaction
 from ..cutoff import CosineCutoff
 from ..radial_basis import SineBasis
 from typing import Optional, Any, Tuple
-from curator.data import properties
 try:
     from torch_scatter import scatter_add
 except ImportError:
@@ -53,6 +54,51 @@ class PainnMessage(Interaction):
             envelope = torch.where(edge_mask & (edge_dist < self.cutoff), envelope, 0.0)
         return self.radial_basis(edge_dist), envelope.unsqueeze(-1), edge_diff / edge_dist.unsqueeze(-1)
 
+    @torch.jit.unused
+    def _fused_messages(self, node_scalar, node_vector, filter_weight, direction, edge_idx):
+        if os.environ.get("CURATOR_PAINN_FUSED") != "1" or torch.jit.is_tracing():
+            return None
+        if hasattr(getattr(torch, "compiler", None), "is_compiling") and torch.compiler.is_compiling():
+            return None
+        try:
+            from curator.native.painn import fused_painn_messages
+        except ImportError as exc:
+            if exc.name == "curator.native._neighbors":
+                return None
+            raise
+        return fused_painn_messages(
+            node_scalar, node_vector, filter_weight, direction, edge_idx,
+            fallback=self._sum_messages,
+        )
+
+    def _sum_messages(self, node_scalar, node_vector, filter_weight, direction, edge_idx):
+        filter_out = filter_weight * node_scalar[edge_idx[:, 1]]
+        gate_state_vector, gate_edge_vector, message_scalar = torch.split(
+            filter_out,
+            self.num_features,
+            dim=1,
+        )
+
+        # num_pairs * 3 * num_features, num_pairs * num_features
+        message_vector = node_vector[edge_idx[:, 1]].reshape(-1, 3, self.num_features) * gate_state_vector.unsqueeze(1)
+        edge_vector = gate_edge_vector.unsqueeze(1) * direction.unsqueeze(-1)
+        message_vector = (message_vector + edge_vector).reshape(-1, self.num_features * 3)
+
+        # sum message
+        out_scalar = torch.zeros(
+            (node_scalar.shape[0], message_scalar.shape[1]),
+            device=message_scalar.device,
+            dtype=message_scalar.dtype,
+        )
+        out_vector = torch.zeros(
+            (node_vector.shape[0], message_vector.shape[1]),
+            device=message_vector.device,
+            dtype=message_vector.dtype,
+        )
+        residual_scalar = scatter_add(message_scalar, edge_idx[:, 0], dim=0, out=out_scalar)
+        residual_vector = scatter_add(message_vector, edge_idx[:, 0], dim=0, out=out_vector)
+        return torch.cat([residual_scalar, residual_vector], dim=-1)
+
     def forward(
         self, 
         node_feat,
@@ -65,6 +111,10 @@ class PainnMessage(Interaction):
         geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         edge_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if not torch.jit.is_scripting() and lammps_data is not None:
+            # Halo exchange appends ghost rows. A first block can already
+            # have ghost species in its input, so send owned rows only.
+            node_feat = self.truncate_ghost(node_feat, n_local)
         if geometry is None:
             geometry = self.geometry(edge_dist, edge_diff, edge_mask)
         basis, envelope, direction = geometry
@@ -79,38 +129,14 @@ class PainnMessage(Interaction):
         new_node_feat = self.exchange_info(new_node_feat, lammps_data, n_ghost)
         node_scalar, node_vector = new_node_feat.split([self.num_features * 3, self.num_features * 3], dim=-1)
 
-        filter_out = filter_weight * node_scalar[edge_idx[:, 1]]
-        gate_state_vector, gate_edge_vector, message_scalar = torch.split(
-            filter_out, 
-            self.num_features,
-            dim=1,
-        )
-        
-        # num_pairs * 3 * num_features, num_pairs * num_features
-        message_vector = node_vector[edge_idx[:, 1]].reshape(-1, 3, self.num_features) * gate_state_vector.unsqueeze(1) 
-        edge_vector = gate_edge_vector.unsqueeze(1) * direction.unsqueeze(-1)
-        message_vector = (message_vector + edge_vector).reshape(-1, self.num_features * 3)
-        
-        # sum message
-        out_scalar = torch.zeros(
-            (node_scalar.shape[0], message_scalar.shape[1]),
-            device=message_scalar.device,
-            dtype=message_scalar.dtype,
-        )
-        out_vector = torch.zeros(
-            (node_vector.shape[0], message_vector.shape[1]),
-            device=message_vector.device,
-            dtype=message_vector.dtype,
-        )
-        residual_scalar = scatter_add(message_scalar, edge_idx[:, 0], dim=0, out=out_scalar)
-        residual_vector = scatter_add(message_vector, edge_idx[:, 0], dim=0, out=out_vector)
-        
-        # new node state
-        residual_node_feat = torch.cat([residual_scalar, residual_vector], dim=-1)
-        residual_node_feat = self.truncate_ghost(residual_node_feat, n_local)
-        if not self.resnet:
-            return residual_node_feat
+        residual: Optional[torch.Tensor] = None
+        if not torch.jit.is_scripting():
+            if not self.training and node_scalar.is_cuda:
+                residual = self._fused_messages(node_scalar, node_vector, filter_weight, direction, edge_idx)
+        if residual is None:
+            residual = self._sum_messages(node_scalar, node_vector, filter_weight, direction, edge_idx)
 
-        node_feat = self.truncate_ghost(node_feat, n_local)
-        node_feat = node_feat + residual_node_feat
-        return node_feat
+        residual = self.truncate_ghost(residual, n_local)
+        if not self.resnet:
+            return residual
+        return self.truncate_ghost(node_feat, n_local) + residual
