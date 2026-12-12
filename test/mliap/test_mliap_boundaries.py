@@ -112,6 +112,26 @@ def test_eatoms_follow_neighbor_list_and_detect_short_force_buffer():
     assert len(captured) == 1
 
 
+@pytest.mark.parametrize("eflag", [0, 1, 2, 3])
+def test_energy_tallies_respect_lammps_flags_and_use_double_accumulation(eflag):
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    captured = []
+    data = BorrowedData(
+        nlocal=3, ntotal=3, npairs=1, nlistatoms=3, eflag=eflag, energy=None,
+        iatoms=np.array([1, 2, 0]), buffer=np.full(3, np.nan),
+        update_pair_forces=captured.append,
+    )
+    out = {p.atomic_energy: torch.tensor([2.**26, 1., -2.**26], dtype=torch.float32),
+           p.edge_forces: torch.tensor([[1., 2., 3.]])}
+    adapter._write_core_outputs(data, out, 3)
+    assert data.energy == (1. if eflag & 1 else None)
+    if eflag & 2:
+        np.testing.assert_array_equal(data.eatoms, [1., -2.**26, 2.**26])
+    else:
+        assert np.isnan(data.eatoms).all()
+    np.testing.assert_array_equal(captured, [[[1., 2., 3.]]])
+
+
 def test_dtype_and_selected_domain_survive_deployment():
     adapter = LAMMPS_MLIAP(potential().double(), ["Li", "O"], head=1)
     data = SimpleNamespace(

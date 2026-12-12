@@ -617,8 +617,11 @@ class LAMMPS_MLIAP(MLIAPUnified):
         if energies.numel() < natoms:
             raise ValueError("ML-IAP needs atomic_energy for every local atom")
         energies = energies[:natoms]
+        # LAMMPS force.h uses independent ENERGY_GLOBAL and ENERGY_ATOM bits.
+        # Older adapters do not expose eflag and expect both outputs.
+        eflag = int(getattr(data, "eflag", 3))
         nlist = int(getattr(data, "nlistatoms", natoms))
-        if nlist:
+        if nlist and (eflag & 2):
             indices = getattr(data, "iatoms", None)
             values = energies
             if indices is not None:
@@ -637,7 +640,10 @@ class LAMMPS_MLIAP(MLIAPUnified):
                     raise ValueError("ML-IAP eatoms and nlistatoms disagree")
                 dest.copy_(values)
 
-        data.energy = float(energies.sum().item())
+        if eflag & 1:
+            # Avoid an unnecessary device synchronization on force-only steps.
+            # Sum in the same precision as LAMMPS' per-atom values.
+            data.energy = energies.sum(dtype=torch.float64).item()
         if not data.npairs:
             return  # Pre-existing ML-IAP wrappers may dereference fij[0] unconditionally.
         forces = forces.double().contiguous()
