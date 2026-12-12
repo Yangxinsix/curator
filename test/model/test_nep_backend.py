@@ -71,7 +71,8 @@ def _model(backend, degree=4, typewise=False, mode="joint"):
     return NEP(
         species=["Si", "O"], avg_num_neighbors=3., cutoff=3. if mode == "skin" else 4.,
         angular_cutoff=4. if mode.startswith("skin") else 3.,
-        n_max_radial=3, n_max_angular=2, basis_size_radial=5, basis_size_angular=5 if mode == "skin_shared" else 3,
+        n_max_radial=3, n_max_angular=2, basis_size_radial=5,
+        basis_size_angular={"skin_shared": 5, "skin_long_angular": 7}.get(mode, 3),
         num_neurons=8, l_max=degree, include_q_222=degree >= 2, include_q_1111=degree != 2,
         typewise_network=typewise, inference_backend=backend,
     )
@@ -166,6 +167,7 @@ def _compare(expected, actual):
     (4, False, "energy"), (3, True, "force"), (2, False, "hidden"),
     (4, False, "higher"), (3, True, "no_edge_grad"), (4, True, "empty"),
     (4, False, "skin"), (3, True, "skin_shared"),
+    (4, True, "skin_long_angular"), (4, False, "skin_short_angular"),
 ])
 def test_cpu_native_math_and_updates(monkeypatch, host_probe, degree, typewise, mode):
     expected = _step(_model("reference", degree, typewise, mode), mode)
@@ -184,6 +186,7 @@ def _unexpected_reference(*args):
     (4, True, "joint"), (4, False, "joint"), (3, False, "energy"),
     (2, True, "force"), (4, False, "empty"), (3, True, "no_edge_grad"),
     (4, False, "skin"), (3, True, "skin_shared"),
+    (4, True, "skin_long_angular"), (4, False, "skin_short_angular"),
 ])
 @pytest.mark.skipif(os.getenv("CURATOR_TEST_CUDA") != "1", reason="set CURATOR_TEST_CUDA=1 to enable")
 def test_cuda_nep_current_stream(monkeypatch, cuda_guard, degree, typewise, mode):

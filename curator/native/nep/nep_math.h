@@ -237,6 +237,13 @@ CURATOR_INLINE T project(const float* coeff, const T* b, int count) {
   return value;
 }
 
+// Equal cutoffs give identical active lanes and a shared Chebyshev prefix.
+// Evaluate the longer series once, including its derivative in edge_backward.
+CURATOR_INLINE int radial_basis_count(const Shape& s) {
+  return s.cutoff == s.angular_cutoff && s.angular_basis > s.radial_basis
+      ? s.angular_basis : s.radial_basis;
+}
+
 template <class T>
 CURATOR_INLINE void add_neighbor(const Shape& s, Weights w, Geometry<T> e, T* sums) {
   const float r = primal(e.r);
@@ -244,7 +251,7 @@ CURATOR_INLINE void add_neighbor(const Shape& s, Weights w, Geometry<T> e, T* su
   const bool angular = r > 0.0f && r < s.angular_cutoff;
   T b[kMaxBasis];
   if (any_lane(radial)) {
-    if (radial) basis(e.r, s.cutoff, s.radial_basis, b);
+    if (radial) basis(e.r, s.cutoff, radial_basis_count(s), b);
     for (int c = 0; c < s.radial; ++c) {
       const float* coeff = w.radial + (e.pair * s.radial + c) * s.radial_basis;
       reduce(sums + c, radial ? project(coeff, b, s.radial_basis) : T(0.0f));
@@ -253,9 +260,7 @@ CURATOR_INLINE void add_neighbor(const Shape& s, Weights w, Geometry<T> e, T* su
   if (!any_lane(angular)) return;
   T h[kMaxHarmonics];
   if (angular) {
-    // Equal cutoffs imply the same active lanes, so the radial basis is ready.
-    if (s.angular_cutoff != s.cutoff || s.angular_basis != s.radial_basis)
-      basis(e.r, s.angular_cutoff, s.angular_basis, b);
+    if (s.angular_cutoff != s.cutoff) basis(e.r, s.angular_cutoff, s.angular_basis, b);
     spherical_harmonics(e.x, e.y, e.z, s.degree, h);
   }
   for (int c = 0; c < s.angular; ++c) {
@@ -382,7 +387,7 @@ CURATOR_INLINE void edge_backward(const Shape& s, Weights w, Geometry<T> e,
   T gx = 0.0f, gy = 0.0f, gz = 0.0f;
   T b[kMaxBasis], db[kMaxBasis];
   if (primal(e.r) > 0.0f && primal(e.r) < s.cutoff) {
-    basis(e.r, s.cutoff, s.radial_basis, b, db);
+    basis(e.r, s.cutoff, radial_basis_count(s), b, db);
     T radial = 0.0f;
     for (int c = 0; c < s.radial; ++c) {
       const int offset = (e.pair * s.radial + c) * s.radial_basis;
@@ -397,7 +402,7 @@ CURATOR_INLINE void edge_backward(const Shape& s, Weights w, Geometry<T> e,
     gz = radial * e.z;
   }
   if (primal(e.r) > 0.0f && primal(e.r) < s.angular_cutoff) {
-    basis(e.r, s.angular_cutoff, s.angular_basis, b, db);
+    if (s.angular_cutoff != s.cutoff) basis(e.r, s.angular_cutoff, s.angular_basis, b, db);
     Cartesian<T> h[kMaxHarmonics];
     spherical_harmonics<Cartesian<T>>(
         {e.x, 1.0f, 0.0f, 0.0f}, {e.y, 0.0f, 1.0f, 0.0f},
