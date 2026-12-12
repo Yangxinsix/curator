@@ -262,3 +262,19 @@ def test_memory_limit_is_applied_to_selected_device(monkeypatch):
     monkeypatch.setenv("CURATOR_CUDA_MEMORY_FRACTION", "nan")
     with pytest.raises(ValueError, match="CURATOR_CUDA_MEMORY_FRACTION"):
         LAMMPS_MLIAP._configure_cuda_memory_fraction(2)
+
+
+def test_host_exchange_only_on_distributed_partitions():
+    owners = np.array([0, 1, 1, 0], dtype=np.int32)
+    single = periodic_graph(owners, nprocs=1)
+    single.host_exchange = True
+    single.tags = np.array([71, 15, 15, 71])
+    distributed = periodic_graph(owners, nprocs=2)
+    distributed.host_exchange = True
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    adapter.compute_forces(single)
+    assert not single.calls
+    adapter.compute_forces(distributed)
+    assert distributed.calls == ["forward", "forward", "reverse"]
+    np.testing.assert_allclose(single.eatoms, distributed.eatoms, atol=1e-6)
+    np.testing.assert_allclose(single.forces[0], distributed.forces[0], atol=1e-6)

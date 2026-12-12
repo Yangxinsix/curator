@@ -43,6 +43,12 @@ class PairMLIAP : public Pair {
   void *extract(const char *, int &) override;
   void *extract_peratom(const char *, int &) override;
 
+  void exchange_host_rows(double *, int, bool);
+  int pack_forward_comm(int, int *, double *, int, int *) override;
+  void unpack_forward_comm(int, int, double *) override;
+  int pack_reverse_comm(int, int, double *) override;
+  void unpack_reverse_comm(int, int *, double *) override;
+
   void clear_uncertainties();
   void clear_uncertainty_arrays();
   void set_uncertainty(const std::string &, double);

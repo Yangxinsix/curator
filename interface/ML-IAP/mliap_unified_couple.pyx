@@ -25,6 +25,7 @@ cdef extern from "pair.h" namespace "LAMMPS_NS":
 
 cdef extern from "pair_mliap.h" namespace "LAMMPS_NS":
     cdef cppclass PairMLIAP(Pair):
+        void exchange_host_rows(double *, int, bint) except +
         void clear_uncertainties()
         void clear_uncertainty_arrays()
         void set_uncertainty(const string &, double)
@@ -145,6 +146,49 @@ cdef class MLIAPDataPy:
     @property
     def zero_based_types(self):
         return True
+
+    @property
+    def host_exchange(self):
+        return True
+
+    def forward_exchange(self, copy_from, copy_to, vec_len):
+        self._exchange(copy_from, copy_to, vec_len, False)
+
+    def reverse_exchange(self, copy_from, copy_to, vec_len):
+        self._exchange(copy_from, copy_to, vec_len, True)
+
+    cdef void _exchange(self, src, dst, int width, bint reverse) except *:
+        cdef int owned = self.data.nlocal
+        cdef int total = self.data.ntotal
+        cdef np.ndarray[np.float64_t, ndim=2, mode="c"] rows
+        if self.data.pairmliap is NULL:
+            raise ValueError("ML-IAP host exchange requires a pair style")
+        if not isinstance(src, np.ndarray) or not isinstance(dst, np.ndarray):
+            # Never stage or dereference CUDA tensors in a host callback.
+            if (getattr(getattr(src, "device", None), "type", None) != "cpu" or
+                    getattr(getattr(dst, "device", None), "type", None) != "cpu"):
+                raise TypeError("ML-IAP host exchange requires CPU tensors or NumPy arrays")
+            src = src.detach().numpy()
+            dst = dst.detach().numpy()
+        if src.dtype != dst.dtype or src.dtype not in (np.float32, np.float64):
+            raise TypeError("ML-IAP host exchange requires matching float32 or float64 arrays")
+        if width <= 0 or dst.shape != (total, width) or not dst.flags.writeable:
+            raise ValueError("Expected a writable (ntotal, vec_len) destination")
+        if src.shape != (total, width) and (reverse or src.shape != (owned, width)):
+            raise ValueError("Invalid ML-IAP host exchange source shape")
+
+        # CommBrick communicates doubles. Preserve the input and convert the
+        # result back to the original dtype, including non-contiguous gradients.
+        # Empty ranks still enter every swap with a valid pointer.
+        rows = np.zeros((max(total, 1), width), dtype=np.float64)
+        if reverse:
+            rows[:total] = src
+        else:
+            rows[:owned] = src[:owned]
+        self.data.pairmliap.exchange_host_rows(<double *>rows.data, width, reverse)
+        if reverse:
+            rows[owned:] = 0.0
+        dst[...] = rows[:total]
 
     def update_pair_energy(self, eij):
         if self.npairs == 0:

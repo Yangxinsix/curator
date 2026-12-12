@@ -174,6 +174,9 @@ class LAMMPS_MLIAP(MLIAPUnified):
 
     @staticmethod
     def _supports_ghost_exchange(data) -> bool:
+        # The host single-rank adapter resolves periodic ghost tags locally.
+        if getattr(data, "host_exchange", False) and data.nprocs == 1:
+            return False
         return hasattr(data, "forward_exchange") and hasattr(data, "reverse_exchange")
 
     def _maybe_dump_debug(self, name: str, payload: Dict, arrays: Optional[Dict[str, np.ndarray]] = None):

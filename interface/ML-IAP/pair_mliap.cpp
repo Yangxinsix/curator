@@ -33,12 +33,15 @@
 #endif
 
 #include "atom.h"
+#include "comm.h"
 #include "error.h"
 #include "force.h"
 #include "info.h"
 #include "memory.h"
 #include "neighbor.h"
 
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 
@@ -115,6 +118,75 @@ void PairMLIAP::compute(int eflag, int vflag)
   // calculate stress
 
   if (vflag_fdotr) virial_fdotr_compute();
+}
+
+/* ----------------------------------------------------------------------
+   Host-only feature exchange. CommBrick walks swaps in order for forward
+   communication and in reverse for the adjoint. Subsequent swaps can read
+   ghosts populated by earlier swaps, so every callback uses the same rows.
+------------------------------------------------------------------------- */
+
+namespace {
+struct HostRows {
+  PairMLIAP *owner;
+  double *values;
+  int width;
+};
+
+// Never store a Python buffer on a pair object copied by Kokkos.
+thread_local HostRows host_rows{};
+}
+
+void PairMLIAP::exchange_host_rows(double *rows, int width, bool reverse)
+{
+  if (is_child || comm->style != Comm::BRICK)
+    error->all(FLERR, "ML-IAP host exchange requires a host pair and comm_style brick");
+  if (!rows || !data || width <= 0 || data->ntotal > INT_MAX / width || host_rows.owner)
+    error->one(FLERR, "Invalid ML-IAP host exchange buffer or nested exchange");
+
+  host_rows = {this, rows, width};
+  try {
+    if (reverse) comm->reverse_comm(this, width);
+    else comm->forward_comm(this, width);
+  } catch (...) {
+    host_rows = {};
+    throw;
+  }
+  host_rows = {};
+}
+
+int PairMLIAP::pack_forward_comm(int n, int *indices, double *buf, int, int *)
+{
+  if (host_rows.owner != this) return 0;
+  const int width = host_rows.width;
+  for (int i = 0; i < n; ++i)
+    std::copy_n(host_rows.values + indices[i] * width, width, buf + i * width);
+  return n * width;
+}
+
+void PairMLIAP::unpack_forward_comm(int n, int first, double *buf)
+{
+  if (host_rows.owner != this || !n) return;
+  const int width = host_rows.width;
+  std::copy_n(buf, n * width, host_rows.values + first * width);
+}
+
+int PairMLIAP::pack_reverse_comm(int n, int first, double *buf)
+{
+  if (host_rows.owner != this || !n) return 0;
+  const int width = host_rows.width;
+  std::copy_n(host_rows.values + first * width, n * width, buf);
+  return n * width;
+}
+
+void PairMLIAP::unpack_reverse_comm(int n, int *indices, double *buf)
+{
+  if (host_rows.owner != this) return;
+  const int width = host_rows.width;
+  for (int i = 0; i < n; ++i) {
+    double *target = host_rows.values + indices[i] * width;
+    for (int j = 0; j < width; ++j) target[j] += *buf++;
+  }
 }
 
 /* ----------------------------------------------------------------------
