@@ -50,3 +50,74 @@ def test_failed_run_finalizes_logger(tmp_path, monkeypatch):
         with loggers.lightning_logger(cfg, tmp_path, "painn", 1):
             raise RuntimeError("interrupted")
     assert events == ["failed"]
+
+
+def _monitor_cfg(*overrides):
+    from curator.config_utils import read_user_config
+
+    cfg = read_user_config(
+        {"training_backend": "jax", "data": {"datapath": "sample.traj"}},
+        overrides=["trainer.callbacks.model_checkpoint.monitor=val_forces_rmse", *overrides],
+    )
+    return runner.validate_config(cfg)
+
+
+def _settings(cfg):
+    return callbacks.settings(cfg, callbacks.resolve(cfg["trainer"]))
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_resume_legacy_custom_monitor_keeps_native_definition(flag):
+    from curator.backends.jax.tasks import torchmetrics
+
+    cfg = _monitor_cfg()
+    cfg["jax"]["torchmetrics"] = flag
+    saved = {"settings": {"best": {"monitor": "val_forces_rmse", "mode": "min"}}}
+    callbacks.restore_reporting(cfg, saved)
+    assert not torchmetrics.enabled(cfg)
+    assert "metrics" not in _settings(cfg)
+    assert _settings(cfg)["best"] == saved["settings"]["best"]
+
+
+def test_resume_rejects_switching_custom_metric_to_native_by_explicit_opt_out():
+    pytest.importorskip("jax")
+    from curator.backends.jax import checkpoint
+
+    cfg = _monitor_cfg()
+    saved = dict(format=checkpoint.FORMAT, progress={}, sampler={"batch_size": 1}, settings=_settings(cfg))
+    assert saved["settings"]["metrics"]
+    cfg["jax"].update(torchmetrics=False, lightning_logger=False)
+    callbacks.restore_reporting(cfg, saved)
+    assert loggers.logger_spec(cfg) is None
+    assert "metrics" not in _settings(cfg)
+    with pytest.raises(ValueError, match="settings changed"):
+        checkpoint.verify_resume(saved, {"settings": _settings(cfg)})
+
+
+def test_resume_old_explicit_torchmetrics_with_only_native_metrics():
+    pytest.importorskip("jax")
+    from curator.backends.jax import checkpoint
+
+    cfg = _monitor_cfg("task/outputs=energy_force_virial_per_species", "jax.torchmetrics=true")
+    # Legacy v2 saved the configured metric specs on explicit opt-in, even
+    # when all configured metrics were Curator per-atom or per-species scores.
+    old = _settings(cfg)
+    old["metrics"] = [out["metrics"] for out in cfg["task"]["outputs"]]
+    saved = dict(format=checkpoint.FORMAT, progress={}, sampler={"batch_size": 1}, settings=old)
+    callbacks.restore_reporting(cfg, saved)
+    checkpoint.verify_resume(saved, {"settings": _settings(cfg)})
+
+
+def test_resume_modern_python_config_retains_automatic_metric_reporting():
+    from curator.backends.jax.tasks import torchmetrics
+
+    cfg = runner.validate_config({
+        "data": {"datapath": "sample.traj"},
+        "task": {"outputs": [{"name": "forces", "metrics": {
+            "mae": {"_target_": "torchmetrics.regression.MeanAbsoluteError"},
+        }}]},
+    })
+    assert "torchmetrics" not in cfg["jax"] and torchmetrics.enabled(cfg)
+    saved = {"settings": _settings(cfg), "reporting": {"logger": None, "torchmetrics": True}}
+    callbacks.restore_reporting(cfg, saved)
+    assert torchmetrics.enabled(cfg)
