@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "nep_math.h"
+#include "nep_cuda.h"
 
 namespace {
 using namespace nep;

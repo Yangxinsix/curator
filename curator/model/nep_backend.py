@@ -14,7 +14,7 @@ from curator.model.nep import NEP
 def _compile_extension():
     from curator.native.extension import load_cuda_extension
 
-    return load_cuda_extension("nep", version=1)
+    return load_cuda_extension("nep", version=2)
 
 
 def _weights(model: NEP):

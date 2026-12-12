@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "mtp_math.h"
+#include "mtp_cuda.h"
 
 namespace {
 
@@ -81,7 +82,7 @@ __global__ void invariant_kernel(
     } else {
       const float inv = mtp::invariant(moments + offset, adjoint,
                                         families[feature], indices + 3 * feature, w);
-      features[entry] = inv;
+      if (features) features[entry] = inv;
       energy += w * inv;
     }
   }
@@ -109,8 +110,10 @@ __global__ void force_kernel(
       edge_gradient[3 * edge + i] = gradient[i].tangent;
     } else {
       edge_gradient[3 * edge + i] = gradient[i];
-      atomicAdd(forces + 3 * center + i, gradient[i]);
-      atomicAdd(forces + 3 * neighbor + i, -gradient[i]);
+      if (forces) {
+        atomicAdd(forces + 3 * center + i, gradient[i]);
+        atomicAdd(forces + 3 * neighbor + i, -gradient[i]);
+      }
     }
   }
 }
@@ -144,7 +147,7 @@ std::vector<torch::Tensor> evaluate(
     Graph graph, Basis basis, Upstream grad, const torch::Tensor& edge_diff,
     const torch::Tensor& types, const torch::Tensor& coefficients,
     const torch::Tensor& bias, const torch::Tensor& families,
-    const torch::Tensor& indices, bool need_edge) {
+    const torch::Tensor& indices, bool need_edge, bool edge_only = false) {
   constexpr bool backward = std::is_same_v<T, Dual>;
   constexpr int lanes = backward ? 2 : 1;
   const int width = coefficients.size(1);
@@ -159,8 +162,11 @@ std::vector<torch::Tensor> evaluate(
     grad_bias = torch::zeros_like(bias);
   } else {
     energies = torch::empty({graph.num_atoms}, options);
-    features = torch::empty({graph.num_atoms, width}, options);
-    forces = torch::zeros({need_edge ? types.numel() : 0, 3}, options);
+    // LAMMPS owns the force scatter and does not consume training features.
+    if (!edge_only) {
+      features = torch::empty({graph.num_atoms, width}, options);
+      forces = torch::zeros({need_edge ? types.numel() : 0, 3}, options);
+    }
   }
   auto edge_gradient = need_edge ? torch::empty_like(edge_diff) : torch::empty({0}, options);
 
@@ -175,7 +181,7 @@ std::vector<torch::Tensor> evaluate(
         graph, grad, m, coefficients.data_ptr<float>(), bias.data_ptr<float>(),
         families.data_ptr<int64_t>(), indices.data_ptr<int64_t>(), width, adj,
         backward ? nullptr : energies.data_ptr<float>(),
-        backward ? nullptr : features.data_ptr<float>(),
+        backward || edge_only ? nullptr : features.data_ptr<float>(),
         backward ? grad_coefficients.data_ptr<float>() : nullptr,
         backward ? grad_bias.data_ptr<float>() : nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -183,10 +189,11 @@ std::vector<torch::Tensor> evaluate(
   if (graph.num_edges > 0 && need_edge) {
     force_kernel<T><<<edge_blocks, threads, 0, stream>>>(
         graph, basis, grad, adj, edge_gradient.data_ptr<float>(),
-        backward ? nullptr : forces.data_ptr<float>());
+        backward || edge_only ? nullptr : forces.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if constexpr (backward) return {edge_gradient, grad_coefficients, grad_bias};
+  if (edge_only) return {energies, edge_gradient};
   return {energies, edge_gradient, forces, features};
 }
 
@@ -211,7 +218,7 @@ std::vector<torch::Tensor> mtp_forward_cuda(
     int64_t n_max,
     bool cosine_cutoff,
     const std::vector<torch::Tensor>& upstream,
-    bool need_edge) {
+    bool need_edge, bool edge_only) {
   c10::cuda::CUDAGuard guard(edge_diff.device());
   const Graph graph = {
       row_ptr.data_ptr<int64_t>(), centers.data_ptr<int64_t>(),
@@ -226,7 +233,7 @@ std::vector<torch::Tensor> mtp_forward_cuda(
       cosine_cutoff};
   if (upstream.empty()) {
     return evaluate<float>(graph, basis, {}, edge_diff, atom_types, linear_coefficients,
-                           atomic_bias, families, basis_indices, need_edge);
+                           atomic_bias, families, basis_indices, need_edge, edge_only);
   }
   auto get = [&](int index) -> const float* {
     return upstream[index].numel() ? upstream[index].data_ptr<float>() : nullptr;

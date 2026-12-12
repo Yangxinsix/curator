@@ -13,7 +13,7 @@
 namespace curator::dual {
 struct Dual {
   float value, tangent;
-  CURATOR_INLINE Dual() = default;
+  Dual() = default;
   CURATOR_INLINE Dual(float v, float d = 0.0f) : value(v), tangent(d) {}
   CURATOR_INLINE Dual& operator+=(Dual b) {
     value += b.value;

@@ -20,6 +20,7 @@ assert not {"torch", "jax", "lightning", "mcp"}.intersection(sys.modules)
 for resource in (
     "configs/train.yaml", "configs/evaluate.yaml", "_revision.txt",
     "simulate/engines/lammps/templates/default.in",
+    "native/mtp/mtp_cuda.h", "native/nep/nep_cuda.h",
     "native/dual.h", "native/mtp/mtp_math.h", "native/mtp/mtp_cuda.cu", "native/mtp/mtp.cpp",
     "native/nep/nep_math.h", "native/nep/nep_cuda.cu", "native/nep/nep.cpp",
     "native/nep/e3nn_LICENSE.txt",

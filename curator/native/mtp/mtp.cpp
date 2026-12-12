@@ -2,33 +2,7 @@
 
 #include <vector>
 
-std::vector<torch::Tensor> mtp_forward_cuda(
-    const torch::Tensor& row_ptr,
-    const torch::Tensor& centers,
-    const torch::Tensor& neighbors,
-    const torch::Tensor& edge_diff,
-    const torch::Tensor& atom_types,
-    const torch::Tensor& radial_weights,
-    const torch::Tensor& linear_coefficients,
-    const torch::Tensor& atomic_bias,
-    const torch::Tensor& families,
-    const torch::Tensor& basis_indices,
-    int64_t num_local,
-    double cutoff,
-    double radial_prefactor,
-    double cutoff_power,
-    double average_neighbors,
-    int64_t n_max,
-    bool cosine_cutoff,
-    const std::vector<torch::Tensor>& upstream,
-    bool need_edge);
-
-std::vector<torch::Tensor> mtp_energy_backward_cuda(
-    const torch::Tensor& atom_types,
-    const torch::Tensor& invariants,
-    const torch::Tensor& grad_atomic_energy,
-    const torch::Tensor& linear_coefficients,
-    const torch::Tensor& atomic_bias);
+#include "mtp_cuda.h"
 
 namespace {
 
@@ -37,6 +11,7 @@ void check_cuda_contiguous(const torch::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
+template <bool EdgeOnly>
 std::vector<torch::Tensor> mtp_forward(
     const torch::Tensor& row_ptr,
     const torch::Tensor& centers,
@@ -112,6 +87,9 @@ std::vector<torch::Tensor> mtp_forward(
   TORCH_CHECK(atom_types.numel() <= INT_MAX / 3 && edge_diff.size(0) <= INT_MAX / 3 &&
                   families.numel() <= INT_MAX / 3,
               "native MTP graph or descriptor exceeds its indexing range");
+  if (EdgeOnly) {
+    TORCH_CHECK(need_edge && upstream.empty(), "MTP edge-only evaluation requires edge gradients and no upstream");
+  }
   if (!upstream.empty()) {
     const int64_t counts[] = {num_local, edge_diff.numel(), atom_types.numel() * 3,
                               num_local * linear_coefficients.size(1)};
@@ -129,7 +107,7 @@ std::vector<torch::Tensor> mtp_forward(
       row_ptr, centers, neighbors, edge_diff, atom_types, radial_weights,
       linear_coefficients, atomic_bias, families, basis_indices, num_local,
       cutoff, radial_prefactor, cutoff_power, average_neighbors, n_max,
-      cosine_cutoff, upstream, need_edge);
+      cosine_cutoff, upstream, need_edge, EdgeOnly);
 }
 
 std::vector<torch::Tensor> mtp_energy_backward(
@@ -174,7 +152,9 @@ std::vector<torch::Tensor> mtp_energy_backward(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-  module.def("evaluate", &mtp_forward,
+  module.def("evaluate_edges", &mtp_forward<true>,
+             "MTP atomic energies and edge gradients for external scatter");
+  module.def("evaluate", &mtp_forward<false>,
              "Linear MTP evaluation and mixed force backward");
   module.def("energy_backward", &mtp_energy_backward,
              "Analytic linear MTP energy-loss parameter backward");

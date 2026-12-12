@@ -140,7 +140,7 @@ class _NativeMTPBackend:
     def _load_extension():
         from curator.native.extension import load_cuda_extension
 
-        return load_cuda_extension("mtp", version=3)
+        return load_cuda_extension("mtp", version=4)
 
     def support_reason(
         self, model: "MTP", data: properties.Type, n_local: Optional[int]
