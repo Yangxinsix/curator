@@ -64,3 +64,33 @@ def test_analytic_gradient_scale_is_live_and_applied_once():
         output = potential(batch)
         torch.testing.assert_close(output[p.forces][0], batch[p.edge_diff][0] * scale)
         assert p.precomputed_forces not in batch
+
+
+def test_mtp_local_species_shift_and_scale_ignore_ghosts():
+    from curator.model.mtp import MTP
+
+    representation = MTP(species=["Si", "O"], n_max=1).double()
+    with torch.no_grad():
+        representation.linear_coefficients.zero_()
+        representation.atomic_bias.fill_(1.5)
+    calibration = GlobalRescaleShift([
+        HeadConfig(key=p.energy, is_atomwise=True, atomwise_key=p.atomic_energy,
+                   scale_by=2., shift_by=None, per_species_scale={"O": 0.5, "Si": 4.},
+                   per_species_shift={"O": 1., "Si": -2.})
+    ]).double()
+    model = NeuralNetworkPotential(representation, output_modules=[calibration],
+                                   model_outputs=["all"]).eval()
+    batch = {
+        p.Z: torch.tensor([14, 8, 14]),
+        p.edge_idx: torch.tensor([[0, 1], [0, 2], [1, 0], [1, 2]]),
+        p.edge_diff: torch.tensor([[1.2, .1, 0.], [-.4, 1.4, .2],
+                                  [-1.2, -.1, 0.], [-1.6, 1.3, .2]], dtype=torch.double),
+        p.n_atoms: torch.tensor([2]), p.image_idx: torch.tensor([0, 0, 0]),
+    }
+    output = model.forward_with_lammps(batch, n_local=2, n_ghost=1)
+    expected = torch.tensor([10., 2.5], dtype=torch.double)
+    torch.testing.assert_close(output[p.atomic_energy], expected)
+    torch.testing.assert_close(output[p.energy], expected.sum().reshape(1))
+    normalized = calibration.unscale(output, force_process=True)
+    torch.testing.assert_close(normalized[p.atomic_energy], torch.full_like(expected, 1.5))
+    assert torch.equal(batch[p.Z], torch.tensor([14, 8, 14]))

@@ -189,10 +189,14 @@ class PerSpeciesShift(nn.Module):
         target_key = self._resolve_key(data)
         if not self.enabled or target_key not in data:
             return data
-        per_atom = self.values[data[properties.Z]]
+        # ML-IAP includes ghost species in Z but only local rows in the
+        # atomic readout. Structure shifts likewise use the local image map.
+        atomwise = self._use_atomwise_mode(target_key)
+        count = data[target_key].shape[0] if atomwise else data[properties.image_idx].shape[0]
+        per_atom = self.values[data[properties.Z][:count]]
         while per_atom.dim() < data[target_key].dim():
             per_atom = per_atom.unsqueeze(-1)
-        if self._use_atomwise_mode(target_key):
+        if atomwise:
             data[target_key] = data[target_key] + sign * per_atom
             return data
 
@@ -237,7 +241,7 @@ class PerSpeciesScale(nn.Module):
             return data
         if self.data_key != self.key and target_key == self.key:
             return data
-        factors = self.values[data[properties.Z]]
+        factors = self.values[data[properties.Z][:data[target_key].shape[0]]]
         while factors.dim() < data[target_key].dim():
             factors = factors.unsqueeze(-1)
         data[target_key] = data[target_key] * factors
@@ -537,7 +541,7 @@ class GlobalRescaleShift(nn.Module):
                 continue
             if getattr(sc, "data_key", sc.key) != sc.key and target_key == sc.key:
                 continue
-            factors = sc.values[data[properties.Z]]
+            factors = sc.values[data[properties.Z][:data[target_key].shape[0]]]
             while factors.dim() < data[target_key].dim():
                 factors = factors.unsqueeze(-1)
             data[target_key] = data[target_key] / factors
