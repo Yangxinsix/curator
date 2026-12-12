@@ -467,7 +467,7 @@ class LitNNP(pl.LightningModule):
     def on_save_checkpoint(self, checkpoint):
         # Never put raw data in model artifacts. A checkpoint taken between
         # updates remains valid for inference, but cannot replay partial inputs.
-        if self._pending_batches:
+        if getattr(self, "_pending_batches", None):
             checkpoint["pending_microbatches"] = len(self._pending_batches)
         checkpoint['data_params'] = self.config.data
         checkpoint['model_params'] = self.config.model
