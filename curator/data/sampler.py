@@ -59,6 +59,18 @@ class _ReplicaIndex(int):
     """Carry the marker when an older DataLoader fetches one frame at a time."""
 
 
+class DistributedValidationSampler(DistributedSampler):
+    """Keep equal evaluation lengths without counting Torch's padded indices."""
+
+    def __iter__(self):
+        # DistributedSampler pads before taking a strided slice for each rank.
+        # Mark by global slot, not by index, since equal frames can be genuine.
+        size = len(self.dataset)
+        for offset, idx in enumerate(super().__iter__()):
+            position = self.rank + offset * self.num_replicas
+            yield idx if position < size else _ReplicaIndex(idx)
+
+
 class ReplicaBatch(list):
     """A complete DDP batch repeated solely to keep all ranks in step."""
 
@@ -69,8 +81,8 @@ class ReplicaBatch(list):
 class ReplicaAwareDataset(Dataset):
     """Carry DDP tail markers through batched fetching and worker processes.
 
-    Use with BucketBatchSampler. Repeated frames still have the correct shapes
-    and labels for collective operations, but are excluded by graph_mask.
+    BucketBatchSampler and DistributedValidationSampler mark duplicate slots.
+    Their shapes and labels survive fetching, but graph_mask excludes them.
     """
 
     def __init__(self, dataset):
