@@ -327,17 +327,19 @@ def _read_sqlite(path, frames, columns, split):
 
 
 def _read_npz(path, columns, expected):
-    """Read indexed teacher labels and the optional generation policy version.
+    """Read indexed teacher labels and their numerical generation settings.
 
     Flat atom axes allow ragged structures without pickled object arrays.
     A full Hessian stores only its per-frame blocks, concatenated in C order.
     """
-    packing = None
+    policy = {}
     with np.load(path, allow_pickle=False) as archive:
         if expected is not None:
             saved = json.loads(str(archive["metadata"])) if "metadata" in archive else None
             if isinstance(saved, dict):
-                packing = saved.pop("periodic_packing", None)
+                for key in ("periodic_packing", "jax_default_matmul_precision"):
+                    if key in saved:
+                        policy[key] = saved.pop(key)
             if saved != expected:
                 raise ValueError(f"Stale teacher metadata in {path}. Use task.distill.overwrite=true to regenerate.")
         counts = np.asarray(archive["n_atoms"])
@@ -370,7 +372,7 @@ def _read_npz(path, columns, expected):
                 values = array.reshape(len(ids), *tail)
             for (_, _, labels), value in zip(records, values, strict=True):
                 labels[column] = value
-    return dict(zip(map(int, ids), records)), packing
+    return dict(zip(map(int, ids), records)), policy
 
 
 def _write_npz(path, rows, columns, metadata, *, replace):
@@ -421,27 +423,37 @@ def _offline(path, frames, plan, generate, options, *, split, resuming=False):
         metadata.update(seed=plan.identity["seed"], probes=plan.identity["probes"])
     replace = bool(generate and options.get("overwrite"))
     rows = {}
-    packing = PERIODIC_PACKING_VERSION if generate and metadata["dtype"] == "float32" else None
+    policy = {}
+    if generate:
+        import jax
+
+        # Inference uses the teacher's dtype, which may differ from the student's.
+        policy["jax_default_matmul_precision"] = jax.config.jax_default_matmul_precision
+        if metadata["dtype"] == "float32":
+            policy["periodic_packing"] = PERIODIC_PACKING_VERSION
     if path.exists() and not replace:
         rows, previous = _read_npz(path, columns, metadata if generate else None)
-        if packing is not None and previous != packing:
-            # A checkpoint pins the entire teacher file by hash. Keep a complete
-            # cache for that run, but never append periodic labels across policies.
-            if any(f.pbc.any() for f in frames):
-                if not resuming or any(f.index not in rows for f in frames):
-                    raise ValueError(
-                        f"Stale teacher metadata in {path} because FP32 periodic packing changed. "
-                        "Use task.distill.overwrite=true to regenerate."
-                    )
-                warnings.warn("Resuming with cached teacher labels from a different FP32 periodic "
-                              f"packing policy in {path}. Keeping the checkpoint's original labels.",
-                              RuntimeWarning, stacklevel=2)
-            # Appending isolated frames must preserve the policy of existing rows.
-            packing = previous
+        packing_changed = previous.get("periodic_packing") != policy.get("periodic_packing")
+        periodic = packing_changed and any(f.pbc.any() for f in frames)
+        changes = ["FP32 periodic packing"] if periodic else []
+        if previous.get("jax_default_matmul_precision") != policy.get("jax_default_matmul_precision"):
+            changes.append("jax_default_matmul_precision")
+        # A resumed checkpoint pins a complete teacher file by hash. Never
+        # append new rows across policies. Training reports matmul changes once.
+        if changes and (not resuming or any(f.index not in rows for f in frames)):
+            raise ValueError(
+                f"Stale teacher metadata in {path} because {' and '.join(changes)} changed. "
+                "Use task.distill.overwrite=true to regenerate."
+            )
+        if periodic:
+            warnings.warn("Resuming with cached teacher labels from a different FP32 periodic "
+                          f"packing policy in {path}.", RuntimeWarning, stacklevel=2)
+        # Appending isolated frames must preserve the policy of existing rows.
+        if packing_changed:
+            policy = previous
     elif not generate:
         raise FileNotFoundError(path)
-    if packing is not None:
-        metadata["periodic_packing"] = packing
+    metadata.update(policy)
 
     missing = {}
     for frame in frames:

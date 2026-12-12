@@ -301,3 +301,52 @@ def test_isolated_legacy_teacher_cache_remains_usable(tmp_path, dtype):
     saved["metadata"] = json.dumps(metadata)
     np.savez(path, **saved)
     distill.prepare(cfg, _frames(), load_teacher=lambda _: pytest.fail("unexpected teacher call"))
+
+
+def test_teacher_matmul_precision_reuses_complete_resume_but_prevents_mixed_rows(tmp_path):
+    import json
+    import warnings
+
+    key = "jax_default_matmul_precision"
+    cfg = _config(tmp_path)
+    path = tmp_path / "distill_dataset" / "dataset.npz"
+
+    def no_teacher(_):
+        pytest.fail("unexpected regeneration")
+
+    with jax.default_matmul_precision(None):
+        distill.prepare(cfg, _frames(), load_teacher=_teacher)
+        with np.load(path, allow_pickle=False) as archive:
+            saved = dict(archive)
+        metadata = json.loads(str(saved["metadata"]))
+        assert metadata.pop(key) is None
+        saved["metadata"] = json.dumps(metadata)
+        np.savez(path, **saved)
+        distill.prepare(cfg, _frames(), load_teacher=no_teacher)
+
+    original = path.read_bytes()
+    with jax.default_matmul_precision("highest"):
+        with pytest.raises(ValueError, match=f"{key} changed.*overwrite"):
+            distill.prepare(cfg, _frames(), load_teacher=no_teacher)
+        fixed = _config(tmp_path)
+        fixed["task"]["distill"] = {"teacher_labels_path": str(path)}
+        distill.prepare(fixed, _frames(), load_teacher=no_teacher)
+
+        resume = dict(cfg, jax={"resume": "last.npz"})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            distill.prepare(resume, _frames(), load_teacher=no_teacher)
+        extra = _frames()
+        extra["train"][0].index = 25
+        resume["task"]["distill"]["resume"] = True
+        with pytest.raises(ValueError, match=f"{key} changed"):
+            distill.prepare(resume, extra, load_teacher=no_teacher)
+        assert path.read_bytes() == original
+
+        fresh = _config(tmp_path)
+        fresh["task"]["distill"]["overwrite"] = True
+        distill.prepare(fresh, _frames(), load_teacher=_teacher)
+        with np.load(path, allow_pickle=False) as archive:
+            assert json.loads(str(archive["metadata"]))[key] == "highest"
+    with jax.default_matmul_precision(None), pytest.raises(ValueError, match=f"{key} changed"):
+        distill.prepare(_config(tmp_path), _frames(), load_teacher=no_teacher)

@@ -34,18 +34,27 @@ def _count_usage(usage, batch):
         counts[name] += int(mask.sum())
 
 
-def _record_periodic_packing(progress, domains, dtype, *, resuming):
+def _record_precision(progress, domains, dtype, *, resuming):
+    """Record runtime policy without changing JAX settings or checkpoint identity."""
+    precision = jax.config.jax_default_matmul_precision
+    previous = progress.get("jax_default_matmul_precision")
+    progress["jax_default_matmul_precision"] = precision
+    if dtype != "float32":
+        return
+    changes = []
+    if previous != precision:
+        changes.append(f"jax_default_matmul_precision={precision!r} (previously {previous!r})")
     frames = (frame for domain in domains.values() for split in (domain.train, domain.validation)
               for frame in split)
-    if dtype != "float32" or not any(frame.pbc.any() for frame in frames):
-        return
-    if resuming and progress.get("periodic_packing") != PERIODIC_PACKING_VERSION:
+    if any(frame.pbc.any() for frame in frames):
+        if progress.get("periodic_packing") != PERIODIC_PACKING_VERSION:
+            changes.append(f"FP32 periodic packing v{PERIODIC_PACKING_VERSION}")
+        progress["periodic_packing"] = PERIODIC_PACKING_VERSION
+    if resuming and changes:
         warnings.warn(
-            f"Resuming with FP32 periodic packing v{PERIODIC_PACKING_VERSION}. The checkpoint used "
-            "a different or unrecorded policy. Periodic predictions and training may differ from "
-            "an uninterrupted run.", RuntimeWarning, stacklevel=2,
+            f"Resuming with {', '.join(changes)}. FP32 results may differ from an uninterrupted run.",
+            RuntimeWarning, stacklevel=2,
         )
-    progress["periodic_packing"] = PERIODIC_PACKING_VERSION
 
 
 def _accumulate(totals, parts):
@@ -144,7 +153,7 @@ def _train(cfg, devices):
             train_totals={}, bucket_usage={},
         )
     del initial
-    _record_periodic_packing(progress, domains, dtype, resuming=bool(resume))
+    _record_precision(progress, domains, dtype, resuming=bool(resume))
     info = dict(
         **identity, pretrained_model=(saved.get("pretrained_model", False) if saved else
                                       (cfg.get("model_path") or {}).get("mode") == "model"),

@@ -188,8 +188,8 @@ def test_resume_checks_min_epochs_and_rejects_unrelated_best(tmp_path):
     assert destination.read_bytes() == source.read_bytes()
 
 
-def test_fp32_periodic_packing_warns_and_resumes_legacy_progress(tmp_path):
-    pytest.importorskip("jax")
+def test_fp32_precision_warns_once_and_resumes_legacy_progress(tmp_path):
+    jax = pytest.importorskip("jax")
     pytest.importorskip("optax")
     from curator.backends.jax import checkpoint
 
@@ -213,17 +213,33 @@ def test_fp32_periodic_packing_warns_and_resumes_legacy_progress(tmp_path):
             "trainer": {"max_epochs": 1, "max_steps": steps},
         })
 
-    first = train("first", 1)
+    key = "jax_default_matmul_precision"
+    with jax.default_matmul_precision(None):
+        first = train("first", 1)
+    assert first[key] is None
+    assert json.loads((tmp_path / "first" / "manifest.json").read_text())["progress"][key] is None
+    with jax.default_matmul_precision("highest"):
+        with pytest.warns(RuntimeWarning, match=f"{key}='highest'") as notices:
+            changed = train("highest", 2, first["last_model_path"])
+        assert len(notices) == 1
+        assert jax.config.jax_default_matmul_precision == "highest"
+    assert checkpoint.metadata(changed["last_model_path"])["progress"][key] == "highest"
+    assert json.loads((tmp_path / "highest" / "manifest.json").read_text())["progress"][key] == "highest"
+
     with np.load(first["last_model_path"], allow_pickle=False) as archive:
         saved = dict(archive)
     metadata = json.loads(str(saved["metadata"]))
     assert metadata["progress"].pop("periodic_packing") == 2
+    assert metadata["progress"].pop(key) is None
     saved["metadata"] = json.dumps(metadata)
     legacy = tmp_path / "legacy.npz"
     np.savez(legacy, **saved)
-    with pytest.warns(RuntimeWarning, match="Resuming with FP32 periodic packing v2"):
-        resumed = train("resumed", 2, str(legacy))
+    with jax.default_matmul_precision(None):
+        with pytest.warns(RuntimeWarning, match="Resuming with FP32 periodic packing v2") as notices:
+            resumed = train("resumed", 2, str(legacy))
+    assert len(notices) == 1 and key not in str(notices[0].message)
     progress = checkpoint.metadata(resumed["last_model_path"])["progress"]
+    assert progress[key] is None
     assert progress["step"] == 2 and progress["periodic_packing"] == 2
 
 
@@ -234,15 +250,38 @@ def test_packing_warnings_only_for_affected_runs(dtype, pbc, version):
     import warnings
     from types import SimpleNamespace
 
-    pytest.importorskip("jax")
+    jax = pytest.importorskip("jax")
     pytest.importorskip("optax")
-    from curator.backends.jax.train.engine import _record_periodic_packing
+    from curator.backends.jax.train.engine import _record_precision
 
     frame = SimpleNamespace(pbc=np.array([False, pbc, False]))
     domains = {"replay": SimpleNamespace(train=[], validation=[]),
                "main": SimpleNamespace(train=[], validation=[frame])}
     progress = {} if version is None else {"periodic_packing": version}
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(), jax.default_matmul_precision(None):
         warnings.simplefilter("error")
-        _record_periodic_packing(progress, domains, dtype, resuming=True)
+        _record_precision(progress, domains, dtype, resuming=True)
     assert progress.get("periodic_packing") == version
+
+
+def test_runtime_matmul_precision_is_observed_without_overriding_jax():
+    import warnings
+
+    jax = pytest.importorskip("jax")
+    pytest.importorskip("optax")
+    from curator.backends.jax.train.engine import _record_precision
+
+    key = "jax_default_matmul_precision"
+    progress = {}
+    with warnings.catch_warnings(), jax.default_matmul_precision("highest"):
+        warnings.simplefilter("error")
+        _record_precision(progress, {}, "float32", resuming=False)
+        _record_precision(progress, {}, "float32", resuming=True)
+        assert progress[key] == "highest"
+    with warnings.catch_warnings(), jax.default_matmul_precision(None):
+        warnings.simplefilter("error")
+        _record_precision(progress.copy(), {}, "float64", resuming=True)
+        with pytest.warns(RuntimeWarning, match="jax_default_matmul_precision=None"):
+            _record_precision(progress, {}, "float32", resuming=True)
+        _record_precision(progress, {}, "float32", resuming=True)
+        assert progress[key] is None and jax.config.jax_default_matmul_precision is None
