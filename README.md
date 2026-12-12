@@ -85,6 +85,11 @@ The current development branch requires Python 3.10 or newer.
 > [!NOTE]
 > GPU packages are platform-specific. Confirm that the PyTorch, CUDA, and cuEquivariance builds are compatible before installing acceleration extras.
 
+For the source checkout, see [training, data and deployment checks](docs/integration.md)
+for shared frame IDs, checkpoint compatibility and reproducible comparisons.
+Use `python -m pip install -e '.[jax]'` for JAX PaiNN, `.[selection]` for DIRECT
+and `.[mcp]` for the MCP server.
+
 ## Quick start
 
 ### 1. Train a LiFePO₄ model on CPU
@@ -149,7 +154,9 @@ Installing CURATOR provides the following commands:
 | Command | Purpose |
 |---|---|
 | `curator-train` | Train, resume, or fine-tune a potential; optionally deploy the best checkpoint. |
-| `curator-simulate` | Run configured MD, optimization, NEB, TorchSim, or LAMMPS exploration. |
+| `curator-tmptrain` | Run the lightweight training loop with the shared model and loss definitions. |
+| `curator-simulate` | Run supported ASE and TorchSim tasks. See the [simulation inventory](docs/selection_and_branch_inventory.md) for engine limits. |
+| `curator-mcp` | Start the optional MCP server. |
 | `curator-select` | Compute features and select an informative batch from a structure pool. |
 | `curator-label` | Label selected structures with a configured electronic-structure calculator. |
 | `curator-evaluate` | Evaluate checkpoints or ensembles and export metrics, plots, and predictions. |
