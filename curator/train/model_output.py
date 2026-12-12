@@ -9,6 +9,7 @@ from omegaconf import OmegaConf
 from curator.data import properties
 from .metrics import AtomsMetric
 from .sampling import OutputSampler
+from .reduction import observation_layout, weighted_sum
 
 class ModelOutput(nn.Module):
     """ Base class for model outputs."""
@@ -56,10 +57,9 @@ class ModelOutput(nn.Module):
         )
         if metrics is not None:
             self.train_metrics = nn.ModuleDict(metrics)
-            self.val_metrics = nn.ModuleDict({k: copy.copy(v) for k, v in metrics.items()})
-            self.test_metrics = nn.ModuleDict({k: copy.copy(v) for k, v in metrics.items()})
+            self.val_metrics = nn.ModuleDict({k: v.clone() for k, v in metrics.items()})
+            self.test_metrics = nn.ModuleDict({k: v.clone() for k, v in metrics.items()})
             
-            # here we found a serious bug that deepcopy is not working in hydra instantiate!!!
             self.metrics = {
                 "train": self.train_metrics,
                 "val": self.val_metrics,
@@ -115,94 +115,113 @@ class ModelOutput(nn.Module):
         target_value = self._flatten_value(target[self.target_property])
         return pred_value, target_value
 
-    def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True) -> torch.Tensor:
-        if self.loss_weight == 0:
-            return 0.0
+    def _label_key(self):
+        return None if self.is_penalty else self.target_property
 
-        pred_value, target_value = self._resolve_value_pair(pred, target, apply_sampling=True)
-        if self.is_penalty:
-            loss = self.loss_weight * pred_value.square().mean()
-            num_obs = 1
-        elif self.loss_fn is not None:
-            if self.per_atom_loss and target is not None and properties.n_atoms in target:
-                n_atoms = self._flatten_value(target[properties.n_atoms])
-                if torch.is_tensor(n_atoms) and pred_value.shape[:1] == n_atoms.shape[:1]:
-                    scale = n_atoms.to(dtype=pred_value.dtype, device=pred_value.device)
-                    if pred_value.dim() > 1:
-                        scale = scale.reshape(scale.shape + (1,) * (pred_value.dim() - 1))
-                    pred_value = pred_value / scale
-                    target_value = target_value / scale
-            if getattr(self.loss_fn, "requires_batch", False):
-                loss = self.loss_weight * self.loss_fn(pred_value, target_value, target)
-            else:
-                loss = self.loss_weight * self.loss_fn(pred_value, target_value)
-            num_obs = target_value.view(-1).shape[0]
-        else:
-            return 0.0
+    def _skip_loss(self, target):
+        missing = self.loss_fn is None or target is None or self.target_property not in target
+        return self.loss_weight == 0 or (not self.is_penalty and missing)
 
-        self.loss += loss.item() * num_obs
-        self.num_obs += num_obs
+    def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True):
+        if self._skip_loss(target):
+            # Keep a zero path to the model on a rank with no local labels.
+            value = self._flatten_value(pred[self.prediction_property])
+            loss = value.reshape(-1)[:0].sum()
+            return (loss, loss.new_zeros((), dtype=torch.long)) if return_num_obs else loss
 
-        if return_num_obs:
-            return loss, num_obs
-        return loss
+        predictions, batch = self._resolve_inputs(pred, target, apply_sampling=True)
+        batch = batch or {}
+        raw = predictions[self.prediction_property]
+        prediction = self._flatten_value(raw)
+        reference = (torch.zeros_like(prediction) if self.is_penalty
+                     else self._flatten_value(batch[self.target_property]))
+        if prediction.shape != reference.shape:
+            if prediction.numel() != reference.numel():
+                raise ValueError(f"Incompatible {self.name} prediction and target shapes: "
+                                 f"{prediction.shape}, {reference.shape}")
+            reference = reference.reshape_as(prediction)
+        if prediction.ndim == 0:
+            prediction, reference = prediction.reshape(1), reference.reshape(1)
+        indices = None
+        if self.sampler.enabled():
+            indices = predictions.get(self.sampler.sample_indices_key(self.prediction_property))
+        reference = reference.to(prediction)
+        valid, weight, graph = observation_layout(
+            batch, self.target_property, reference, label=self._label_key(),
+            sample_indices=indices, blocks=raw if isinstance(raw, list) else None,
+        )
+        if self.per_atom_loss and properties.n_atoms in batch:
+            n = batch[properties.n_atoms].reshape(-1)[graph].to(prediction).clamp_min(1)
+            scale = n.reshape((-1,) + (1,) * (prediction.ndim - 1))
+            prediction, reference = prediction / scale, reference / scale
+
+        loss_fn = None if self.is_penalty else self.loss_fn
+        if getattr(loss_fn, "reduction", None) in ("mean", "sum"):
+            # Keep the caller's loss module and its configured reduction intact.
+            loss_fn = copy.copy(loss_fn)
+            loss_fn.reduction = "none"
+        numerator, count = weighted_sum(
+            loss_fn, prediction, reference, batch, valid, weight, graph,
+        )
+        numerator = numerator * self.loss_weight
+        if getattr(self.loss_fn, "reduction", None) == "sum":
+            count = (count > 0).long()
+        loss = numerator / count.clamp_min(1)
+        self.loss = self.loss + numerator.detach()
+        self.num_obs = self.num_obs + count
+        return (loss, count) if return_num_obs else loss
 
     def update_metrics(self, pred: Dict, target: Dict, subset: str) -> None:
-        # If metrics is None, do nothing
-        if self.metrics is None:
-            return
-        
-        # If the subset does not exist (e.g. "train", "val", "test"), skip
-        if subset not in self.metrics:
-            return
+        self.calculate_metrics(pred, target, subset)
 
-        pred, target = self._resolve_inputs(pred, target, apply_sampling=False)
-        pred_value = self._flatten_value(pred[self.prediction_property])
-        target_value = self._flatten_value(target[self.target_property])
-        
-        for metric in self.metrics[subset].values():
-            if isinstance(metric, AtomsMetric):
-                metric(pred, target)
-            else:
-                metric(
-                    pred_value,
-                    target_value,
-                )
-
-    def calculate_metrics(self, pred: Dict, target: Dict, subset: str) -> None:
-        if self.metrics is None:
+    def calculate_metrics(self, pred: Dict, target: Dict, subset: str, *, metrics=None):
+        if metrics is None:
+            if self.metrics is None or subset not in self.metrics:
+                return {}
+            metrics = self.metrics[subset]
+        if not metrics or (self._label_key() is not None and self._label_key() not in target):
             return {}
-
         pred, target = self._resolve_inputs(pred, target, apply_sampling=False)
-        pred_value = self._flatten_value(pred[self.prediction_property]).detach()
-        target_value = self._flatten_value(target[self.target_property]).detach()
-        
+        p = self._flatten_value(pred[self.prediction_property]).detach()
+        y = self._flatten_value(target[self.target_property]).detach().reshape_as(p)
+        valid, _, _ = observation_layout(target, self.target_property, y, label=self._label_key())
+        filtered = p[valid], y[valid]
+        if not filtered[0].numel():
+            return {}
         batch_val = OrderedDict()
-        for k in self.metrics[subset]:
-            if isinstance(self.metrics[subset][k], AtomsMetric):
-                metric = self.metrics[subset][k](pred, target)
-                for k2, v in metric.items():
-                    batch_val[f"{subset}_{self.name}_{k2}"] = v
+        for name, metric in metrics.items():
+            if isinstance(metric, AtomsMetric):
+                keep = valid.reshape(len(y), -1).all(dim=1)
+                metadata = getattr(metric, "size_key", getattr(metric, "label_key", None))
+                inputs = {metric.value_key: p[keep]}
+                labels = {metric.value_key: y[keep]}
+                if metadata is not None:
+                    inputs[metadata] = labels[metadata] = target[metadata][keep]
+                values = metric(inputs, labels)
             else:
-                metric = self.metrics[subset][k](
-                    pred_value,
-                    target_value,
-                )
-                batch_val[f"{subset}_{self.name}_{k}"] = metric
-        
+                values = {name: metric(*filtered)}
+            for key, result in values.items():
+                batch_val[f"{subset}_{self.name}_{key}"] = result
         return batch_val
-    
+
     def accumulate_loss(self):
-        loss = self.loss / self.num_obs
-        return loss
-    
+        if torch.is_tensor(self.num_obs):
+            return self.loss / self.num_obs.clamp_min(1)
+        return 0.0
+
     def accumulate_metrics(self, subset):
         if self.metrics is None or subset not in self.metrics:
             return {}
         
         all_metrics = {}
         for k, v in self.metrics[subset].items():
-            all_metrics[k] = v.compute()
+            if not v.update_called:
+                continue
+            result = v.compute()
+            if isinstance(result, dict):
+                all_metrics.update(result)
+            else:
+                all_metrics[k] = result
         return all_metrics
     
     def reset_loss(self) -> None:
@@ -221,22 +240,6 @@ class ModelOutput(nn.Module):
             for k in self.metrics[subset]:
                 self.metrics[subset][k].reset()
     
-    # # def register_key(self,)
-    
-    # def add_metrics(self, name: str, metric: Metric, subset: Optional[str]=None) -> None:
-    #     if subset is None:
-    #         for k1 in self.metrics:
-    #             self.metrics[k1][name] = metric
-    #     else:
-    #         self.metrics[subset][name] = metric
-    
-    # def update_metrics(self, metric_dict: Dict[str, Metric], subset: Optional[str]=None) -> None:
-    #     if subset is None:
-    #         for k1 in self.metrics:
-    #             self.metrics[k1].update(metric_dict)
-    #     else:
-    #         self.metrics[subset].update(metric_dict)
-
 
 class DistillOutput(ModelOutput):
     """Minimal teacher-student distillation loss for a single property."""
@@ -423,23 +426,9 @@ class DistillOutput(ModelOutput):
             target_property=self.target_property,
         )
 
-    def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True) -> torch.Tensor:
-        student_value, target_value = self._resolve_value_pair(pred, target, apply_sampling=True)
-        num_obs = student_value.view(-1).shape[0]
-        zero = student_value.new_zeros(())
+    def _label_key(self):
+        # A missing experimental target does not mask a teacher prediction.
+        return None if self.teacher_model_path else self.teacher_property
 
-        if self.loss_weight == 0 or (self.only_train and not self.training):
-            if return_num_obs:
-                return zero, num_obs
-            return zero
-
-        if getattr(self.loss_fn, "requires_batch", False):
-            loss = self.loss_weight * self.loss_fn(student_value, target_value, target)
-        else:
-            loss = self.loss_weight * self.loss_fn(student_value, target_value)
-        self.loss += loss.item() * num_obs
-        self.num_obs += num_obs
-
-        if return_num_obs:
-            return loss, num_obs
-        return loss
+    def _skip_loss(self, target):
+        return self.loss_weight == 0 or (self.only_train and not self.training)

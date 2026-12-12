@@ -1,0 +1,135 @@
+"""Observation masks and additive reductions for Curator training objectives."""
+
+from collections import OrderedDict
+
+import torch
+from torch import distributed as dist
+
+from curator.data import properties as p
+from curator.data.atoms_data import is_atomwise_target
+from .losses import SpeciesBalancedLoss, StructureBalancedLoss
+
+
+def observation_layout(batch, key, value, *, label=None, sample_indices=None, blocks=None):
+    """Map graph weights and availability onto target rows, never onto predictions.
+
+    Labels are normally masked per graph. Node padding and non-finite target
+    components are independent omissions. Neither sample nor domain weight
+    changes the count of actual observations.
+    """
+    counts = batch.get(p.n_atoms)
+    mask = batch.get("masks", {}).get(label) if label is not None else None
+    graph_mask = batch.get("graph_mask")
+    device = value.device
+    if counts is not None:
+        graphs = counts.numel()
+    elif graph_mask is not None:
+        graphs = graph_mask.numel()
+    elif mask is not None:
+        graphs = mask.numel()
+    else:
+        graphs = value.shape[0]
+    active = torch.ones(graphs, device=device, dtype=torch.bool)
+    for flag in (graph_mask, mask):
+        if flag is not None:
+            active = active & flag.reshape(-1).to(device=device, dtype=torch.bool)
+    weight = torch.ones(graphs, device=device, dtype=value.dtype)
+    for name in ("weight", "domain_weight"):
+        if name in batch:
+            weight = weight * torch.as_tensor(batch[name], device=device, dtype=value.dtype).reshape(-1)
+
+    graph = torch.arange(graphs, device=device)
+    atomwise = is_atomwise_target(key) or key in (p.energy_hessian, p.energy_hessian_projected)
+    if blocks is not None:
+        # A sampled Hessian has one [samples, selected atoms, xyz] block per graph.
+        graph = torch.cat([graph[i].expand(b.numel() // value.shape[-1]) for i, b in enumerate(blocks)])
+    elif atomwise and p.image_idx in batch:
+        graph = batch[p.image_idx].reshape(-1).to(device=device)
+    elif atomwise and counts is not None:
+        graph = torch.repeat_interleave(graph, counts.reshape(-1).to(device=device))
+    valid = active[graph]
+    if atomwise and blocks is None and "node_mask" in batch:
+        valid = valid & batch["node_mask"].to(device=device)
+    if sample_indices is not None and blocks is None:
+        graph, valid = graph[sample_indices], valid[sample_indices]
+
+    row_shape = (-1,) + (1,) * (value.ndim - 1)
+    if key == p.energy_hessian_projected and counts is not None:
+        row_shape = (1, -1, 1)
+    valid = valid.reshape(row_shape).expand_as(value)
+    if label is not None:
+        valid = valid & torch.isfinite(value)
+    return valid, weight[graph].reshape(row_shape), graph
+
+
+def weighted_sum(loss_fn, prediction, target, batch, valid, weight, graph):
+    """Return the weighted numerator and unweighted valid denominator."""
+    # Mask before arithmetic so NaN targets cannot poison mixed derivatives.
+    prediction = prediction.masked_fill(~valid, 0)
+    target = target.masked_fill(~valid, 0)
+    if loss_fn is None:
+        errors = prediction.square()  # penalty
+    elif isinstance(loss_fn, (SpeciesBalancedLoss, StructureBalancedLoss)):
+        errors = loss_fn.loss_fn(prediction, target)
+        if errors.ndim == 0:
+            raise ValueError("Balanced losses require a nested loss with reduction='none'.")
+        values = errors.flatten(1).mean(dim=1) if errors.ndim > 1 else errors
+        present = valid.reshape(valid.shape[0], -1).all(dim=1)
+        groups = batch[p.Z].reshape(-1) if isinstance(loss_fn, SpeciesBalancedLoss) else graph
+        _, group = torch.unique(groups, return_inverse=True)
+        totals = values.new_zeros(values.shape).index_add_(0, group, values * weight.flatten() * present)
+        n = values.new_zeros(values.shape).index_add_(0, group, present.to(values.dtype))
+        return (totals / n.clamp_min(1)).sum(), (n > 0).sum()
+    else:
+        if getattr(loss_fn, "requires_batch", False):
+            errors = loss_fn(prediction, target, batch)
+        else:
+            errors = loss_fn(prediction, target)
+        if errors.ndim == 0:
+            # Opaque custom scalar losses have no way to remove rows or
+            # distribute individual weights once reduction has happened.
+            if not valid.all() or not torch.all(weight == weight.flatten()[0]):
+                raise ValueError("Masks or nonuniform weights require a loss with reduction='none'.")
+            return errors * weight.flatten()[0] * valid.numel(), valid.sum()
+        if errors.shape != valid.shape:
+            # Vector losses emit one error per vector, not one per Cartesian component.
+            if errors.shape != valid.shape[:-1]:
+                raise ValueError(f"Cannot align loss shape {errors.shape} with mask {valid.shape}.")
+            valid = valid.all(dim=-1)
+            weight = weight.squeeze(-1)
+    return (errors * weight).masked_fill(~valid, 0).sum(), valid.sum()
+
+
+def combine_losses(parts, subset, *, sync=False):
+    """Reduce microbatches by valid observations, with DDP gradient compensation.
+
+    Each part is a pair of dictionaries (local means, counts). The total is a
+    sum of separate target means. No single count can normalize both energies
+    and force components. Rebuild it only after reducing each target.
+    """
+    total = f"{subset}_total_loss"
+    keys = [key for key in parts[0][0] if key != total]
+    counts = torch.stack([sum(count[key] for _, count in parts) for key in keys])
+    sums = torch.stack([sum(loss[key] * count[key] for loss, count in parts) for key in keys])
+    if sync and dist.is_available() and dist.is_initialized():
+        # One collective for all outputs, including those absent on this rank.
+        stats = torch.stack((sums.detach().double(), counts.double()))
+        dist.all_reduce(stats)
+        # DDP averages parameter gradients. Preserve the global forward value,
+        # but differentiate only the local sum, multiplied by world size.
+        sums = stats[0].to(sums.dtype) + (sums - sums.detach()) * dist.get_world_size()
+        counts = stats[1].long()
+    means = sums / counts.clamp_min(1)
+    loss_dict = OrderedDict([(total, means.sum()), *zip(keys, means.unbind())])
+    counts_dict = OrderedDict([(total, counts.sum()), *zip(keys, counts.unbind())])
+    return loss_dict, counts_dict
+
+
+def loss_fn(outputs, pred, batch, subset, *, scale_factor=None, sync=True):
+    """Shared loss path for Lightning and the compatibility training loop."""
+    means, counts = {}, {}
+    for output in outputs:
+        key = f"{subset}_{output.name}_loss"
+        mean, counts[key] = output.calculate_loss(pred, batch, True)
+        means[key] = mean if scale_factor is None else mean * scale_factor(output, batch)
+    return combine_losses([(means, counts)], subset, sync=sync)

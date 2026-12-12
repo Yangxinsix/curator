@@ -5,11 +5,12 @@ from typing import List, Optional, Dict, Type, Any, Union, Tuple
 from curator.data import properties
 from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
+from curator.train.reduction import loss_fn
+from curator.train.train import move_batch
 import warnings
 import pytorch_lightning as pl
 from omegaconf import DictConfig
 import logging
-from collections import OrderedDict
 from ase.data import atomic_numbers, chemical_symbols
 
 logger = logging.getLogger(__name__)    # console output
@@ -106,19 +107,19 @@ class LitNNP(pl.LightningModule):
         logger.debug(f"Model parameters: {sum(p.numel() for p in self.model.parameters() if p.requires_grad):,d}")
     
     def loss_fn(self, pred: Dict, batch: Dict, subset: str):
-        loss_dict = OrderedDict()
-        loss_dict[subset + '_total_loss'] = 0.0
-        num_obs_dict = OrderedDict()
-        num_obs_dict[subset + '_total_loss'] = 1
-        for output in self.outputs:
-            key = subset + '_' + output.name + '_loss'
-            loss_dict[key], num_obs_dict[key] = output.calculate_loss(pred, batch, True)
-            loss_scale = self._loss_scale_factor(output, batch)
-            if loss_scale != 1.0:
-                loss_dict[key] = loss_dict[key] * loss_scale
-            loss_dict[subset + '_total_loss'] += loss_dict[key]
-            
-        return loss_dict, num_obs_dict
+        return loss_fn(self.outputs, pred, batch, subset, scale_factor=self._loss_scale_factor)
+
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        if self._is_combined_batch(batch):
+            return {key: move_batch(value, device) for key, value in batch.items()}
+        if isinstance(batch, dict) and properties.n_atoms in batch:
+            return move_batch(batch, device)
+        return super().transfer_batch_to_device(batch, device, dataloader_idx)
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        mark_consumed = getattr(self.trainer.datamodule, "mark_consumed", None)
+        if callable(mark_consumed):
+            mark_consumed()
 
     def _is_combined_batch(self, batch: Dict) -> bool:
         if not isinstance(batch, dict):
@@ -126,22 +127,6 @@ class LitNNP(pl.LightningModule):
         if properties.n_atoms in batch:
             return False
         return all(isinstance(v, dict) for v in batch.values())
-
-    def _apply_batch_weight(self, loss_dict: Dict, num_obs_dict: Dict, batch: Dict) -> None:
-        weight = self._get_batch_weight(batch)
-        if weight == 1.0:
-            return
-        for k in list(loss_dict.keys()):
-            loss_dict[k] = loss_dict[k] * weight
-
-    def _get_batch_weight(self, batch: Dict) -> float:
-        weight = batch.get("weight", 1.0)
-        if torch.is_tensor(weight):
-            return float(weight.mean().item())
-        try:
-            return float(weight)
-        except Exception:
-            return 1.0
 
     def _build_domain_loss_scales(self) -> Dict[str, Dict[str, float]]:
         scales_by_domain: Dict[str, Dict[str, float]] = {}
@@ -327,7 +312,6 @@ class LitNNP(pl.LightningModule):
         if debug:
             self._log_rescale_debug("train", batch=unscaled_batch, pred=pred, note="post-unscale")
         loss_dict, num_abs_dict = self.loss_fn(pred, unscaled_batch, 'train')
-        self._apply_batch_weight(loss_dict, num_abs_dict, batch)
 
         scaled_pred = pred
         for layer in self.rescale_layers[::-1]:
@@ -360,7 +344,6 @@ class LitNNP(pl.LightningModule):
         if debug:
             self._log_rescale_debug("val", batch=unscaled_batch, pred=unscaled_pred, note="post-unscale")
         loss_dict, num_abs_dict = self.loss_fn(unscaled_pred, unscaled_batch, 'val')
-        self._apply_batch_weight(loss_dict, num_abs_dict, batch)
         for k in loss_dict.keys():
             self.log(
                 k,
@@ -405,7 +388,6 @@ class LitNNP(pl.LightningModule):
         if debug:
             self._log_rescale_debug("test", batch=unscaled_targets, pred=unscaled_pred, note="post-unscale")
         loss_dict, num_abs_dict = self.loss_fn(unscaled_pred, unscaled_targets, 'test')
-        self._apply_batch_weight(loss_dict, num_abs_dict, batch)
         for k in loss_dict.keys():
             self.log(
                 k,
