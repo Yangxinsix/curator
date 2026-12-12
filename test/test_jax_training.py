@@ -20,6 +20,10 @@ from curator.backends.jax import runner
     ({"data": {"heads": ["energy", "other"]}}, "data.heads"),
     ({"jax": {"buckets": [{"graphs": 1, "atoms": 2, "edges": 8}]}}, "jax.buckets"),
     ({"model_path": "mace:other"}, "model_path"),
+    ({"trainer": {"strategy": "ddp"}}, "trainer.strategy"),
+    ({"model": {"output_modules": [{"_target_": "curator.layer.DirectForce"}]}}, "output_modules"),
+    ({"task": {"optimizer": {"lr": 0}}}, "task.optimizer"),
+    ({"data": {"max_neighbors": -1}}, "max_neighbors"),
 ])
 def test_incompatible_config_fails_before_dataset_access(options, field):
     with pytest.raises(ValueError, match=field):
@@ -62,6 +66,7 @@ def test_checkpoint_resume_and_evaluation(tmp_path):
     assert resumed["step"] == expected["step"] == 20
     assert resumed["lr"] == expected["lr"] < .002
     assert resumed["metrics"] == expected["metrics"]
+    assert resumed["bucket_usage"]["3x5x4"]["steps"] == 20
     assert json.loads((tmp_path / "resumed" / "split.json").read_text()) == {
         "train": list(range(5)), "validation": [5, 6], "test": [],
     }

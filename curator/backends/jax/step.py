@@ -74,20 +74,35 @@ def make_step(model, calibration, weights, tx, *, clip=10.0, decay=0.995, use_nu
     def loss(params, batch):
         return objective(model, params, batch, calibration, weights)
 
-    @jax.jit
-    def update(params, ema, state, batch, lr, step):
-        (value, totals), grads = jax.value_and_grad(loss, has_aux=True)(params, batch)
+    def advance(params, ema, state, grads, lr, step):
         if clip:
             norm = jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree.leaves(grads)))
             ratio = jnp.minimum(1.0, clip / (norm + 1.0e-6))
             grads = jax.tree.map(lambda x: ratio * x, grads)
         updates, state = tx.update(grads, state, params)
         params = jax.tree.map(lambda p, u: p - lr * u, params, updates)
+        if not decay:
+            return params, params, state
         alpha = decay
         if use_num_updates:
             # torch_ema increments the update count before evaluating decay.
             alpha = jnp.minimum(alpha, (step + 2.0) / (step + 11.0))
         ema = jax.tree.map(lambda old, new: old - (1 - alpha) * (old - new), ema, params)
-        return params, ema, state, value, totals
+        return params, ema, state
+
+    @jax.jit
+    def update(params, ema, state, batch, lr, step):
+        (value, totals), grads = jax.value_and_grad(loss, has_aux=True)(params, batch)
+        # Zero loss alone would still decay weights and apply Adam momentum.
+        labels = batch["masks"]
+        weighted = (batch["weight"] > 0) & batch["graph_mask"]
+        valid = ((labels["energy"] & (weights[0] > 0)) |
+                 (labels["forces"] & (weights[1] > 0)))
+        updated = jax.lax.cond(
+            jnp.any(weighted & valid),
+            lambda: advance(params, ema, state, grads, lr, step),
+            lambda: (params, ema, state),
+        )
+        return (*updated, value, totals)
 
     return update

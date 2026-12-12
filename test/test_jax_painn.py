@@ -83,7 +83,15 @@ def compare_torch(batch, rep, model, cal, *, atol=1e-8, rtol=1e-7):
         check("grad." + name, grads[name], parameter.grad)
     tx = optimizer()
     step = make_step(model, cal, weights, tx)
-    result, _, _, _, totals = step(params, params, tx.init(params), batch, 0.0005, 0)
+    result, ema, state, _, totals = step(params, params, tx.init(params), batch, 0.0005, 0)
+    if hasattr(jax, "no_tracing"):
+        # The warmed shape must accept new optimizer state without retracing.
+        with jax.no_tracing():
+            step(result, ema, state, batch, 0.0005, 1)
+    blank = dict(batch, masks={k: np.zeros_like(v) for k, v in batch["masks"].items()})
+    skipped = step(result, ema, state, blank, 0.0005, 1)
+    for before, after in zip(jax.tree.leaves((result, ema, state)), jax.tree.leaves(skipped[:3])):
+        np.testing.assert_array_equal(before, after)
     assert int(totals["energy_count"]) == int(em.sum())
     assert int(totals["forces_count"]) == int(fm.sum() * 3)
     torch.nn.utils.clip_grad_norm_(rep.parameters(), 10.)
