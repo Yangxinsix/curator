@@ -6,7 +6,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-test/*
+test/**
 !test/**/
 !test/*.py
 !test/**/*.py

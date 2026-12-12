@@ -47,3 +47,14 @@ The local backend runner currently supports:
 
 Prediction/probe calls never install dependencies as a side effect. Runtime
 dependency installation must be explicit.
+
+## Binary wheels
+
+A wheel can run host adapters and existing virtual environments without a
+project file. Explicit shared-base sync creates missing environments under
+`$XDG_CACHE_HOME/curator/runtimes/<base-id>` (default cache root
+`~/.cache`). The ID distinguishes the calling Python prefix and ABI.
+Use an explicit `runtime_root` when switching the shared base interpreter.
+Isolated sync uses the editable source reference in each backend project.
+Pass the absolute path to this checkout's `runtimes` directory as
+`runtime_root` for that mode. Listing runtimes never creates files.

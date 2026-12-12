@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import importlib.metadata
 import os
@@ -128,7 +129,17 @@ def _repo_root() -> Path:
 
 
 def _runtime_root(runtime_root: Optional[str] = None) -> Path:
-    return Path(runtime_root).expanduser().resolve() if runtime_root else _repo_root() / "runtimes"
+    if runtime_root:
+        return Path(runtime_root).expanduser().resolve()
+    checkout = _repo_root() / "runtimes"
+    if (checkout / "mace" / "pyproject.toml").is_file():
+        return checkout
+    # A binary wheel has no editable checkout. Never install a virtual
+    # environment under site-packages or share it across base interpreters.
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    base = f"{sys.prefix}:{sys.implementation.cache_tag}"
+    key = hashlib.sha256(base.encode()).hexdigest()[:16]
+    return cache.expanduser().resolve() / "curator" / "runtimes" / key
 
 
 def _venv_python(project_dir: Path) -> Path:
@@ -453,10 +464,10 @@ def sync_backend_runtime(
         )
         write_json(result_path, result)
         return result
-    if not spec.pyproject_exists:
+    if normalized_mode == "isolated" and not spec.pyproject_exists:
         result = error_result(
             "RuntimeUnavailable",
-            f"Backend runtime project is missing pyproject.toml: {Path(spec.project_dir) / 'pyproject.toml'}",
+            f"Isolated sync needs a source checkout. Pass runtime_root pointing at its runtimes directory. Missing {Path(spec.project_dir) / 'pyproject.toml'}.",
             artifacts=artifacts,
             runtime=asdict(spec),
         )
@@ -539,6 +550,7 @@ def sync_backend_runtime(
         write_json(result_path, result)
         return result
 
+    project_dir.mkdir(parents=True, exist_ok=True)
     venv_command = [
         uv_executable,
         "venv",
@@ -714,16 +726,6 @@ def run_backend_runtime(
         )
         write_json(result_path, result)
         return result
-    if not spec.pyproject_exists:
-        result = error_result(
-            "RuntimeUnavailable",
-            f"Backend runtime project is missing pyproject.toml: {Path(spec.project_dir) / 'pyproject.toml'}",
-            artifacts={**artifacts, "result": str(result_path)},
-            runtime=asdict(spec),
-        )
-        write_json(result_path, result)
-        return result
-
     command = [*spec.command, "--request", str(request_path), "--out", str(run_dir)]
     env = os.environ.copy()
     env["PYTHONPATH"] = (
@@ -734,7 +736,6 @@ def run_backend_runtime(
     try:
         completed = subprocess.run(
             command,
-            cwd=spec.project_dir,
             env=env,
             capture_output=True,
             text=True,
