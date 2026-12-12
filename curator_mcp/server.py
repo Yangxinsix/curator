@@ -575,14 +575,19 @@ def collect_train_workflow_result(out: str) -> Dict[str, Any]:
 
 def build_server():
     try:
-        from mcp.server.fastmcp import FastMCP
+        try:
+            from mcp.server.mcpserver import MCPServer
+        except ModuleNotFoundError as exc:
+            if exc.name != "mcp.server.mcpserver":
+                raise
+            from mcp.server.fastmcp import FastMCP as MCPServer
     except ImportError as exc:  # pragma: no cover - depends on optional extra.
         raise RuntimeError(
             "The MCP Python package is not installed. Install CURATOR with "
             "`pip install -e '.[mcp]'` or install `mcp` in this environment."
         ) from exc
 
-    mcp = FastMCP("curator")
+    mcp = MCPServer("curator")
 
     mcp.tool()(curator_evaluate_help)
     mcp.tool()(curator_evaluate)

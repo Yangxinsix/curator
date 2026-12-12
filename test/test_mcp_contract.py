@@ -16,7 +16,11 @@ def test_config_and_optional_server(tmp_path):
     assert cfg.run_path == str(tmp_path)
     assert train.build_train_config(opts).training_backend == "torch"
     pytest.importorskip("mcp")
-    assert server.build_server() is not None
+    import asyncio
+    tools = asyncio.run(server.build_server().list_tools())
+    names = [tool.name for tool in tools]
+    assert len(names) == len(set(names))
+    assert {"curator_evaluate", "start_train_model", "deploy_model", "predict_model"} <= set(names)
 
 
 def test_evaluate_dispatch(monkeypatch):
