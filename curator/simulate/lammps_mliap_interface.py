@@ -66,6 +66,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
             self, 
             model: Union[NeuralNetworkPotential, LitNNP],
             element_types: Optional[List[str]] = None,
+            head: Optional[int] = None,
             **kwargs,
         ):
         super().__init__()
@@ -77,8 +78,12 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.rcutfac = 0.5 * float(reference_model.representation.cutoff)
         self.ndescriptors = 1
         self.nparams = 1
-        self.dtype = torch.get_default_dtype()
-        self.device = "cpu"
+        self.head = head
+        self.dtype = next(
+            (param.dtype for param in reference_model.parameters() if param.is_floating_point()),
+            torch.float64,
+        )
+        self.device = torch.device("cpu")
         self.initialized = False
         self.step = 0
         models_to_convert = list(base_model.models) if isinstance(base_model, EnsembleModel) else [base_model]
@@ -262,7 +267,10 @@ class LAMMPS_MLIAP(MLIAPUnified):
 
     def _initialize_device(self, data):
         try:
-            elems = data.elems
+            # A rank without atoms can have a NULL element pointer.
+            is_cuda = getattr(data, "is_cuda", None)
+            if is_cuda is None:
+                is_cuda = bool(data.nlocal) and self._is_cuda_array(data.elems)
         except Exception as exc:
             raise RuntimeError(
                 "Failed to inspect MLIAP data backend. "
@@ -270,18 +278,15 @@ class LAMMPS_MLIAP(MLIAPUnified):
                 "(for example by installing cupy or another DLPack-capable bridge)."
             ) from exc
 
-        if self._is_cuda_array(elems) and not self.config.force_cpu:
-            if not torch.cuda.is_available():
-                if not self.config.allow_cpu:
-                    raise ValueError(
-                        "LAMMPS provided GPU-backed MLIAP data, but torch.cuda is unavailable. "
-                        "Set CURATOR_ALLOW_CPU=true to force CPU execution."
-                    )
-                device = torch.device("cpu")
-            else:
-                local_rank = self._local_rank() % max(torch.cuda.device_count(), 1)
-                torch.cuda.set_device(local_rank)
-                device = torch.device(f"cuda:{local_rank}")
+        if is_cuda:
+            if self.config.force_cpu or not torch.cuda.is_available():
+                raise ValueError(
+                    "GPU-backed ML-IAP buffers require CUDA Torch. "
+                    "Use a host LAMMPS backend for CPU execution."
+                )
+            local_rank = self._local_rank() % max(torch.cuda.device_count(), 1)
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
         else:
             device = torch.device("cpu")
 
@@ -292,28 +297,31 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.initialized = True
 
     def compute_forces(self, data):
-        natoms = data.nlocal
-        npairs = data.npairs
+        natoms = int(data.nlocal)
+        n_ghost = int(getattr(data, "ntotal", natoms)) - natoms
+        if min(natoms, n_ghost, data.npairs) < 0:
+            raise ValueError("ML-IAP supplied invalid atom or pair counts")
+        self.step += 1
+        self._manage_profiling()
+
+        descriptor = getattr(self, "_neighbor_species", False)
+        exchange = self._supports_ghost_exchange(data)
+        if n_ghost and exchange and getattr(self, "_mixed_species_modes", False):
+            raise ValueError("ML-IAP ensemble members require incompatible ghost layouts")
+        # Empty ranks must still enter all forward AND reverse MPI exchanges.
+        # Isolated atoms on a nonempty rank still have finite onsite energies.
+        if not natoms:
+            data.energy = 0.
+            self._write_uncertainties(data, {}, 0)
+            if descriptor or not exchange:
+                return
 
         if not self.initialized:
             self._initialize_device(data)
 
-        self.step += 1
-        self._manage_profiling()
-
-        if natoms == 0 or (npairs <= 1 and not getattr(self, "_neighbor_species", False)):
-            return
-
         with timer("total_step", enabled=self.config.debug_time):
-            n_ghost = int(getattr(data, "ntotal", natoms) - natoms)
-            use_ghost_exchange = self._supports_ghost_exchange(data)
-            if getattr(self, "_neighbor_species", False):
-                # Local descriptors need the neighbor element, but no hidden
-                # state exchange. Keep original pair indices for writeback.
-                use_ghost_exchange = True
-            elif n_ghost and use_ghost_exchange and getattr(self, "_mixed_species_modes", False):
-                raise ValueError("ML-IAP ensemble members require incompatible ghost layouts")
-
+            # Local descriptors consume ghost species but do not exchange features.
+            use_ghost_exchange = descriptor or exchange
             with timer("prepare_batch", enabled=self.config.debug_time):
                 batch = self._prepare_batch(data, use_ghost_exchange)
 
@@ -325,10 +333,9 @@ class LAMMPS_MLIAP(MLIAPUnified):
                     n_ghost=n_ghost,
                     use_ghost_exchange=use_ghost_exchange,
                 )
+                if not natoms:
+                    return
                 atom_energies, pair_forces = out['atomic_energy'], out['edge_forces']
-
-                if self.device.type != "cpu":
-                    torch.cuda.synchronize()
 
                 if getattr(self.config, "debug_dump_dir", ""):
                     self._maybe_dump_debug(
@@ -377,52 +384,52 @@ class LAMMPS_MLIAP(MLIAPUnified):
     def _prepare_batch(self, data, use_ghost_exchange: bool):
         """Prepare the input batch for the CURATOR model."""
         nlocal = int(data.nlocal)
-        if use_ghost_exchange:
-            count = nlocal
-            if getattr(self, "_neighbor_species", False):
-                count = int(getattr(data, "ntotal", len(data.elems)))
-                if count < nlocal or len(data.elems) < count:
-                    raise ValueError("ML-IAP descriptor needs species for local and ghost atoms")
+        count = nlocal
+        if getattr(self, "_neighbor_species", False):
+            count = int(getattr(data, "ntotal", nlocal))
+            if count < nlocal or (count and (data.elems is None or len(data.elems) < count)):
+                raise ValueError("ML-IAP descriptor needs species for local and ghost atoms")
+        if count:
             elems = self._map_element_types(data.elems[:count]).to(self.device)
-            pair_i = self._to_torch(data.pair_i, dtype=torch.int64, device=self.device)
-            pair_j = self._to_torch(data.pair_j, dtype=torch.int64, device=self.device)
-            edge_index = torch.stack([pair_i, pair_j], dim=0).T
         else:
-            elems = self._map_element_types(data.elems[:nlocal]).to(self.device)
-            pair_i = self._to_torch(data.pair_i, dtype=torch.int64)
-            pair_j = self._to_torch(data.pair_j, dtype=torch.int64)
-            tags = self._to_torch(data.tags, dtype=torch.int64)
+            elems = torch.empty(0, dtype=torch.long, device=self.device)
 
-            local_tags = tags[:nlocal]
-            owned_index_by_tag = {int(tag): idx for idx, tag in enumerate(local_tags.cpu().tolist())}
-            mapped_j = []
-            for j in pair_j.cpu().tolist():
-                mapped = owned_index_by_tag.get(int(tags[j].item()))
-                if mapped is None:
+        # Native list storage may be NULL or left over from a previous step.
+        if data.npairs:
+            pair_i = self._to_torch(data.pair_i, dtype=torch.long, device=self.device)
+            pair_j = self._to_torch(data.pair_j, dtype=torch.long, device=self.device)
+            edge_diff = self._to_torch(data.rij, dtype=self.dtype, device=self.device)
+            if (pair_i.shape != (data.npairs,) or pair_j.shape != (data.npairs,)
+                    or edge_diff.shape != (data.npairs, 3)):
+                raise ValueError("ML-IAP pair arrays disagree with npairs")
+            mapped_j = pair_j
+            if not use_ghost_exchange and getattr(data, "ntotal", None) != nlocal:
+                tags = self._to_torch(data.tags, dtype=torch.long).cpu().tolist()
+                owners = {tag: idx for idx, tag in enumerate(tags[:nlocal])}
+                try:
+                    mapped = [owners[tags[j]] for j in pair_j.cpu().tolist()]
+                except KeyError as exc:
                     raise ValueError(
                         "MLIAP batch contains ghost neighbors whose tags are not owned locally; "
                         "the current non-KOKKOS mliap fallback only supports local-owned graph indexing."
-                    )
-                mapped_j.append(mapped)
-
-            edge_index = torch.stack(
-                [
-                    pair_i.to(self.device),
-                    torch.as_tensor(mapped_j, dtype=torch.int64, device=self.device),
-                ],
-                dim=0,
-            ).T
+                    ) from exc
+                mapped_j = torch.tensor(mapped, dtype=torch.long, device=self.device)
+            edge_index = torch.stack([pair_i, mapped_j], dim=1)
+        else:
+            edge_index = torch.empty((0, 2), dtype=torch.long, device=self.device)
+            pair_i, pair_j = edge_index.unbind(1)
+            edge_diff = torch.empty((0, 3), dtype=self.dtype, device=self.device)
 
         if getattr(self.config, "debug_dump_dir", ""):
             arrays = {
-                "raw_pair_i": self._to_torch(data.pair_i, dtype=torch.int64).cpu().numpy(),
-                "raw_pair_j": self._to_torch(data.pair_j, dtype=torch.int64).cpu().numpy(),
-                "raw_elems": self._to_torch(data.elems, dtype=torch.int64).cpu().numpy(),
+                "raw_pair_i": pair_i.cpu().numpy(),
+                "raw_pair_j": pair_j.cpu().numpy(),
+                "raw_elems": self._to_torch(data.elems).cpu().numpy() if count else np.empty(0, dtype=int),
                 "edge_index": edge_index.detach().cpu().numpy(),
-                "edge_diff": self._to_torch(data.rij, dtype=self.dtype).cpu().numpy(),
+                "edge_diff": edge_diff.detach().cpu().numpy(),
                 "atomic_numbers": elems.detach().cpu().numpy(),
             }
-            if hasattr(data, "tags"):
+            if count and getattr(data, "tags", None) is not None:
                 arrays["raw_tags"] = self._to_torch(data.tags, dtype=torch.int64).cpu().numpy()
 
             self._maybe_dump_debug(
@@ -439,42 +446,62 @@ class LAMMPS_MLIAP(MLIAPUnified):
                     "edge_j_max": int(edge_index[:, 1].max().item()) if edge_index.numel() else 0,
                     "edge_i_ge_nlocal": int((edge_index[:, 0] >= nlocal).sum().item()) if edge_index.numel() else 0,
                     "edge_j_ge_nlocal": int((edge_index[:, 1] >= nlocal).sum().item()) if edge_index.numel() else 0,
-                    "has_tags": bool(hasattr(data, "tags")),
+                    "has_tags": "raw_tags" in arrays,
                 },
                 arrays=arrays,
             )
 
-        return {
-            "n_atoms": torch.as_tensor(nlocal, dtype=torch.int64, device=self.device).unsqueeze(0),
-            "_n_pairs": torch.as_tensor(data.npairs, dtype=torch.int64, device=self.device).unsqueeze(0),
-            "_edge_index": edge_index,
-            "_edge_difference": self._to_torch(data.rij, dtype=self.dtype, device=self.device),
-            "atomic_numbers": elems,
+        batch = {
+            properties.n_atoms: torch.tensor([nlocal], dtype=torch.long, device=self.device),
+            properties.n_pairs: torch.tensor([data.npairs], dtype=torch.long, device=self.device),
+            properties.edge_idx: edge_index,
+            properties.edge_diff: edge_diff,
+            properties.Z: elems,
         }
+        if getattr(self, "head", None) is not None:
+            batch[properties.domain] = torch.tensor([self.head], dtype=torch.long, device=self.device)
+            batch[properties.domain_atom] = batch[properties.domain].expand(nlocal)
+        return batch
 
     def _write_core_outputs(self, data, output, natoms):
-        """Write energies and forces back to the MLIAP data object."""
-        atom_energies = output[properties.atomic_energy]
-        pair_forces = output[properties.edge_forces]
-        if self.dtype == torch.float32:
-            pair_forces = pair_forces.double()
-
-        atom_energies_local = atom_energies[:natoms].detach()
-        if self.device.type == "cuda":
-            pair_forces_out = pair_forces.detach()
-        else:
-            pair_forces_out = pair_forces.detach().cpu().double().numpy()
-
-        try:
-            if self.device.type == "cuda":
-                data.eatoms = atom_energies_local
+        """Write energies in ilist order and force derivatives in original pair order."""
+        energies = output[properties.atomic_energy].detach().flatten()
+        forces = output[properties.edge_forces].detach()
+        if forces.shape != (data.npairs, 3):
+            raise ValueError("ML-IAP needs edge_forces of shape (npairs, 3)")
+        if energies.numel() < natoms:
+            raise ValueError("ML-IAP needs atomic_energy for every local atom")
+        energies = energies[:natoms]
+        nlist = int(getattr(data, "nlistatoms", natoms))
+        if nlist:
+            indices = getattr(data, "iatoms", None)
+            values = energies
+            if indices is not None:
+                index = self._to_torch(indices[:nlist], dtype=torch.long, device=energies.device)
+                values = energies.index_select(0, index)
+            if values.shape != (nlist,):
+                raise ValueError("ML-IAP iatoms and nlistatoms disagree")
+            target = getattr(data, "eatoms", None)
+            if target is None:
+                # The host wrapper exposes a write-only setter.
+                data.eatoms = values.cpu().double().numpy()
             else:
-                data.eatoms = atom_energies_local.cpu().double().numpy()
-        except Exception:
-            logging.debug("Skipping per-atom energy writeback for current MLIAP backend.")
+                # Kokkos returns a borrowed view from a read-only property.
+                dest = self._to_torch(target)
+                if dest.shape != values.shape:
+                    raise ValueError("ML-IAP eatoms and nlistatoms disagree")
+                dest.copy_(values)
 
-        data.energy = float(torch.sum(atom_energies[:natoms]).item())
-        data.update_pair_forces(pair_forces_out)
+        data.energy = float(energies.sum().item())
+        if not data.npairs:
+            return  # Pre-existing ML-IAP wrappers may dereference fij[0] unconditionally.
+        forces = forces.double().contiguous()
+        if forces.is_cuda:
+            torch.cuda.synchronize(forces.device)
+            data.update_pair_forces(forces)
+            torch.cuda.synchronize(forces.device)
+        else:
+            data.update_pair_forces(forces.numpy())
 
     def _write_uncertainties(self, data, output, natoms):
         if hasattr(data, "clear_uncertainties"):

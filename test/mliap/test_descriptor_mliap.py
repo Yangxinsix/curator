@@ -56,7 +56,10 @@ def test_descriptor_mliap_keeps_ghost_species_but_only_local_energy(name, count)
     deployed.compute_forces(data)
     assert data.eatoms.shape == (1,)
     assert data.energy == pytest.approx(original[p.energy].item())
-    np.testing.assert_allclose(captured[0], grad.detach().numpy(), atol=1e-6, rtol=1e-5)
+    if count:
+        np.testing.assert_allclose(captured[0], grad.detach().numpy(), atol=1e-6, rtol=1e-5)
+    else:
+        assert not captured and grad.shape == (0, 3)
     data.elems = data.elems[:1]
     with pytest.raises(ValueError, match="ghost atoms"):
         deployed.compute_forces(data)

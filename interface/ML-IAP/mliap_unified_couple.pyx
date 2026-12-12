@@ -135,11 +135,19 @@ cdef class MLIAPDataPy:
         self.data = NULL
 
     def update_pair_energy(self, eij):
-        cdef double[:] eij_arr = eij
+        if self.npairs == 0:
+            return
+        cdef double[::1] eij_arr = eij
+        if eij_arr.shape[0] != self.npairs:
+            raise ValueError("Expected one energy per pair")
         update_pair_energy(self.data, &eij_arr[0])
 
     def update_pair_forces(self, fij):
+        if self.npairs == 0:
+            return
         cdef double[:, ::1] fij_arr = fij
+        if fij_arr.shape[0] != self.npairs or fij_arr.shape[1] != 3:
+            raise ValueError("Expected forces of shape (npairs, 3)")
         update_pair_forces(self.data, &fij_arr[0][0])
 
     def clear_uncertainties(self):
@@ -165,6 +173,8 @@ cdef class MLIAPDataPy:
         if self.data.pairmliap is NULL:
             return
         values_arr = np.ascontiguousarray(values, dtype=np.float64).reshape(-1)
+        if values_arr.size == 0:
+            return
         c_key = key.encode("utf-8")
         self.data.pairmliap.set_uncertainty_array(
             c_key,
@@ -208,6 +218,8 @@ cdef class MLIAPDataPy:
 
     @write_only_property
     def eatoms(self, value):
+        if self.nlistatoms == 0:
+            return
         if self.data.eatoms is NULL:
             raise ValueError("attempt to set NULL eatoms")
         cdef double[:] eatoms_view = <double[:self.nlistatoms]> &self.data.eatoms[0]
@@ -269,6 +281,8 @@ cdef class MLIAPDataPy:
 
     @property
     def elems(self):
+        if self.ntotal == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.elems is NULL:
             return None
         return np.asarray(<int[:self.ntotal]> &self.data.elems[0])
@@ -293,6 +307,8 @@ cdef class MLIAPDataPy:
 
     @property
     def iatoms(self):
+        if self.natomneigh == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.iatoms is NULL:
             return None
         return np.asarray(<int[:self.natomneigh]> &self.data.iatoms[0])
@@ -311,6 +327,8 @@ cdef class MLIAPDataPy:
 
     @property
     def tags(self):
+        if self.ntotal == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.tags is NULL:
             return None
         return np.asarray(<int[:self.ntotal]> &self.data.tags[0])
@@ -321,6 +339,8 @@ cdef class MLIAPDataPy:
 
     @property
     def pair_i(self):
+        if self.npairs == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.pair_i is NULL:
             return None
         return np.asarray(<int[:self.npairs]> &self.data.pair_i[0])
@@ -331,18 +351,24 @@ cdef class MLIAPDataPy:
 
     @property
     def jatoms(self):
+        if self.npairs == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.jatoms is NULL:
             return None
         return np.asarray(<int[:self.npairs]> &self.data.jatoms[0])
 
     @property
     def jelems(self):
+        if self.npairs == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.jelems is NULL:
             return None
         return np.asarray(<int[:self.npairs]> &self.data.jelems[0])
 
     @property
     def rij(self):
+        if self.npairs == 0:
+            return np.empty((0, 3), dtype=np.float64)
         if self.data.rij is NULL:
             return None
         return np.asarray(<double[:self.npairs, :3]> &self.data.rij[0][0])
