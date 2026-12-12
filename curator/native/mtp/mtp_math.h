@@ -61,9 +61,22 @@ CURATOR_INLINE void radial(const Basis& basis, int n, T r, T env, T denv,
   derivative = grad * env + raw * denv;
 }
 
+// Only the block-per-center float specialization has multiple writers.
+// Serial CUDA and host math retain the ordinary (including Dual) addition.
+template <bool Shared, typename T>
+CURATOR_INLINE void accumulate(T* target, T value) {
+#ifdef __CUDACC__
+  if constexpr (Shared) {
+    atomicAdd(target, value);
+    return;
+  }
+#endif
+  *target += value;
+}
+
 // In the backward pass d is dL/dF_i - dL/dF_j + dL/d(edge_gradient).
 // Differentiate moments M_0, M_1 and M_2 once in that direction.
-template <typename T>
+template <bool Shared = false, typename T>
 CURATOR_INLINE void add_edge(const Basis& basis, const T* v, int species, T* moments) {
   const T r2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
   if (primal(r2) <= 0.0f) return;
@@ -76,10 +89,12 @@ CURATOR_INLINE void add_edge(const Basis& basis, const T* v, int species, T* mom
     radial(basis, n, r, env, denv, value, derivative);
     const T w = value * basis.inverse_average;
     T* m = moments + (species * basis.n_max + n) * kMomentSize;
-    m[0] += w;
+    accumulate<Shared>(m, w);
     for (int i = 0; i < 3; ++i) {
-      m[1 + i] += w * v[i];
-      for (int j = 0; j < 3; ++j) m[4 + 3 * i + j] += w * v[i] * v[j];
+      accumulate<Shared>(m + 1 + i, w * v[i]);
+      for (int j = 0; j < 3; ++j) {
+        accumulate<Shared>(m + 4 + 3 * i + j, w * v[i] * v[j]);
+      }
     }
   }
 }
@@ -108,36 +123,36 @@ CURATOR_INLINE T trace2(
       + m2(moments, channel, 2, 2);
 }
 
-template <typename T>
+template <bool Shared = false, typename T>
 CURATOR_INLINE void add_m0(
     T* adjoint, int channel, T value) {
-  if (adjoint) adjoint[channel * kMomentSize] += value;
+  if (adjoint) accumulate<Shared>(adjoint + channel * kMomentSize, value);
 }
 
-template <typename T>
+template <bool Shared = false, typename T>
 CURATOR_INLINE void add_m1(
     T* adjoint, int channel, int i, T value) {
-  if (adjoint) adjoint[channel * kMomentSize + 1 + i] += value;
+  if (adjoint) accumulate<Shared>(adjoint + channel * kMomentSize + 1 + i, value);
 }
 
-template <typename T>
+template <bool Shared = false, typename T>
 CURATOR_INLINE void add_m2(
     T* adjoint, int channel, int i, int j, T value) {
-  if (adjoint) adjoint[channel * kMomentSize + 4 + 3 * i + j] += value;
+  if (adjoint) accumulate<Shared>(adjoint + channel * kMomentSize + 4 + 3 * i + j, value);
 }
 
-template <typename T>
+template <bool Shared = false, typename T>
 CURATOR_INLINE void add_trace(
     T* adjoint, int channel, T value) {
-  add_m2(adjoint, channel, 0, 0, value);
-  add_m2(adjoint, channel, 1, 1, value);
-  add_m2(adjoint, channel, 2, 2, value);
+  add_m2<Shared>(adjoint, channel, 0, 0, value);
+  add_m2<Shared>(adjoint, channel, 1, 1, value);
+  add_m2<Shared>(adjoint, channel, 2, 2, value);
 }
 
 
 // One implementation for inference, parameter gradients and edge Hessian
 // products. Family indices follow the order in model.mtp._FAMILIES.
-template <typename T>
+template <bool Shared = false, typename T>
 CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
                        int family, const int64_t* index, T weight) {
   const int a = index[0];
@@ -146,35 +161,35 @@ CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
   T value = 0.0f;
   if (family == 0) {
     value = m0(atom_moments, a);
-    add_m0(atom_adjoint, a, weight);
+    add_m0<Shared>(atom_adjoint, a, weight);
   } else if (family == 1) {
     value = trace2(atom_moments, a);
-    add_trace(atom_adjoint, a, weight);
+    add_trace<Shared>(atom_adjoint, a, weight);
   } else if (family == 2) {
     const T x = m0(atom_moments, a);
     const T y = m0(atom_moments, b);
     value = x * y;
-    add_m0(atom_adjoint, a, weight * y);
-    add_m0(atom_adjoint, b, weight * x);
+    add_m0<Shared>(atom_adjoint, a, weight * y);
+    add_m0<Shared>(atom_adjoint, b, weight * x);
   } else if (family == 3) {
     const T x = m0(atom_moments, a);
     const T y = trace2(atom_moments, b);
     value = x * y;
-    add_m0(atom_adjoint, a, weight * y);
-    add_trace(atom_adjoint, b, weight * x);
+    add_m0<Shared>(atom_adjoint, a, weight * y);
+    add_trace<Shared>(atom_adjoint, b, weight * x);
   } else if (family == 4) {
     const T x = trace2(atom_moments, a);
     const T y = trace2(atom_moments, b);
     value = x * y;
-    add_trace(atom_adjoint, a, weight * y);
-    add_trace(atom_adjoint, b, weight * x);
+    add_trace<Shared>(atom_adjoint, a, weight * y);
+    add_trace<Shared>(atom_adjoint, b, weight * x);
   } else if (family == 5) {
     for (int i = 0; i < 3; ++i) {
       const T x = m1(atom_moments, a, i);
       const T y = m1(atom_moments, b, i);
       value += x * y;
-      add_m1(atom_adjoint, a, i, weight * y);
-      add_m1(atom_adjoint, b, i, weight * x);
+      add_m1<Shared>(atom_adjoint, a, i, weight * y);
+      add_m1<Shared>(atom_adjoint, b, i, weight * x);
     }
   } else if (family == 6) {
     for (int i = 0; i < 3; ++i) {
@@ -182,8 +197,8 @@ CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
         const T x = m2(atom_moments, a, i, j);
         const T y = m2(atom_moments, b, i, j);
         value += x * y;
-        add_m2(atom_adjoint, a, i, j, weight * y);
-        add_m2(atom_adjoint, b, i, j, weight * x);
+        add_m2<Shared>(atom_adjoint, a, i, j, weight * y);
+        add_m2<Shared>(atom_adjoint, b, i, j, weight * x);
       }
     }
   } else if (family == 7) {
@@ -191,33 +206,33 @@ CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
     const T y = m0(atom_moments, b);
     const T z = m0(atom_moments, c);
     value = x * y * z;
-    add_m0(atom_adjoint, a, weight * y * z);
-    add_m0(atom_adjoint, b, weight * x * z);
-    add_m0(atom_adjoint, c, weight * x * y);
+    add_m0<Shared>(atom_adjoint, a, weight * y * z);
+    add_m0<Shared>(atom_adjoint, b, weight * x * z);
+    add_m0<Shared>(atom_adjoint, c, weight * x * y);
   } else if (family == 8) {
     const T x = m0(atom_moments, a);
     const T y = m0(atom_moments, b);
     const T z = trace2(atom_moments, c);
     value = x * y * z;
-    add_m0(atom_adjoint, a, weight * y * z);
-    add_m0(atom_adjoint, b, weight * x * z);
-    add_trace(atom_adjoint, c, weight * x * y);
+    add_m0<Shared>(atom_adjoint, a, weight * y * z);
+    add_m0<Shared>(atom_adjoint, b, weight * x * z);
+    add_trace<Shared>(atom_adjoint, c, weight * x * y);
   } else if (family == 9) {
     const T x = m0(atom_moments, a);
     const T y = trace2(atom_moments, b);
     const T z = trace2(atom_moments, c);
     value = x * y * z;
-    add_m0(atom_adjoint, a, weight * y * z);
-    add_trace(atom_adjoint, b, weight * x * z);
-    add_trace(atom_adjoint, c, weight * x * y);
+    add_m0<Shared>(atom_adjoint, a, weight * y * z);
+    add_trace<Shared>(atom_adjoint, b, weight * x * z);
+    add_trace<Shared>(atom_adjoint, c, weight * x * y);
   } else if (family == 10) {
     const T x = trace2(atom_moments, a);
     const T y = trace2(atom_moments, b);
     const T z = trace2(atom_moments, c);
     value = x * y * z;
-    add_trace(atom_adjoint, a, weight * y * z);
-    add_trace(atom_adjoint, b, weight * x * z);
-    add_trace(atom_adjoint, c, weight * x * y);
+    add_trace<Shared>(atom_adjoint, a, weight * y * z);
+    add_trace<Shared>(atom_adjoint, b, weight * x * z);
+    add_trace<Shared>(atom_adjoint, c, weight * x * y);
   } else if (family == 11 || family == 12) {
     T dot = 0.0f;
     for (int i = 0; i < 3; ++i) {
@@ -226,12 +241,12 @@ CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
     const T scalar = family == 11 ? m0(atom_moments, a)
                                       : trace2(atom_moments, a);
     value = scalar * dot;
-    if (family == 11) add_m0(atom_adjoint, a, weight * dot);
-    else add_trace(atom_adjoint, a, weight * dot);
+    if (family == 11) add_m0<Shared>(atom_adjoint, a, weight * dot);
+    else add_trace<Shared>(atom_adjoint, a, weight * dot);
     for (int i = 0; i < 3; ++i) {
-      add_m1(atom_adjoint, b, i,
+      add_m1<Shared>(atom_adjoint, b, i,
              weight * scalar * m1(atom_moments, c, i));
-      add_m1(atom_adjoint, c, i,
+      add_m1<Shared>(atom_adjoint, c, i,
              weight * scalar * m1(atom_moments, b, i));
     }
   } else if (family == 13 || family == 14) {
@@ -245,13 +260,13 @@ CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
     const T scalar = family == 13 ? m0(atom_moments, a)
                                       : trace2(atom_moments, a);
     value = scalar * frobenius;
-    if (family == 13) add_m0(atom_adjoint, a, weight * frobenius);
-    else add_trace(atom_adjoint, a, weight * frobenius);
+    if (family == 13) add_m0<Shared>(atom_adjoint, a, weight * frobenius);
+    else add_trace<Shared>(atom_adjoint, a, weight * frobenius);
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) {
-        add_m2(atom_adjoint, b, i, j,
+        add_m2<Shared>(atom_adjoint, b, i, j,
                weight * scalar * m2(atom_moments, c, i, j));
-        add_m2(atom_adjoint, c, i, j,
+        add_m2<Shared>(atom_adjoint, c, i, j,
                weight * scalar * m2(atom_moments, b, i, j));
       }
     }
@@ -262,9 +277,9 @@ CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
         const T tensor = m2(atom_moments, b, i, j);
         const T right = m1(atom_moments, c, j);
         value += left * tensor * right;
-        add_m1(atom_adjoint, a, i, weight * tensor * right);
-        add_m2(atom_adjoint, b, i, j, weight * left * right);
-        add_m1(atom_adjoint, c, j, weight * left * tensor);
+        add_m1<Shared>(atom_adjoint, a, i, weight * tensor * right);
+        add_m2<Shared>(atom_adjoint, b, i, j, weight * left * right);
+        add_m1<Shared>(atom_adjoint, c, j, weight * left * tensor);
       }
     }
   } else if (family == 16) {
@@ -275,9 +290,9 @@ CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
           const T y = m2(atom_moments, b, j, l);
           const T z = m2(atom_moments, c, l, i);
           value += x * y * z;
-          add_m2(atom_adjoint, a, i, j, weight * y * z);
-          add_m2(atom_adjoint, b, j, l, weight * x * z);
-          add_m2(atom_adjoint, c, l, i, weight * x * y);
+          add_m2<Shared>(atom_adjoint, a, i, j, weight * y * z);
+          add_m2<Shared>(atom_adjoint, b, j, l, weight * x * z);
+          add_m2<Shared>(atom_adjoint, c, l, i, weight * x * y);
         }
       }
     }

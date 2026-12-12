@@ -1,6 +1,8 @@
+#include <ATen/Context.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/types.h>
+#include <cstdlib>
 #include <vector>
 
 #include "mtp_math.h"
@@ -94,17 +96,13 @@ __global__ void invariant_kernel(
 }
 
 template <typename T>
-__global__ void force_kernel(
-    Graph graph, Basis basis, Upstream grad, const T* adjoints,
+__device__ void force_edge(
+    Graph graph, Basis basis, Upstream grad, int edge, const T* atom_adjoint,
     float* edge_gradient, float* forces) {
-  const int edge = blockIdx.x * blockDim.x + threadIdx.x;
-  if (edge >= graph.num_edges) return;
   const int center = graph.centers[edge], neighbor = graph.neighbors[edge];
   T v[3], gradient[3];
   read_edge(graph, grad, edge, v);
-  mtp::edge_adjoint(basis, v, graph.types[neighbor],
-                    adjoints + static_cast<int64_t>(center) * graph.channels * kMomentSize,
-                    gradient);
+  mtp::edge_adjoint(basis, v, graph.types[neighbor], atom_adjoint, gradient);
   for (int i = 0; i < 3; ++i) {
     if constexpr (std::is_same_v<T, Dual>) {
       edge_gradient[3 * edge + i] = gradient[i].tangent;
@@ -116,6 +114,68 @@ __global__ void force_kernel(
       }
     }
   }
+}
+
+template <typename T>
+__global__ void force_kernel(
+    Graph graph, Basis basis, Upstream grad, const T* adjoints,
+    float* edge_gradient, float* forces) {
+  const int edge = blockIdx.x * blockDim.x + threadIdx.x;
+  if (edge >= graph.num_edges) return;
+  const auto offset = graph.centers[edge] * graph.channels * kMomentSize;
+  force_edge(graph, basis, grad, edge, adjoints + offset, edge_gradient, forces);
+}
+
+constexpr int kRowThreads = 128;
+
+// A block owns its center's full CSR row. Shared atomics handle repeated
+// channels within each phase, and barriers separate producers and readers.
+__global__ void row_kernel(
+    Graph graph, Basis basis, const float* coefficients, const float* bias,
+    const int64_t* families, const int64_t* indices, int width,
+    float* energies, float* features, float* edge_gradient, float* forces) {
+  extern __shared__ float moments[];
+  __shared__ float partials[kRowThreads / 32];
+  const int atom = blockIdx.x, tid = threadIdx.x;
+  const int size = graph.channels * kMomentSize;
+  const int first = graph.row_ptr[atom], last = graph.row_ptr[atom + 1];
+  float* adjoints = moments + size;
+  for (int k = tid; k < 2 * size; k += kRowThreads) moments[k] = 0.f;
+  __syncthreads();
+  for (int edge = first + tid; edge < last; edge += kRowThreads) {
+    mtp::add_edge<true>(basis, graph.diff + 3 * edge,
+                        graph.types[graph.neighbors[edge]], moments);
+  }
+  __syncthreads();
+  const int64_t species = graph.types[atom];
+  float energy = 0.f;
+  for (int f = tid; f < width; f += kRowThreads) {
+    const float w = coefficients[species * width + f];
+    const float inv = mtp::invariant<true>(moments, adjoints, families[f],
+                                           indices + 3 * f, w);
+    if (features) features[static_cast<int64_t>(atom) * width + f] = inv;
+    energy += w * inv;
+  }
+  for (int d = 16; d; d /= 2) energy += __shfl_down_sync(0xffffffff, energy, d);
+  if (tid % 32 == 0) partials[tid / 32] = energy;
+  __syncthreads();
+  if (tid == 0) {
+    float sum = bias[species];
+    for (int w = 0; w < kRowThreads / 32; ++w) sum += partials[w];
+    energies[atom] = sum;
+  }
+  for (int edge = first + tid; edge < last; edge += kRowThreads) {
+    force_edge(graph, basis, {}, edge, adjoints, edge_gradient, forces);
+  }
+}
+
+bool use_row_kernel(Graph graph, int width) {
+  // Keep small descriptors and large shared-memory footprints on the
+  // original kernels. Concurrent FP32 sums can differ in the last bits.
+  if (!graph.num_atoms || width < kRowThreads || graph.channels > 128 ||
+      at::globalContext().deterministicAlgorithms()) return false;
+  const char* serial = std::getenv("CURATOR_MTP_SERIAL");
+  return !(serial && serial[0] == '1' && serial[1] == '\0');
 }
 
 __global__ void energy_parameter_backward_kernel(
@@ -152,10 +212,6 @@ std::vector<torch::Tensor> evaluate(
   constexpr int lanes = backward ? 2 : 1;
   const int width = coefficients.size(1);
   auto options = edge_diff.options();
-  auto moments = torch::empty({graph.num_atoms, graph.channels, kMomentSize, lanes}, options);
-  auto adjoints = need_edge ? torch::empty_like(moments) : torch::Tensor();
-  auto* m = reinterpret_cast<T*>(moments.data_ptr<float>());
-  auto* adj = need_edge ? reinterpret_cast<T*>(adjoints.data_ptr<float>()) : nullptr;
   torch::Tensor energies, features, forces, grad_coefficients, grad_bias;
   if constexpr (backward) {
     grad_coefficients = torch::zeros_like(coefficients);
@@ -174,6 +230,23 @@ std::vector<torch::Tensor> evaluate(
   const int atom_blocks = (graph.num_atoms + threads - 1) / threads;
   const int edge_blocks = (graph.num_edges + threads - 1) / threads;
   const auto stream = at::cuda::getCurrentCUDAStream();
+  if constexpr (!backward) {
+    if (need_edge && use_row_kernel(graph, width)) {
+      const auto bytes = 2 * graph.channels * kMomentSize * sizeof(float);
+      row_kernel<<<graph.num_atoms, kRowThreads, bytes, stream>>>(
+          graph, basis, coefficients.data_ptr<float>(), bias.data_ptr<float>(),
+          families.data_ptr<int64_t>(), indices.data_ptr<int64_t>(), width,
+          energies.data_ptr<float>(), edge_only ? nullptr : features.data_ptr<float>(),
+          edge_gradient.data_ptr<float>(), edge_only ? nullptr : forces.data_ptr<float>());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      if (edge_only) return {energies, edge_gradient};
+      return {energies, edge_gradient, forces, features};
+    }
+  }
+  auto moments = torch::empty({graph.num_atoms, graph.channels, kMomentSize, lanes}, options);
+  auto adjoints = need_edge ? torch::empty_like(moments) : torch::Tensor();
+  auto* m = reinterpret_cast<T*>(moments.data_ptr<float>());
+  auto* adj = need_edge ? reinterpret_cast<T*>(adjoints.data_ptr<float>()) : nullptr;
   if (graph.num_atoms > 0) {
     moment_kernel<T><<<atom_blocks, threads, 0, stream>>>(graph, basis, grad, m);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
