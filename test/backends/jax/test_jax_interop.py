@@ -200,3 +200,14 @@ def test_deploy_single_domain_jax_run_uses_ema_and_rejects_capped_graph(tmp_path
     checkpoint.save(path, info, raw, ema, None)
     with pytest.raises(ValueError, match="capped JAX"):
         deploy_main([str(path), *flags])
+
+    from curator.backends.jax.interop import main
+
+    target = tmp_path / "legacy.pt"
+    for fmt in ("mliap", "torchscript"):
+        with pytest.raises(ValueError, match="capped JAX"):
+            main(["to-torch", str(path), str(target), "--format", fmt, "--element-types", "O", "H"])
+        assert not target.exists()
+    # Weight conversion alone does not select an external neighbor list.
+    main(["to-torch", str(path), str(target), "--format", "weights"])
+    assert target.is_file()

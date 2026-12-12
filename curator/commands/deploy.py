@@ -359,14 +359,11 @@ def _load_jax_potential(source):
     """Use the same EMA and calibration as curator-jax-convert on the CPU."""
     import jax
 
-    from ..backends.jax.interop import to_torch
-    from ..backends.jax.models import enable_x64, load_model
+    from ..backends.jax.interop import load_for_torch, to_torch
+    from ..backends.jax.models import enable_x64
 
     with enable_x64(), jax.default_device(jax.devices("cpu")[0]):
-        model, params, calibration, info = load_model(source)
-        if info.get("topology", {}).get("max_neighbors") is not None:
-            raise ValueError("Cannot deploy a capped JAX neighbor list with the full LAMMPS pair list.")
-        return to_torch(model, params, calibration)
+        return to_torch(*load_for_torch(source, require_full_neighbors=True))
 
 
 def deploy(

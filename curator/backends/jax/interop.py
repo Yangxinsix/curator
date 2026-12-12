@@ -212,6 +212,16 @@ def from_torch(source, *, trusted=False, cutoff=None, dtype=None):
     return model, params, calibration
 
 
+def load_for_torch(source, *, raw=False, require_full_neighbors=False):
+    """Check the training graph before removing JAX checkpoint metadata."""
+    from .models import load_model
+
+    model, params, calibration, info = load_model(source, raw=raw)
+    if require_full_neighbors and info.get("topology", {}).get("max_neighbors") is not None:
+        raise ValueError("Cannot deploy a capped JAX neighbor list with the full LAMMPS pair list.")
+    return model, params, calibration
+
+
 def export_torch(model, params, calibration, target, *, format="weights", element_types=None):
     """Write weights, an eager model, energy/forces/virial TorchScript or ML-IAP."""
     import torch
@@ -261,11 +271,13 @@ def main(argv=None):
         parser.error("ML-IAP export requires --element-types in type order")
 
     import jax
-    from .models import enable_x64, load_model, save_weights
+    from .models import enable_x64, save_weights
 
     with enable_x64(), jax.default_device(jax.devices("cpu")[0]):
         if args.direction == "to-torch":
-            model, params, calibration, _ = load_model(args.source, raw=args.raw)
+            model, params, calibration = load_for_torch(
+                args.source, raw=args.raw, require_full_neighbors=args.format in {"mliap", "torchscript"},
+            )
             export_torch(model, params, calibration, args.target,
                          format=args.format, element_types=args.element_types)
         else:
