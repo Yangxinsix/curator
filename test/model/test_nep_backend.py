@@ -66,11 +66,12 @@ class HostProbe:
         return atomic, edge, forces, features
 
 
-def _model(backend, degree=4, typewise=False):
+def _model(backend, degree=4, typewise=False, mode="joint"):
     torch.manual_seed(74)
     return NEP(
-        species=["Si", "O"], avg_num_neighbors=3., cutoff=4., angular_cutoff=3.,
-        n_max_radial=3, n_max_angular=2, basis_size_radial=5, basis_size_angular=3,
+        species=["Si", "O"], avg_num_neighbors=3., cutoff=3. if mode == "skin" else 4.,
+        angular_cutoff=4. if mode.startswith("skin") else 3.,
+        n_max_radial=3, n_max_angular=2, basis_size_radial=5, basis_size_angular=5 if mode == "skin_shared" else 3,
         num_neurons=8, l_max=degree, include_q_222=degree >= 2, include_q_1111=degree != 2,
         typewise_network=typewise, inference_backend=backend,
     )
@@ -103,6 +104,15 @@ def _data(device="cpu", *, empty=False):
 
 def _step(model, mode, device="cpu"):
     batch = _data(device, empty=mode == "empty")
+    if mode.startswith("skin"):
+        # Center 0 starts with three edges. After this extension it has a
+        # mixed warp, an inactive warp, then a live ghost at local edge 64.
+        extra = torch.tensor([[0, 4]], device=device).repeat(62, 1)
+        deltas = torch.tensor([[4.3, 0., 0.]], device=device).repeat(62, 1)
+        deltas[-1, 0] = 3.4
+        batch[p.edge_idx] = torch.cat((batch[p.edge_idx], extra))
+        batch[p.edge_diff] = torch.cat((batch[p.edge_diff].detach(), deltas)).requires_grad_()
+        batch["edge_mask"] = torch.cat((batch["edge_mask"], torch.ones(62, dtype=torch.bool, device=device)))
     diff = batch[p.edge_diff]
     model.compute_edge_derivatives = mode != "energy"
     if mode == "energy" or (mode == "no_edge_grad" and model.inference_backend == "native"):
@@ -155,14 +165,15 @@ def _compare(expected, actual):
     (1, False, "joint"), (2, True, "joint"), (3, False, "joint"), (4, True, "joint"),
     (4, False, "energy"), (3, True, "force"), (2, False, "hidden"),
     (4, False, "higher"), (3, True, "no_edge_grad"), (4, True, "empty"),
+    (4, False, "skin"), (3, True, "skin_shared"),
 ])
 def test_cpu_native_math_and_updates(monkeypatch, host_probe, degree, typewise, mode):
-    expected = _step(_model("reference", degree, typewise), mode)
+    expected = _step(_model("reference", degree, typewise, mode), mode)
     monkeypatch.setattr(nep_backend, "_support_reason", lambda *_: "")
     monkeypatch.setattr(nep_backend, "_compile_extension", lambda: host_probe)
     if mode != "higher":
         monkeypatch.setattr(NEP, "_reference_atomic_outputs", _unexpected_reference)
-    _compare(expected, _step(_model("native", degree, typewise), mode))
+    _compare(expected, _step(_model("native", degree, typewise, mode), mode))
 
 
 def _unexpected_reference(*args):
@@ -172,6 +183,7 @@ def _unexpected_reference(*args):
 @pytest.mark.parametrize("degree,typewise,mode", [
     (4, True, "joint"), (4, False, "joint"), (3, False, "energy"),
     (2, True, "force"), (4, False, "empty"), (3, True, "no_edge_grad"),
+    (4, False, "skin"), (3, True, "skin_shared"),
 ])
 @pytest.mark.skipif(os.getenv("CURATOR_TEST_CUDA") != "1", reason="set CURATOR_TEST_CUDA=1 to enable")
 def test_cuda_nep_current_stream(monkeypatch, cuda_guard, degree, typewise, mode):
@@ -181,7 +193,7 @@ def test_cuda_nep_current_stream(monkeypatch, cuda_guard, degree, typewise, mode
         with torch.cuda.stream(stream):
             if backend == "native":
                 monkeypatch.setattr(NEP, "_reference_atomic_outputs", _unexpected_reference)
-            values.append(_step(_model(backend, degree, typewise).cuda(), mode, "cuda"))
+            values.append(_step(_model(backend, degree, typewise, mode).cuda(), mode, "cuda"))
         stream.synchronize()
         gc.collect()
         torch.cuda.empty_cache()

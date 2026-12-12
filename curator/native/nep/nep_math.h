@@ -220,26 +220,49 @@ CURATOR_INLINE void reduce(Dual* sum, Dual value) {
   reduce(&sum->tangent, value.tangent);
 }
 
-// All lanes participate, including zero-padded edges in the last warp.
+// reduce() shuffles a full warp. Only a warp-uniform decision may skip it;
+// inactive and padded lanes in a mixed warp must still contribute zeros.
+CURATOR_INLINE bool any_lane(bool active) {
+#ifdef __CUDACC__
+  return __any_sync(0xffffffffu, active);
+#else
+  return active;
+#endif
+}
+
+template <class T>
+CURATOR_INLINE T project(const float* coeff, const T* b, int count) {
+  T value = 0.0f;
+  for (int k = 0; k < count; ++k) value += coeff[k] * b[k];
+  return value;
+}
+
 template <class T>
 CURATOR_INLINE void add_neighbor(const Shape& s, Weights w, Geometry<T> e, T* sums) {
+  const float r = primal(e.r);
+  const bool radial = r > 0.0f && r < s.cutoff;
+  const bool angular = r > 0.0f && r < s.angular_cutoff;
   T b[kMaxBasis];
-  basis(e.r, s.cutoff, s.radial_basis, b);
-  for (int c = 0; c < s.radial; ++c) {
-    const float* coeff = w.radial + (e.pair * s.radial + c) * s.radial_basis;
-    T value = 0.0f;
-    for (int k = 0; k < s.radial_basis; ++k) value += coeff[k] * b[k];
-    reduce(sums + c, value);
+  if (any_lane(radial)) {
+    if (radial) basis(e.r, s.cutoff, s.radial_basis, b);
+    for (int c = 0; c < s.radial; ++c) {
+      const float* coeff = w.radial + (e.pair * s.radial + c) * s.radial_basis;
+      reduce(sums + c, radial ? project(coeff, b, s.radial_basis) : T(0.0f));
+    }
   }
-  basis(e.r, s.angular_cutoff, s.angular_basis, b);
+  if (!any_lane(angular)) return;
   T h[kMaxHarmonics];
-  spherical_harmonics(e.x, e.y, e.z, s.degree, h);
+  if (angular) {
+    // Equal cutoffs imply the same active lanes, so the radial basis is ready.
+    if (s.angular_cutoff != s.cutoff || s.angular_basis != s.radial_basis)
+      basis(e.r, s.angular_cutoff, s.angular_basis, b);
+    spherical_harmonics(e.x, e.y, e.z, s.degree, h);
+  }
   for (int c = 0; c < s.angular; ++c) {
     const float* coeff = w.angular + (e.pair * s.angular + c) * s.angular_basis;
-    T value = 0.0f;
-    for (int k = 0; k < s.angular_basis; ++k) value += coeff[k] * b[k];
+    const T value = angular ? project(coeff, b, s.angular_basis) : T(0.0f);
     for (int m = 0; m < s.harmonics; ++m) {
-      reduce(sums + s.radial + c * s.harmonics + m, value * h[m]);
+      reduce(sums + s.radial + c * s.harmonics + m, angular ? value * h[m] : T(0.0f));
     }
   }
 }
