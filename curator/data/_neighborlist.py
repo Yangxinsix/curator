@@ -82,17 +82,18 @@ class NeighborListTransform(Transform):
     
     def forward(self, data: properties.Type) -> properties.Type:
         pbc = data.get(properties.pbc)
-        if properties.cell in data and (pbc is None or bool(pbc.any())):
+        if properties.cell in data and data[properties.positions].numel() and (pbc is None or bool(pbc.any())):
             edge_info = self._build_neighbor_list_with_pbc(data[properties.positions], data[properties.cell], pbc)
         else:
             edge_info = self._simple_neighbor_list(data[properties.positions])
         edge_info = self._limit_neighbors(edge_info)
         data.update(edge_info)
-        data[properties.n_pairs] = torch.tensor([data[properties.edge_idx].shape[0]])
+        edges = data[properties.edge_idx]
+        data[properties.n_pairs] = edges.new_full((1,), edges.shape[0])
         
         if self.requires_grad:
             data[properties.edge_diff].requires_grad_()
-        if self.return_distance and properties.edge_dist not in data:
+        if self.return_distance and properties.edge_dist not in edge_info:
             data[properties.edge_dist] = torch.linalg.norm(data[properties.edge_diff], dim=1)
         if self.return_cell_displacements and properties.cell_displacements not in edge_info:
             data[properties.cell_displacements] = torch.zeros_like(edge_info[properties.edge_diff])
@@ -119,6 +120,7 @@ class NeighborListTransform(Transform):
         outputs = {
             properties.edge_idx: pairs,
             properties.edge_diff: n_diff,
+            "_cell_shift": torch.zeros_like(n_diff, dtype=torch.long),
         }
         return outputs
 
@@ -253,10 +255,12 @@ class TorchNeighborList(NeighborListTransform):
         if self.return_distance:
             outputs[properties.edge_dist] = pair_dist[mask]
 
+        # Translate the search images back to the original positions.
+        offsets = padding_mat[pair_j_padded[mask] % padding_size].long()
+        offsets = offsets + images[pair_i[mask]].long() - images[pair_j[mask]].long()
+        outputs["_cell_shift"] = offsets
         if self.return_cell_displacements:
-            # Translate the search images back to the original positions.
-            offsets = padding_mat[pair_j_padded % padding_size] + images[pair_i] - images[pair_j]
-            outputs[properties.cell_displacements] = offsets[mask] @ cell
+            outputs[properties.cell_displacements] = offsets.to(cell.dtype) @ cell
 
         return outputs
 
@@ -340,6 +344,7 @@ class NativeNeighborList(NeighborListTransform):
             outputs = {
                 properties.edge_idx: torch.empty((0, 2), dtype=torch.long, device=device),
                 properties.edge_diff: torch.empty((0, 3), dtype=dtype, device=device),
+                "_cell_shift": torch.empty((0, 3), dtype=torch.long, device=device),
             }
             if self.return_distance:
                 outputs[properties.edge_dist] = torch.empty((0,), dtype=dtype, device=device)
@@ -357,14 +362,14 @@ class NativeNeighborList(NeighborListTransform):
             dim=0,
         )
 
+        offsets = torch.as_tensor(result.offsets, dtype=torch.long, device=device)
         if cell is None:
             shifts = torch.zeros((count, 3), dtype=dtype, device=device)
             forward_diff = pos[pair_j] - pos[pair_i]
         else:
             # Large input translations can cancel in the difference. Match
             # the search precision before casting the resulting vectors.
-            offsets = torch.as_tensor(result.offsets, dtype=torch.float64, device=device)
-            shifts = offsets @ cell.to(device=device, dtype=torch.float64)
+            shifts = offsets.double() @ cell.to(device=device, dtype=torch.float64)
             forward_diff = (
                 pos[pair_j].to(torch.float64) - pos[pair_i].to(torch.float64) + shifts
             ).to(dtype)
@@ -375,6 +380,7 @@ class NativeNeighborList(NeighborListTransform):
         outputs = {
             properties.edge_idx: edge_idx,
             properties.edge_diff: edge_diff,
+            "_cell_shift": torch.cat((offsets, -offsets), dim=0)[edge_order],
         }
 
         if self.return_distance:
@@ -490,6 +496,7 @@ class MatScipyNeighborList(NeighborListTransform):
         outputs = {
             properties.edge_idx: torch.as_tensor(np.stack((i, j)).T, dtype=torch.long),
             properties.edge_diff: torch.as_tensor(D, dtype=pos.dtype),
+            "_cell_shift": torch.as_tensor(S, dtype=torch.long),
         }
 
         if self.return_cell_displacements:
@@ -504,7 +511,17 @@ class MatScipyNeighborList(NeighborListTransform):
     def __repr__(self):
         return f"{self.__class__.__name__}(cutoff={self.cutoff}, return_distance={self.return_distance}, return_cell_displacements={self.return_cell_displacements})"
     
-# TODO: optimize batch neighbor list
+def _add_edge_counts(data: properties.Type) -> None:
+    """Index center-sorted edges, including isolated atoms and empty graphs."""
+    centers = data[properties.edge_idx][:, 0].contiguous()
+    nodes = torch.arange(data[properties.positions].shape[0] + 1, device=centers.device)
+    ptr = torch.searchsorted(centers, nodes)
+    data["_edge_ptr"] = ptr
+    sizes = data[properties.n_atoms].reshape(-1).to(centers)
+    ends = sizes.cumsum(0)
+    data[properties.n_pairs] = ptr[ends] - ptr[ends - sizes]
+
+
 class BatchNeighborList(nn.Module):
     """Batch neighbor list"""
     def __init__(
@@ -545,23 +562,31 @@ class BatchNeighborList(nn.Module):
             self.neighbor_list = neighbor_list
     
     def forward(self, data: properties.Type) -> properties.Type:
-        # if self.requires_grad:
-        #     data[properties.positions].requires_grad_()
-        num_offset = torch.zeros_like(data[properties.n_atoms])
-        num_offset[1:] = data[properties.n_atoms][:-1]
-        num_offset = torch.cumsum(num_offset, dim=0)
-        batch_pairs, batch_pair_diff, batch_pair_dist, batch_shifts = [], [], [], []
-        for i, num_atoms in enumerate(data[properties.n_atoms]):
+        counts = data[properties.n_atoms].reshape(-1)
+        num_offset = counts.cumsum(0) - counts
+        batch_pairs, batch_pair_diff, batch_pair_dist, batch_shifts, batch_offsets = [], [], [], [], []
+        if counts.numel() == 0:
+            pos = data[properties.positions]
+            if pos.shape[0] != 0:
+                raise ValueError("n_atoms is empty for nonempty positions")
+            batch_pairs.append(torch.empty((0, 2), device=pos.device, dtype=torch.long))
+            batch_pair_diff.append(pos)
+            batch_offsets.append(torch.empty_like(pos, dtype=torch.long))
+            batch_pair_dist.append(pos[:, 0])
+            batch_shifts.append(pos)
+        for i, num_atoms in enumerate(counts):
             atoms_dict = {
                 properties.R: data[properties.positions][num_offset[i]:num_offset[i]+num_atoms],
             }
             if properties.cell in data:
-                atoms_dict[properties.cell] = data[properties.cell][i*3: (i+1)*3]
+                atoms_dict[properties.cell] = data[properties.cell].reshape(-1, 3, 3)[i]
             if properties.pbc in data:
                 atoms_dict[properties.pbc] = data[properties.pbc].reshape(-1, 3)[i]
             atoms_dict = self.neighbor_list(atoms_dict)
             batch_pairs.append(atoms_dict[properties.edge_idx] + num_offset[i])
             batch_pair_diff.append(atoms_dict[properties.edge_diff])
+            if "_cell_shift" in atoms_dict:
+                batch_offsets.append(atoms_dict["_cell_shift"])
             if self.return_distance:
                 batch_pair_dist.append(atoms_dict[properties.edge_dist])
             if self.neighbor_list.return_cell_displacements:
@@ -569,9 +594,11 @@ class BatchNeighborList(nn.Module):
 
         data[properties.edge_idx] = torch.cat(batch_pairs)
         data[properties.edge_diff] = torch.cat(batch_pair_diff)
+        if len(batch_offsets) == len(batch_pairs):
+            data["_cell_shift"] = torch.cat(batch_offsets)
         if self.return_distance:
             data[properties.edge_dist] = torch.cat(batch_pair_dist)
         if self.neighbor_list.return_cell_displacements:
             data[properties.cell_displacements] = torch.cat(batch_shifts)
-        
+        _add_edge_counts(data)
         return data
