@@ -11,6 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .. import ops
+
 
 SCALAR = (0, 1)
 
@@ -103,27 +105,19 @@ class EquivariantPotential:
         }
 
     def geometry(self, batch, positions):
-        center, neighbor = batch["_edge_index"].T
-        image = batch["_image_index"][center]
-        shifts = jnp.einsum("ei,eij->ej", batch["_cell_shift"], batch["cell"][image])
-        vectors = positions[neighbor] - positions[center] + shifts
-        # Padded edges have coincident endpoints. Replace before taking any
-        # norms so both the forces and the force-loss derivatives stay finite.
-        mask = (
-            batch["edge_mask"] & batch["node_mask"][center] & batch["node_mask"][neighbor]
-        )[:, None]
-        vectors = jnp.where(mask, vectors, jnp.ones_like(vectors))
-        distance = jnp.linalg.norm(vectors, axis=1, keepdims=True)
+        center, neighbor, direction, distance, valid = ops.edge_directions(
+            batch, positions, mask_nodes=True,
+        )
         x = distance / self.cutoff
         n = jnp.arange(1, self.num_basis + 1)
         radial = (2.0 / self.cutoff) * jnp.sin(jnp.pi * x * n) / distance
         # Factor the polynomial cutoff to avoid cancellation near r_max.
         y = jnp.minimum(x, 1.0)
         poly = sum(math.comb(k + 2, 2) * y**k for k in range(self.power))
-        envelope = jnp.where(mask, (1 - y) ** 3 * poly, 0.0)
+        envelope = jnp.where(valid[:, None], (1 - y) ** 3 * poly, 0.0)
         harmonics = e3nn.spherical_harmonics(
             range(self.lmax + 1),
-            e3nn.IrrepsArray("1o", vectors / distance),
+            e3nn.IrrepsArray("1o", direction),
             normalize=False,
             normalization="component",
         )
@@ -140,15 +134,8 @@ class EquivariantPotential:
         return jnp.where(batch["node_mask"], jnp.where(known, energy, jnp.nan), 0.0)
 
     def energy(self, params, batch, positions):
-        atomic = self.atomic_energy(params, batch, positions)
-        return jax.ops.segment_sum(
-            atomic, batch["_image_index"], num_segments=batch["n_atoms"].shape[0]
-        )
+        return ops.sum_per_graph(self.atomic_energy(params, batch, positions), batch)
 
     def predict(self, params, batch):
-        def total(positions):
-            energies = self.energy(params, batch, positions)
-            return jnp.sum(energies), energies
-
-        gradient, energies = jax.grad(total, has_aux=True)(batch["positions"])
-        return energies, -gradient
+        """Return standardized energies and their conservative forces."""
+        return ops.energy_and_forces(self.energy, params, batch)

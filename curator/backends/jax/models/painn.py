@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .. import ops
+
 
 @dataclass(frozen=True)
 class PaiNN:
@@ -76,19 +78,13 @@ class PaiNN:
 
     def node_features(self, params, batch, positions):
         """Invariant features before the atomwise readout."""
-        center, neighbor = batch["_edge_index"].T
-        image = batch["_image_index"]
-        cell = batch["cell"][image[center]]
-        displacement = jnp.einsum("ei,eij->ej", batch["_cell_shift"], cell)
-        vector = positions[neighbor] - positions[center] + displacement
-        # Replace dummy geometry before norms, including in the second derivative.
-        vector = jnp.where(batch["edge_mask"][:, None], vector, jnp.ones_like(vector))
-        distance = jnp.linalg.norm(vector, axis=1, keepdims=True)
-        direction = vector / distance
+        center, neighbor, direction, distance, valid = ops.edge_directions(
+            batch, positions, mask_nodes=False,
+        )
         n = jnp.arange(1, self.num_basis + 1)
         basis = jnp.sin(distance * n * jnp.pi / self.cutoff) / distance
         envelope = jnp.where(
-            batch["edge_mask"][:, None] & (distance < self.cutoff),
+            valid[:, None] & (distance < self.cutoff),
             0.5 * (jnp.cos(distance * jnp.pi / self.cutoff) + 1),
             0.0,
         )
@@ -132,15 +128,8 @@ class PaiNN:
         return jnp.where(batch["node_mask"], atomic, 0.0)
 
     def energy(self, params, batch, positions):
-        atomic = self.atomic_energy(params, batch, positions)
-        image = batch["_image_index"]
-        return jax.ops.segment_sum(atomic, image, num_segments=batch["n_atoms"].shape[0])
+        return ops.sum_per_graph(self.atomic_energy(params, batch, positions), batch)
 
     def predict(self, params, batch):
         """Return standardized energies and their conservative forces."""
-        def total(positions):
-            energies = self.energy(params, batch, positions)
-            return jnp.sum(energies), energies
-
-        grad, energies = jax.grad(total, has_aux=True)(batch["positions"])
-        return energies, -grad
+        return ops.energy_and_forces(self.energy, params, batch)

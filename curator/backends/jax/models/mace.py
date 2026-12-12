@@ -18,6 +18,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .. import ops
+
 
 def _irreps(lmax, parity):
     return e3.Irreps.spherical_harmonics(lmax, p=-1 if parity else 1)
@@ -255,16 +257,10 @@ class MACE:
 
     def atomic_energy(self, params, batch, positions):
         # Curator MACE propagates column 0 -> column 1 on directed edges.
-        src, dst = batch["_edge_index"].T
-        image = batch["_image_index"]
-        shift = jnp.einsum("ei,eij->ej", batch["_cell_shift"], batch["cell"][image[src]])
-        delta = positions[dst] - positions[src] + shift
-        valid = batch["edge_mask"] & batch["node_mask"][src] & batch["node_mask"][dst]
-        delta = jnp.where(valid[:, None], delta, jnp.ones_like(delta))
-        distance = jnp.linalg.norm(delta, axis=-1)
-        radial = _radial(distance, valid, self.cutoff, self.num_basis, self.power)
+        src, dst, direction, distance, valid = ops.edge_directions(batch, positions, mask_nodes=True)
+        radial = _radial(distance[:, 0], valid, self.cutoff, self.num_basis, self.power)
         sh = e3.spherical_harmonics(
-            _irreps(self.lmax, self.parity), delta / distance[:, None],
+            _irreps(self.lmax, self.parity), direction,
             normalize=False, normalization="component", algorithm=("recursive", "dense"),
         ).array
 
@@ -286,16 +282,11 @@ class MACE:
         return jnp.where(batch["node_mask"], energy, 0.)
 
     def energy(self, params, batch, positions):
-        atomic = self.atomic_energy(params, batch, positions)
-        return jax.ops.segment_sum(atomic, batch["_image_index"], num_segments=len(batch["n_atoms"]))
+        return ops.sum_per_graph(self.atomic_energy(params, batch, positions), batch)
 
     def predict(self, params, batch):
-        def total(positions):
-            energies = self.energy(params, batch, positions)
-            return energies.sum(), energies
-
-        grad, energies = jax.grad(total, has_aux=True)(batch["positions"])
-        return energies, -grad
+        """Return standardized energies and their conservative forces."""
+        return ops.energy_and_forces(self.energy, params, batch)
 
 
 def build_mace(rep, species, avg_num_neighbors):

@@ -18,6 +18,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .. import ops
+
 
 # Frobenius-orthonormal basis of real symmetric traceless 3x3 tensors.
 _STF = np.array([
@@ -46,19 +48,13 @@ def _lift_m1(tangent, modes):
 
 
 def _edge_geometry(batch, positions, cutoff, num_basis):
-    dst, src = batch["_edge_index"].T
-    cells = batch["cell"][batch["_image_index"][dst]]
-    delta = positions[src] - positions[dst] + jnp.einsum("ei,eij->ej", batch["_cell_shift"], cells)
-    mask = batch["edge_mask"] & batch["node_mask"][src] & batch["node_mask"][dst]
-    # Avoid sqrt(0) and undefined angular derivatives on padding edges.
-    delta = jnp.where(mask[:, None], delta, jnp.ones_like(delta))
-    r = jnp.linalg.norm(delta, axis=1, keepdims=True)
+    dst, src, direction, r, mask = ops.edge_directions(batch, positions, mask_nodes=True)
     x = jnp.minimum(r / cutoff, 1.)
     centers = jnp.linspace(0., 1., num_basis, dtype=positions.dtype)
     basis = jnp.exp(-0.5 * ((x - centers) * (num_basis - 1)) ** 2)
     # C2 at the cutoff. Apply to the complete filter after its nonlinearity.
     envelope = (1. - x) ** 3 * (1. + 3. * x + 6. * x ** 2)
-    return dst, src, delta / r, basis, jnp.where(mask[:, None], envelope, 0.)
+    return dst, src, direction, basis, jnp.where(mask[:, None], envelope, 0.)
 
 
 def _project(s, v, q, axis, axes, dst, src):
@@ -205,16 +201,11 @@ class ESEN:
         return jnp.where(batch["node_mask"], atomic, 0.)
 
     def energy(self, params, batch, positions):
-        atomic = self.atomic_energy(params, batch, positions)
-        return jax.ops.segment_sum(atomic, batch["_image_index"], num_segments=len(batch["n_atoms"]))
+        return ops.sum_per_graph(self.atomic_energy(params, batch, positions), batch)
 
     def predict(self, params, batch):
-        def total(positions):
-            energy = self.energy(params, batch, positions)
-            return energy.sum(), energy
-
-        grad, energy = jax.grad(total, has_aux=True)(batch["positions"])
-        return energy, -grad
+        """Return standardized energies and their conservative forces."""
+        return ops.energy_and_forces(self.energy, params, batch)
 
 
 def build_esen(rep, species, avg_num_neighbors):

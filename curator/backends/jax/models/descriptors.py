@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 
-import jax
 import jax.numpy as jnp
 import numpy as np
+
+from .. import ops
 
 
 def descriptor_options(rep, species, avg_num_neighbors):
@@ -24,10 +25,7 @@ def descriptor_options(rep, species, avg_num_neighbors):
 
 def geometry(batch, positions):
     """Rebuild differentiable, directed PBC displacements on a static graph."""
-    center, neighbor = batch["_edge_index"].T
-    cell = batch["cell"][batch["_image_index"][center]]
-    shifts = jnp.einsum("ei,eij->ej", batch["_cell_shift"], cell)
-    vector = positions[neighbor] - positions[center] + shifts
+    center, neighbor, vector = ops.edge_vectors(batch, positions)
     vector = jnp.where(batch["edge_mask"][:, None], vector, 0.0)
     squared = jnp.sum(vector**2, axis=-1)
     active = squared > 0
@@ -76,18 +74,11 @@ class Descriptor:
         return jnp.where(batch["node_mask"], types, 0)
 
     def energy(self, params, batch, positions):
-        atomic = self.atomic_energy(params, batch, positions)
-        return jax.ops.segment_sum(
-            atomic, batch["_image_index"], num_segments=batch["n_atoms"].shape[0]
-        )
+        return ops.sum_per_graph(self.atomic_energy(params, batch, positions), batch)
 
     def predict(self, params, batch):
-        def total(positions):
-            energies = self.energy(params, batch, positions)
-            return jnp.sum(energies), energies
-
-        grad, energies = jax.grad(total, has_aux=True)(batch["positions"])
-        return energies, -grad
+        """Return standardized energies and their conservative forces."""
+        return ops.energy_and_forces(self.energy, params, batch)
 
     def from_torch(self, state, *, prefix="", dtype=None):
         """Copy a compatible Torch state dictionary without importing Torch."""
