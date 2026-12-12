@@ -1,186 +1,84 @@
-# Command-Only: Install LAMMPS + PLUMED + CURATOR + MC with Spack
+# Spack build and smoke checks
 
-This is the short command version for another machine.
+Follow the [recipe guide](SPACK_INSTALL_LAMMPS_CURATOR.md) first. Use Bash
+on the target machine. Set `CURATOR_ROOT`, `SPACK_ROOT`, `SPACK_PACKAGE_DIR`
+and `LAMMPS_TARBALL` to absolute paths. Pick a **new** `ENV_DIR` and the
+Python interpreter that will run ML-IAP. These site-specific Spack steps
+have not been run end to end.
 
-## 0. Set Variables
-
-```bash
-export CURATOR_ROOT=<path-to-curator-repo>
-export SPACK_ROOT=<path-to-spack>
-export SPACK_REPO=<path-to-local-spack-repo>
-export PYTHON_EXE=<python-executable>
-export CUDA_PREFIX=<cuda-prefix>
-export CUDA_ARCH=<gpu-arch-such-as-80>
-export LAMMPS_TARBALL=<path-to-lammps-tarball>
-export ENV_DIR=<path-to-spack-env>
-export MPI_SPEC='openmpi@5.0.10 +cuda +atomics +fortran fabrics=none schedulers=none romio-filesystem=none'
-
-export PYTHON_PREFIX=$(dirname "$(dirname "${PYTHON_EXE}")")
-export PY_VER=$("${PYTHON_EXE}" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')
-```
-
-## 1. Check Python Environment
+## Check dependencies and rebuild the patch
 
 ```bash
-"${PYTHON_EXE}" - <<'PY'
-import torch, numpy, Cython
-print('python ok')
+set -e
+source "$SPACK_ROOT/share/spack/setup-env.sh"
+spack repo list
+spack info lammps
+test -f "$SPACK_PACKAGE_DIR/package.py"
+PYTHON_EXE=${PYTHON_EXE:-$(command -v python3)}
+"$PYTHON_EXE" - <<'PY'
+import sys
+from pathlib import Path
+import Cython, numpy, torch
+torch_dir = Path(torch.__file__).resolve().parent / "share/cmake/Torch"
+assert (torch_dir / "TorchConfig.cmake").is_file()
+print("Torch_DIR", torch_dir)
+print("Python_EXECUTABLE", sys.executable)
 PY
+bash "$CURATOR_ROOT/interface/spack/rebuild_curator_pytorch_patch.sh" \
+  --python-exe "$PYTHON_EXE" --lammps-tarball "$LAMMPS_TARBALL" \
+  --spack-package-dir "$SPACK_PACKAGE_DIR"
+sha256sum "$SPACK_PACKAGE_DIR/curator_pytorch.patch"
+grep -n -A3 'curator_pytorch.patch' "$SPACK_PACKAGE_DIR/package.py"
 ```
 
-## 2. Load Spack and Add Repo
+Check the digest and pass the printed paths through your recipe. Set
+`LMP_SPEC` to the pinned local LAMMPS spec with the desired variants.
+Include Python and ML-IAP for the CPU reference tests below.
+
+## Create and install the environment
 
 ```bash
-source "${SPACK_ROOT}/share/spack/setup-env.sh"
-spack repo add "${SPACK_REPO}" || true
-test -f "${SPACK_REPO}/packages/lammps/package.py"
-```
-
-## 3. Rebuild CURATOR Patch
-
-```bash
-bash "${CURATOR_ROOT}/interface/spack/rebuild_curator_pytorch_patch.sh" \
-  --lammps-tarball "${LAMMPS_TARBALL}" \
-  --spack-package-dir "${SPACK_REPO}/packages/lammps" \
-  --python-exe "${PYTHON_EXE}"
-```
-
-This patch rebuild now expects all three ML-IAP interface files under `interface/ML-IAP/`:
-
-- `mliap_data.cpp`
-- `mliap_data.h`
-- `mliap_unified_couple.pyx`
-
-## 4. Create Spack Environment
-
-```bash
-mkdir -p "${ENV_DIR}"
-cat > "${ENV_DIR}/spack.yaml" <<EOF2
+: "${LMP_SPEC:?Set the local LAMMPS spec}"
+: "${ENV_DIR:?Set a new environment directory}"
+PY_VER=$("$PYTHON_EXE" -c 'import platform; print(platform.python_version())')
+PY_PREFIX=$("$PYTHON_EXE" -c 'import sys; print(sys.base_prefix)')
+mkdir "$ENV_DIR"
+cat > "$ENV_DIR/spack.yaml" <<EOF_ENV
 spack:
-  repos:
-  - ${SPACK_REPO}
-
   packages:
     python:
       buildable: false
       externals:
-      - spec: python@${PY_VER}
-        prefix: ${PYTHON_PREFIX}
-
-    cuda:
-      buildable: false
-      externals:
-      - spec: cuda
-        prefix: ${CUDA_PREFIX}
-
+      - spec: "python@$PY_VER"
+        prefix: "$PY_PREFIX"
   specs:
-  - lammps +kokkos +python +plumed +ml-iap +mc cuda_arch=${CUDA_ARCH} ^python@${PY_VER} ^${MPI_SPEC}
-EOF2
+  - "$LMP_SPEC"
+EOF_ENV
+spack -e "$ENV_DIR" concretize
+spack -e "$ENV_DIR" install
+spack -e "$ENV_DIR" find -p lammps
+spack -e "$ENV_DIR" load lammps
+LMP=$(command -v lmp)
+echo "$LMP"
+"$LMP" -h | grep -Ei 'curator|ml-iap|python|kokkos|plumed|\bmc\b'
 ```
 
-## 5. Concretize and Install
+## Verify model execution
+
+For an installed Curator development environment with a source checkout,
+run the CPU suite. It checks raw TorchScript, versioned packages, ML-IAP
+fallback, forces, virial and NVE motion. If the embedded Python needs a
+separate module search path, set `CURATOR_LAMMPS_PYTHONPATH` for this test.
+Set `TEST_PYTHON` if your checkout and pytest use a different interpreter.
 
 ```bash
-spack -e "${ENV_DIR}" concretize -f
-spack -e "${ENV_DIR}" install
+CURATOR_LAMMPS_EXECUTABLE="$LMP" "${TEST_PYTHON:-$PYTHON_EXE}" -m pytest -q \
+  "$CURATOR_ROOT/test/mliap/test_lammps_executable.py"
 ```
 
-## 6. Load LAMMPS
+On a CUDA host, set `INPUT` to a small `run 0` input for a native model
+package. Confirm the log reports `native_cuda`.
 
 ```bash
-spack -e "${ENV_DIR}" find -p lammps
-spack -e "${ENV_DIR}" load lammps
-which lmp
-lmp -h
+"$LMP" -k on g 1 -sf kk -pk kokkos neigh half newton on -in "$INPUT"
 ```
-
-## 7. Check Required Packages
-
-```bash
-lmp -h | rg -i 'kokkos|mc|ml-iap|plumed|python|curator'
-```
-
-## 8. Check CUDA-Aware MPI
-
-```bash
-ompi_info --all | rg -i 'mpi_built_with_cuda_support|opal_built_with_cuda_support'
-```
-
-Expected: both CUDA support checks should be `true`.
-
-## 9. Install LAMMPS Python Module
-
-If plain import already works, keep it.
-
-```bash
-"${PYTHON_EXE}" -c "import lammps; from lammps import lammps as L; print(lammps.__file__)"
-```
-
-If that fails, run one of these from the LAMMPS build or source tree:
-
-```bash
-cmake --build <build-dir> --target install-python
-```
-
-or
-
-```bash
-cd <lammps-source>/python
-"${PYTHON_EXE}" install.py -p lammps -l <installed-liblammps.so-or-.so.0> -v <lammps-source>/src/version.h -f
-```
-
-Then verify again:
-
-```bash
-"${PYTHON_EXE}" -c "import lammps; from lammps import lammps as L; print(lammps.__file__)"
-```
-
-## 10. Minimal Runtime Checks
-
-### 10.1 `pair_style curator`
-
-```bash
-lmp -in <input-that-uses-pair_style-curator>
-```
-
-### 10.2 `pair_style mliap`
-
-```bash
-lmp -in <input-that-uses-pair_style-mliap>
-```
-
-### 10.3 `pair_style mliap/kk` on GPU
-
-```bash
-lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in <input-that-uses-pair_style-mliap/kk>
-```
-
-### 10.4 `fix gcmc`
-
-```bash
-lmp -in <input-that-uses-fix-gcmc-with-curator-or-mliap>
-```
-
-### 10.5 `fix plumed`
-
-```bash
-lmp -in <input-that-uses-fix-plumed>
-```
-
-## 11. Acceptance Checklist
-
-```bash
-lmp -h | rg -i 'kokkos|mc|ml-iap|plumed|python|curator'
-"${PYTHON_EXE}" -c "import lammps; from lammps import lammps as L"
-ompi_info --all | rg -i 'mpi_built_with_cuda_support|opal_built_with_cuda_support'
-```
-
-Required final state:
-
-- `pair_style curator` works
-- `pair_style mliap` works
-- `pair_style mliap/kk` works on GPU
-- `fix gcmc` works
-- `fix plumed` works
-- `import lammps` works in the same Python environment
-- CUDA-aware MPI is enabled for multi-GPU `mliap/kk`
