@@ -8,7 +8,7 @@ class Strain(torch.nn.Module):
     """
     def forward(self, data: properties.Type) -> properties.Type:
         cell = data[properties.cell].view(-1, 3, 3)
-        strain = torch.zeros_like(cell, requires_grad=True)
+        strain = torch.zeros_like(cell).requires_grad_()
         data[properties.strain] = strain
         strain = strain.transpose(1, 2)
 
@@ -23,10 +23,13 @@ class Strain(torch.nn.Module):
             data[properties.positions][:, None, :], strain_i
         ).squeeze(1)
 
-        idx_i = data[properties.edge_idx][:, 0]
-        strain_ij = strain_i[idx_i]                                                   # strain on pairs
-        data[properties.cell_displacements] = data[properties.cell_displacements] + torch.matmul(
-            data[properties.cell_displacements][:, None, :], strain_ij
-        ).squeeze(1)
-        
+        # Integer images are unchanged. PairwiseDistance will combine them
+        # with the strained cell if no Cartesian translations were stored.
+        if properties.cell_displacements in data:
+            idx_i = data[properties.edge_idx][:, 0]
+            strain_ij = strain_i[idx_i]
+            data[properties.cell_displacements] = data[properties.cell_displacements] + torch.matmul(
+                data[properties.cell_displacements][:, None, :], strain_ij
+            ).squeeze(1)
+
         return data

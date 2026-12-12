@@ -6,10 +6,26 @@ def get_pair_distance(data: properties.Type, force_process: bool=False) -> prope
     if properties.edge_dist not in data or force_process:
         pos = data[properties.positions]
         edge = data[properties.edge_idx]
-        edge_diff = pos[edge[:, 1]] - pos[edge[:, 0]]
-        if properties.cell_displacements in data:
-            edge_diff = edge_diff + data[properties.cell_displacements]
-        data[properties.edge_diff] = edge_diff 
+        if "_cell_shift" in data and properties.cell in data and properties.cell_displacements not in data:
+            # Integer images remain valid when the cell changes. Keep the
+            # large cancelling terms in FP64 for far unwrapped positions.
+            cells = data[properties.cell].reshape(-1, 3, 3).double()
+            offsets = data["_cell_shift"].double()
+            if cells.shape[0] == 1:
+                shifts = offsets @ cells[0]
+            else:
+                if properties.image_idx in data:
+                    frames = data[properties.image_idx][edge[:, 0]]
+                else:
+                    ends = data[properties.n_atoms].to(edge).reshape(-1).cumsum(0)
+                    frames = torch.searchsorted(ends, edge[:, 0].contiguous(), right=True)
+                shifts = torch.bmm(offsets[:, None, :], cells[frames]).squeeze(1)
+            edge_diff = (pos[edge[:, 1]].double() - pos[edge[:, 0]].double() + shifts).to(pos.dtype)
+        else:
+            edge_diff = pos[edge[:, 1]] - pos[edge[:, 0]]
+            if properties.cell_displacements in data:
+                edge_diff = edge_diff + data[properties.cell_displacements]
+        data[properties.edge_diff] = edge_diff
         data[properties.edge_dist] = torch.linalg.norm(edge_diff, dim=1)
     
     return data
