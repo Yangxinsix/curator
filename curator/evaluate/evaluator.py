@@ -17,6 +17,22 @@ from curator.utils import save_npz, write_json
 log = logging.getLogger(__name__)
 
 
+def _mask_array(mask):
+    return torch.as_tensor(mask, dtype=torch.bool).detach().cpu().numpy().reshape(-1)
+
+
+def _valid_graphs(batch):
+    mask = batch.get("graph_mask")
+    if mask is None:
+        return np.ones(batch[properties.n_atoms].numel(), dtype=bool)
+    return _mask_array(mask)
+
+
+def _valid_labels(batch, key, graphs):
+    mask = batch.get("masks", {}).get(key)
+    return graphs if mask is None else graphs & _mask_array(mask)
+
+
 class Evaluator:
     def __init__(
         self,
@@ -174,7 +190,10 @@ class Evaluator:
         model_outputs = getattr(self.model, "model_outputs", []) or []
         needs_grad = any(
             key in model_outputs
-            for key in (properties.forces, properties.energy_hessian, properties.energy_hessian_sampled)
+            for key in (
+                properties.forces, properties.stress, properties.virial, properties.edge_forces,
+                properties.energy_hessian, properties.energy_hessian_sampled, properties.energy_hessian_projected,
+            )
         )
         if needs_grad:
             from curator.data._neighborlist import NeighborListTransform
@@ -209,8 +228,7 @@ class Evaluator:
                     f"start_index must be between 0 and {len(dataset)}, got {start_index}."
                 )
             dataset = torch.utils.data.Subset(dataset, range(start_index, len(dataset)))
-        labels["num_structures"] = len(dataset) if hasattr(dataset, "__len__") else 0
-        desc = f"evaluate size={labels['num_structures'] if labels['num_structures'] else '?'} bs={self.batch_size}"
+        desc = f"evaluate bs={self.batch_size}"
 
         # create SQLite database and prepare for writing if needed
         db = None
@@ -274,6 +292,9 @@ class Evaluator:
                     if properties.edge_diff in batch:
                         batch[properties.edge_diff].requires_grad_()
 
+                graphs = _valid_graphs(batch)
+                counts = batch[properties.n_atoms].detach().cpu().numpy().reshape(-1)
+                labels["num_structures"] += int(graphs.sum())
                 true_energy = batch.get(properties.energy)
                 if isinstance(true_energy, torch.Tensor):
                     true_energy = true_energy.detach().cpu().numpy().reshape(-1)
@@ -284,7 +305,7 @@ class Evaluator:
                 if self.benchmark and model_device.type == "cuda":
                     torch.cuda.synchronize(model_device)
                 start = time.perf_counter() if self.benchmark else None
-                inputs = batch
+                inputs = batch.copy()
                 if scripted_model:
                     inputs = {k: v for k, v in batch.items() if isinstance(v, torch.Tensor)}
                 outputs = self.model(inputs)
@@ -293,7 +314,7 @@ class Evaluator:
                 if self.benchmark and batch_index >= self.benchmark_warmup_batches:
                     benchmark_seconds += time.perf_counter() - start
                     benchmark_batches += 1
-                    benchmark_structures += int(batch[properties.n_atoms].numel())
+                    benchmark_structures += int(graphs.sum())
                 if not isinstance(outputs, dict):
                     raise RuntimeError("Model output must be a dict with energy/forces.")
                 if db is not None:
@@ -313,15 +334,21 @@ class Evaluator:
                     pred_forces = pred_forces.detach().cpu().numpy()
 
                 if pred_energy is not None and true_energy is not None:
-                    labels["energy_true"].extend(true_energy.tolist())
-                    labels["energy_pred"].extend(pred_energy.tolist())
-                    labels["n_atoms"].extend(batch[properties.n_atoms].detach().cpu().view(-1).tolist())
+                    keep = _valid_labels(batch, properties.energy, graphs) & np.isfinite(true_energy)
+                    labels["energy_true"].extend(true_energy[keep].tolist())
+                    labels["energy_pred"].extend(pred_energy[keep].tolist())
+                    labels["n_atoms"].extend(counts[keep].tolist())
 
                 if pred_forces is not None and true_forces is not None:
-                    labels["forces_true"].append(true_forces)
-                    labels["forces_pred"].append(pred_forces)
-                    if properties.Z in batch:
-                        labels["atomic_numbers"].append(batch[properties.Z].detach().cpu().numpy())
+                    keep = np.repeat(_valid_labels(batch, properties.forces, graphs), counts)
+                    if "node_mask" in batch:
+                        keep &= _mask_array(batch["node_mask"])
+                    keep &= np.isfinite(true_forces).any(axis=1)
+                    if keep.any():
+                        labels["forces_true"].append(true_forces[keep])
+                        labels["forces_pred"].append(pred_forces[keep])
+                        if properties.Z in batch:
+                            labels["atomic_numbers"].append(batch[properties.Z].detach().cpu().numpy()[keep])
 
         if benchmark_structures:
             labels["throughput"] = {
@@ -330,6 +357,8 @@ class Evaluator:
                 "timed_structures": benchmark_structures,
                 "seconds": benchmark_seconds,
             }
+        if db is not None:
+            db.close()
         if owned_dataset is not None and hasattr(owned_dataset.db, "close"):
             owned_dataset.db.close()
         return labels
@@ -357,18 +386,22 @@ class Evaluator:
         if labels["forces_true"]:
             f_true = np.concatenate(labels["forces_true"], axis=0)
             f_pred = np.concatenate(labels["forces_pred"], axis=0)
-            f_err = f_pred - f_true
-            f_norm = np.linalg.norm(f_err, axis=1)
+            valid = np.isfinite(f_true)
+            components = f_pred[valid] - f_true[valid]
+            complete = valid.all(axis=1)
+            f_norm = np.linalg.norm(f_pred[complete] - f_true[complete], axis=1)
             metrics["forces"] = {
-                "mae": float(np.mean(np.abs(f_err))),
-                "rmse": float(np.sqrt(np.mean(f_err ** 2))),
-                "norm_mae": float(np.mean(f_norm)),
-                "norm_rmse": float(np.sqrt(np.mean(f_norm ** 2))),
+                "mae": float(np.mean(np.abs(components))),
+                "rmse": float(np.sqrt(np.mean(components ** 2))),
                 "count": int(f_true.shape[0]),
+                "component_count": int(components.size),
             }
+            if f_norm.size:
+                metrics["forces"]["norm_mae"] = float(np.mean(f_norm))
+                metrics["forces"]["norm_rmse"] = float(np.sqrt(np.mean(f_norm ** 2)))
 
             if labels["atomic_numbers"]:
-                z_all = np.concatenate(labels["atomic_numbers"], axis=0)
+                z_all = np.concatenate(labels["atomic_numbers"], axis=0)[complete]
                 per_elem = {}
                 for z in sorted(set(z_all.tolist())):
                     mask = z_all == z
@@ -415,25 +448,20 @@ class Evaluator:
         output_columns: Optional[Dict[str, str]] = None,
     ) -> None:
         import apsw
-        from curator.data.sql_database import STANDARD_COLUMN_SPECS
-        from curator.model.utils import extract_cells
+        from curator.data.sql_database import OPTIONAL_COLUMN_SPECS, STANDARD_COLUMN_SPECS
+        from curator.model.utils import extract_cells, extract_pbc
 
         batch_columns = {} if batch_columns is None else batch_columns
         output_columns = {} if output_columns is None else output_columns
         n_atoms = batch[properties.n_atoms].view(-1).to(torch.long)
-        cells = extract_cells(batch, int(n_atoms.shape[0]))
-        available_batch_columns = {
-            properties.atomic_numbers,
-            properties.positions,
-            properties.pbc,
-        }
-        if cells is not None:
-            available_batch_columns.add(properties.cell)
-        available_batch_columns.update(
-            key for key in STANDARD_COLUMN_SPECS
-            if key not in {properties.atomic_numbers, properties.positions, properties.pbc, properties.cell}
-            and key in batch
-        )
+        cells = extract_cells(batch, len(n_atoms))
+        boundaries = extract_pbc(batch, len(n_atoms)).detach().cpu().numpy()
+        graphs = _valid_graphs(batch)
+        masks = {key: _mask_array(mask) for key, mask in batch.get("masks", {}).items()}
+        # A target may be missing from every sample of this batch. Preserve
+        # the requested column as NULL so the schema is independent of order.
+        available_batch_columns = {properties.atomic_numbers, properties.positions, properties.pbc}
+        available_batch_columns.update(OPTIONAL_COLUMN_SPECS)
         missing_batch = [key for key in batch_columns if key not in available_batch_columns]
         if missing_batch:
             raise KeyError(
@@ -490,12 +518,14 @@ class Evaluator:
         atom_offset = 0
 
         try:
-            for idx, count_tensor in enumerate(n_atoms):
-                count = int(count_tensor.item())
+            for idx, count in enumerate(n_atoms.tolist()):
+                if not graphs[idx]:
+                    atom_offset += count
+                    continue
                 row = {
                     properties.atomic_numbers: get_structure_value(batch, properties.atomic_numbers, idx, atom_offset, count),
                     properties.positions: get_structure_value(batch, properties.positions, idx, atom_offset, count),
-                    properties.pbc: int(cells is not None),
+                    properties.pbc: boundaries[idx],
                 }
 
                 if cells is not None:
@@ -503,11 +533,13 @@ class Evaluator:
                 for key in STANDARD_COLUMN_SPECS:
                     if key in {properties.atomic_numbers, properties.positions, properties.pbc, properties.cell}:
                         continue
-                    if key in batch:
+                    if key in masks and not masks[key][idx]:
+                        row[key] = None  # never save a placeholder as a reference label
+                    elif key in batch:
                         row[key] = get_structure_value(batch, key, idx, atom_offset, count)
 
                 for source_key, column_name in batch_columns.items():
-                    value = row[source_key]
+                    value = row.get(source_key)
                     row[column_name] = value.copy() if isinstance(value, np.ndarray) else value
                 for source_key, column_name in output_columns.items():
                     row[column_name] = get_structure_value(outputs, source_key, idx, atom_offset, count)
@@ -572,8 +604,9 @@ class Evaluator:
         if labels["forces_true"]:
             f_true = np.concatenate(labels["forces_true"], axis=0)
             f_pred = np.concatenate(labels["forces_pred"], axis=0)
-            vmin = min(f_true.min(), f_pred.min())
-            vmax = max(f_true.max(), f_pred.max())
+            valid = np.isfinite(f_true)
+            vmin = min(f_true[valid].min(), f_pred[valid].min())
+            vmax = max(f_true[valid].max(), f_pred[valid].max())
             pad = 0.05 * (vmax - vmin) if vmax > vmin else 1.0
 
             fig, ax = plt.subplots(figsize=(5.5, 5))
@@ -603,7 +636,8 @@ class Evaluator:
             fig.savefig(out_dir / "parity_forces_xyz.png", dpi=150)
             plt.close(fig)
 
-            f_err_norm = np.linalg.norm(f_pred - f_true, axis=1)
+            complete = valid.all(axis=1)
+            f_err_norm = np.linalg.norm(f_pred[complete] - f_true[complete], axis=1)
             fig, ax = plt.subplots(figsize=(5, 4))
             ax.hist(f_err_norm, bins=50, color="steelblue", alpha=0.85)
             ax.set_xlabel(label_with_unit("Force Error Norm", self.force_unit))
