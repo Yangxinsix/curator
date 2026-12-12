@@ -23,6 +23,7 @@
 #include "pair_curator_desc_kokkos.h"
 #endif
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <stdexcept>
@@ -154,6 +155,9 @@ void PairCurator::create_executor()
   } else if (model_.backend == "native_cuda") {
 #ifdef CURATOR_NATIVE_CUDA
     executor_ = new PairCuratorDescKokkos<LMPDeviceType>(lmp);
+    const char *serial = std::getenv("CURATOR_DESC_SYNC_SWAPS");
+    ordered_self_reverse_ = !std::strcmp(atom->atom_style, "atomic/kk") &&
+        !(serial && !std::strcmp(serial, "1"));
     coefficients.push_back(model_.payload);
     coefficients.insert(coefficients.end(), model_.species.begin(), model_.species.end());
 #else

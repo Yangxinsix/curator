@@ -23,10 +23,12 @@ class PairCurator : public Pair {
   void *extract_peratom(const char *, int &) override;
   double memory_usage() override;
   Pair *executor() const { return executor_; }
+  bool ordered_self_reverse() const { return ordered_self_reverse_; }
  private:
   Pair *executor_ = nullptr;
   bool use_kokkos_ = false;
   bool legacy_ = false;
+  bool ordered_self_reverse_ = false;
   curator::Deployment model_;
   std::vector<std::string> settings_;
   void create_executor();

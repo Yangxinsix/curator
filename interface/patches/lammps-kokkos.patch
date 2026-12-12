@@ -365,7 +365,46 @@
 
 --- a/src/KOKKOS/comm_kokkos.cpp
 +++ b/src/KOKKOS/comm_kokkos.cpp
-@@ -689,19 +689,20 @@
+@@ -31,6 +31,9 @@
+ #include "modify.h"
+ #include "output.h"
+ #include "pair.h"
++#ifdef CURATOR_NATIVE_CUDA
++#include "CURATOR/pair_curator.h"
++#endif
+
+ #include <Kokkos_Sort.hpp>
+
+@@ -323,6 +326,15 @@
+
+   k_sendlist.sync<DeviceType>();
+
++  // Atomic/kk self copies run on one ordered device stream. Keep the reverse
++  // swap order for corner ghosts, and fence once before returning to Verlet.
++  bool ordered_self = false;
++#ifdef CURATOR_NATIVE_CUDA
++  if (comm->nprocs == 1 && comm_f_only && !reverse_comm_on_host)
++    if (auto *curator = dynamic_cast<PairCurator *>(force->pair))
++      ordered_self = curator->ordered_self_reverse();
++#endif
++
+   for (int iswap = nswap-1; iswap >= 0; iswap--) {
+     if (sendproc[iswap] != me) {
+       if (comm_f_only) {
+@@ -360,10 +372,11 @@
+         auto k_sendlist_iswap = Kokkos::subview(k_sendlist,iswap,Kokkos::ALL);
+         n = atomKK->avecKK->pack_reverse_self(sendnum[iswap],k_sendlist_iswap,
+                                  firstrecv[iswap]);
+-        DeviceType().fence();
++        if (!ordered_self) DeviceType().fence();
+       }
+     }
+   }
++  if (ordered_self) DeviceType().fence("curator:reverse_self_complete");
+ }
+
+ /* ----------------------------------------------------------------------
+@@ -689,19 +702,20 @@
      // exchange with another proc
      // if self, set recv buffer to send buffer
 
