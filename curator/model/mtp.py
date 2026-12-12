@@ -150,6 +150,9 @@ class MTP(Representation):
     linear and depends on the center species.
     """
 
+    # ML-IAP descriptors read ghost species without exchanging hidden features.
+    requires_neighbor_species = True
+
     def __init__(
         self,
         cutoff: float = 5.0,
@@ -199,6 +202,9 @@ class MTP(Representation):
         self.cutoff_fn_name = cutoff_fn.lower()
         self.cutoff_power = float(cutoff_power)
         self.inference_backend = inference_backend
+        # NeuralNetworkPotential binds this to the requested derivative
+        # outputs. Standalone representations preserve the full evaluator.
+        self.compute_edge_derivatives = True
         self._avg_num_neighbors_initialized = not infer_avg_neighbors
         self.register_buffer("avg_num_neighbors", torch.tensor(avg_neighbors))
         self.model_outputs = [properties.energy]

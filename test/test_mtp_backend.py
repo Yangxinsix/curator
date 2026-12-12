@@ -158,6 +158,10 @@ def _cuda_update(backend, rank, correlation, mode, monkeypatch):
     """Return CPU results only. Each model is released before the next is built."""
     torch.manual_seed(47)
     model = _model(backend, max_rank=rank, max_correlation=correlation).cuda().train()
+    if mode == "energy_only":
+        model = NeuralNetworkPotential(
+            model.representation, input_modules=[PairwiseDistance()], model_outputs=["all"]
+        ).cuda().train()
     if backend == "native":
         def fail(*args):
             raise AssertionError("native update unexpectedly replayed Torch")
@@ -178,7 +182,7 @@ def _cuda_update(backend, rank, correlation, mode, monkeypatch):
     optimizer = torch.optim.SGD(model.parameters(), lr=1.e-3)
     out = model(data)
     loss = (out[properties.energy] - 0.2).square().mean()
-    if mode != "energy":
+    if mode not in {"energy", "energy_only"}:
         loss = (loss + out[properties.forces].square().sum()
                 + 0.1 * out[properties.virial].square().sum()
                 + 0.01 * out[properties.node_feat].square().sum())
@@ -186,6 +190,13 @@ def _cuda_update(backend, rank, correlation, mode, monkeypatch):
     optimizer.step()
     if mode != "empty":
         assert not torch.equal(before, model.representation.linear_coefficients.detach().cpu())
+    if mode == "energy_only":
+        assert properties.precomputed_forces not in out
+        assert properties.precomputed_edge_energy_gradient not in out
+        assert not data[properties.edge_diff].requires_grad
+        return [value.detach().cpu() for value in (
+            out[properties.energy], loss, *(p.grad for p in model.parameters()), *model.parameters()
+        )]
     tensors = [out[k] for k in (
         properties.atomic_energy, properties.energy, properties.forces, properties.virial,
         properties.edge_forces, properties.node_feat
@@ -199,7 +210,7 @@ def _cuda_update(backend, rank, correlation, mode, monkeypatch):
 @pytest.mark.parametrize("rank,correlation,mode", [
     (0, 1, "joint"), (0, 3, "joint"), (1, 2, "joint"), (1, 3, "joint"),
     (2, 1, "joint"), (2, 2, "joint"), (2, 3, "joint"), (2, 3, "energy"),
-    (2, 3, "batched"), (2, 3, "empty"),
+    (2, 3, "batched"), (2, 3, "empty"), (2, 3, "energy_only"),
 ])
 def test_cuda_mtp_analytic_update_on_current_stream(rank, correlation, mode, monkeypatch):
     torch.cuda.set_per_process_memory_fraction(0.55)

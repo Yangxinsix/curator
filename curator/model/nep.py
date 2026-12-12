@@ -31,6 +31,9 @@ class NEP(Representation):
     before evaluating a graph.
     """
 
+    # ML-IAP descriptors read ghost species without exchanging hidden features.
+    requires_neighbor_species = True
+
     def __init__(
         self,
         cutoff: float = 5.0,

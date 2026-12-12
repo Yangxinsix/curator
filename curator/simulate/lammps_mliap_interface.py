@@ -82,6 +82,12 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.initialized = False
         self.step = 0
         models_to_convert = list(base_model.models) if isinstance(base_model, EnsembleModel) else [base_model]
+        species_modes = {
+            getattr(submodel.representation, "requires_neighbor_species", False)
+            for submodel in models_to_convert
+        }
+        self._neighbor_species = all(species_modes)
+        self._mixed_species_modes = len(species_modes) > 1
         for submodel in models_to_convert:
             self._convert_model(submodel)
         if isinstance(base_model, EnsembleModel):
@@ -207,12 +213,14 @@ class LAMMPS_MLIAP(MLIAPUnified):
                 properties.forces,
                 properties.atomic_energy,
                 properties.edge_forces,
+                properties.stress,
+                properties.virial,
             }
         ]
         model.model_outputs = [properties.atomic_energy, properties.edge_forces] + keep_outputs
 
-        # output atomic energy
-        readout = model.representation.readout
+        # Linear and descriptor potentials already return atomic energies.
+        readout = getattr(model.representation, "readout", None)
         readout_modules = []
         if hasattr(readout, "model_outputs") and hasattr(readout, "per_atom_flags"):
             readout_modules = [readout]
@@ -293,12 +301,18 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.step += 1
         self._manage_profiling()
 
-        if natoms == 0 or npairs <= 1:
+        if natoms == 0 or (npairs <= 1 and not getattr(self, "_neighbor_species", False)):
             return
 
         with timer("total_step", enabled=self.config.debug_time):
-            use_ghost_exchange = self._supports_ghost_exchange(data)
             n_ghost = int(getattr(data, "ntotal", natoms) - natoms)
+            use_ghost_exchange = self._supports_ghost_exchange(data)
+            if getattr(self, "_neighbor_species", False):
+                # Local descriptors need the neighbor element, but no hidden
+                # state exchange. Keep original pair indices for writeback.
+                use_ghost_exchange = True
+            elif n_ghost and use_ghost_exchange and getattr(self, "_mixed_species_modes", False):
+                raise ValueError("ML-IAP ensemble members require incompatible ghost layouts")
 
             with timer("prepare_batch", enabled=self.config.debug_time):
                 batch = self._prepare_batch(data, use_ghost_exchange)
@@ -316,21 +330,22 @@ class LAMMPS_MLIAP(MLIAPUnified):
                 if self.device.type != "cpu":
                     torch.cuda.synchronize()
 
-                self._maybe_dump_debug(
-                    "outputs",
-                    {
-                        "use_ghost_exchange": bool(use_ghost_exchange),
-                        "atomic_energy_shape": list(atom_energies.shape),
-                        "edge_forces_shape": list(pair_forces.shape),
-                        "local_energy_sum": float(torch.sum(atom_energies[:natoms]).item()),
-                        "scalar_uncertainty_keys": list(self.scalar_uncertainty_output_keys),
-                        "per_atom_uncertainty_keys": list(self.per_atom_uncertainty_output_keys),
-                    },
-                    arrays={
-                        "atomic_energy": atom_energies.detach().cpu().numpy(),
-                        "edge_forces": pair_forces.detach().cpu().numpy(),
-                    },
-                )
+                if getattr(self.config, "debug_dump_dir", ""):
+                    self._maybe_dump_debug(
+                        "outputs",
+                        {
+                            "use_ghost_exchange": bool(use_ghost_exchange),
+                            "atomic_energy_shape": list(atom_energies.shape),
+                            "edge_forces_shape": list(pair_forces.shape),
+                            "local_energy_sum": float(torch.sum(atom_energies[:natoms]).item()),
+                            "scalar_uncertainty_keys": list(self.scalar_uncertainty_output_keys),
+                            "per_atom_uncertainty_keys": list(self.per_atom_uncertainty_output_keys),
+                        },
+                        arrays={
+                            "atomic_energy": atom_energies.detach().cpu().numpy(),
+                            "edge_forces": pair_forces.detach().cpu().numpy(),
+                        },
+                    )
 
             with timer("update_lammps", enabled=self.config.debug_time):
                 self._write_core_outputs(data, out, natoms)
@@ -363,7 +378,12 @@ class LAMMPS_MLIAP(MLIAPUnified):
         """Prepare the input batch for the CURATOR model."""
         nlocal = int(data.nlocal)
         if use_ghost_exchange:
-            elems = self._map_element_types(data.elems[:nlocal]).to(self.device)
+            count = nlocal
+            if getattr(self, "_neighbor_species", False):
+                count = int(getattr(data, "ntotal", len(data.elems)))
+                if count < nlocal or len(data.elems) < count:
+                    raise ValueError("ML-IAP descriptor needs species for local and ghost atoms")
+            elems = self._map_element_types(data.elems[:count]).to(self.device)
             pair_i = self._to_torch(data.pair_i, dtype=torch.int64, device=self.device)
             pair_j = self._to_torch(data.pair_j, dtype=torch.int64, device=self.device)
             edge_index = torch.stack([pair_i, pair_j], dim=0).T
@@ -393,35 +413,36 @@ class LAMMPS_MLIAP(MLIAPUnified):
                 dim=0,
             ).T
 
-        arrays = {
-            "raw_pair_i": self._to_torch(data.pair_i, dtype=torch.int64).cpu().numpy(),
-            "raw_pair_j": self._to_torch(data.pair_j, dtype=torch.int64).cpu().numpy(),
-            "raw_elems": self._to_torch(data.elems, dtype=torch.int64).cpu().numpy(),
-            "edge_index": edge_index.detach().cpu().numpy(),
-            "edge_diff": self._to_torch(data.rij, dtype=self.dtype).cpu().numpy(),
-            "atomic_numbers": elems.detach().cpu().numpy(),
-        }
-        if hasattr(data, "tags"):
-            arrays["raw_tags"] = self._to_torch(data.tags, dtype=torch.int64).cpu().numpy()
+        if getattr(self.config, "debug_dump_dir", ""):
+            arrays = {
+                "raw_pair_i": self._to_torch(data.pair_i, dtype=torch.int64).cpu().numpy(),
+                "raw_pair_j": self._to_torch(data.pair_j, dtype=torch.int64).cpu().numpy(),
+                "raw_elems": self._to_torch(data.elems, dtype=torch.int64).cpu().numpy(),
+                "edge_index": edge_index.detach().cpu().numpy(),
+                "edge_diff": self._to_torch(data.rij, dtype=self.dtype).cpu().numpy(),
+                "atomic_numbers": elems.detach().cpu().numpy(),
+            }
+            if hasattr(data, "tags"):
+                arrays["raw_tags"] = self._to_torch(data.tags, dtype=torch.int64).cpu().numpy()
 
-        self._maybe_dump_debug(
-            "batch",
-            {
-                "use_ghost_exchange": bool(use_ghost_exchange),
-                "device": str(self.device),
-                "nlocal": int(nlocal),
-                "ntotal": int(getattr(data, "ntotal", nlocal)),
-                "npairs": int(data.npairs),
-                "edge_i_min": int(edge_index[:, 0].min().item()) if edge_index.numel() else 0,
-                "edge_i_max": int(edge_index[:, 0].max().item()) if edge_index.numel() else 0,
-                "edge_j_min": int(edge_index[:, 1].min().item()) if edge_index.numel() else 0,
-                "edge_j_max": int(edge_index[:, 1].max().item()) if edge_index.numel() else 0,
-                "edge_i_ge_nlocal": int((edge_index[:, 0] >= nlocal).sum().item()) if edge_index.numel() else 0,
-                "edge_j_ge_nlocal": int((edge_index[:, 1] >= nlocal).sum().item()) if edge_index.numel() else 0,
-                "has_tags": bool(hasattr(data, "tags")),
-            },
-            arrays=arrays,
-        )
+            self._maybe_dump_debug(
+                "batch",
+                {
+                    "use_ghost_exchange": bool(use_ghost_exchange),
+                    "device": str(self.device),
+                    "nlocal": int(nlocal),
+                    "ntotal": int(getattr(data, "ntotal", nlocal)),
+                    "npairs": int(data.npairs),
+                    "edge_i_min": int(edge_index[:, 0].min().item()) if edge_index.numel() else 0,
+                    "edge_i_max": int(edge_index[:, 0].max().item()) if edge_index.numel() else 0,
+                    "edge_j_min": int(edge_index[:, 1].min().item()) if edge_index.numel() else 0,
+                    "edge_j_max": int(edge_index[:, 1].max().item()) if edge_index.numel() else 0,
+                    "edge_i_ge_nlocal": int((edge_index[:, 0] >= nlocal).sum().item()) if edge_index.numel() else 0,
+                    "edge_j_ge_nlocal": int((edge_index[:, 1] >= nlocal).sum().item()) if edge_index.numel() else 0,
+                    "has_tags": bool(hasattr(data, "tags")),
+                },
+                arrays=arrays,
+            )
 
         return {
             "n_atoms": torch.as_tensor(nlocal, dtype=torch.int64, device=self.device).unsqueeze(0),
