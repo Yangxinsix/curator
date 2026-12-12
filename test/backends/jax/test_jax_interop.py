@@ -14,6 +14,7 @@ from curator.backends.jax.models.finetune import prepare_model
 from curator.backends.jax.interop import export_torch, from_torch, to_torch
 from curator.backends.jax.models.painn import PaiNN
 from curator.backends.jax.tasks.calibration import Calibration
+from curator.backends.jax.tasks.observables import physical, predict
 
 
 def _batch(dtype):
@@ -109,9 +110,22 @@ def test_jax_to_torchscript_and_mliap(tmp_path):
     loaded = torch.jit.load(str(scripted), map_location="cpu", _extra_files=metadata)
     assert float(metadata["cutoff"]) == model.cutoff
     batch = _batch("float32")
-    expected = cal.physical(model.predict(params, batch), batch)
-    outputs = _torch_predict(loaded, batch)
-    for key, value in zip(("energy", "forces"), expected):
+    # The last two edges cross an inclined cell boundary in opposite directions.
+    batch["cell"][0, 0] = [2., .3, -.4]
+    batch["_cell_shift"][2:, 0] = [1, -1]
+    expected = physical(predict(model, params, batch, ("energy", "forces", "virial")), batch, cal)
+    assert np.min(np.abs(expected["virial"])) > 1e-8
+    src, dst = batch["_edge_index"].T
+    vectors = batch["positions"][dst] - batch["positions"][src]
+    vectors += batch["_cell_shift"] @ batch["cell"][0]
+    outputs = loaded({
+        "n_atoms": torch.tensor([len(batch["positions"])]),
+        "atomic_numbers": torch.as_tensor(batch["atomic_numbers"]).long(),
+        "_n_pairs": torch.tensor([len(src)]),
+        "_edge_index": torch.as_tensor(batch["_edge_index"]).long(),
+        "_edge_difference": torch.from_numpy(vectors),
+    })
+    for key, value in expected.items():
         np.testing.assert_allclose(outputs[key].detach(), value, atol=1e-6, rtol=1e-6)
     target = tmp_path / "lammps.pt"
     export_torch(model, params, cal, target, format="mliap", element_types=["H", "O"])

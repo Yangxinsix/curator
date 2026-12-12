@@ -8,7 +8,6 @@ import argparse
 from collections.abc import Mapping
 from pathlib import Path
 import pickle
-from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -214,7 +213,7 @@ def from_torch(source, *, trusted=False, cutoff=None, dtype=None):
 
 
 def export_torch(model, params, calibration, target, *, format="weights", element_types=None):
-    """Write tensor-only weights, an eager model, TorchScript or an ML-IAP wrapper."""
+    """Write weights, an eager model, energy/forces/virial TorchScript or ML-IAP."""
     import torch
 
     target = Path(target)
@@ -231,11 +230,10 @@ def export_torch(model, params, calibration, target, *, format="weights", elemen
     elif format in {"torchscript", "mliap"}:
         from curator.commands.deploy import deploy
 
-        with TemporaryDirectory() as tmp:
-            source = Path(tmp) / "potential.pth"
-            torch.save(potential, source)
-            deploy(str(source), target_path=str(target), device="cpu",
-                   lammps_mliap=format == "mliap", element_types=element_types)
+        # Keep the Torch deployer's derivative and calibration policy, passing
+        # the converted model directly instead of pickling it to a temporary file.
+        deploy([potential], target_path=str(target), device="cpu",
+               lammps_mliap=format == "mliap", element_types=element_types)
     else:
         raise ValueError(f"Unknown export format {format!r}")
 
