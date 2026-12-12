@@ -1,0 +1,132 @@
+# Selection, simulations and branch inventory
+
+This inventory records the 2026-12-12 extraction from the corrected baseline
+`1505713`. Commit names identify the source of a change even when branches
+move. The tables distinguish checks in this checkout from tests that live
+only at a source revision. The latter are review targets, with no implied
+test result. Test names are relative to `test/`.
+
+## Selection and feature maps
+
+| Source | Reusable functionality | Checks in this checkout | Limits and fallback |
+| --- | --- | --- | --- |
+| KME `2657102` | Parameter-gradient factors, Gaussian sketches and joint random Fourier features (RFF) | `test_readout_gradient_factors.py`, `test_readout_joint_rff.py`, `test_rff_kernels.py` | Joint gradients require a supported native weight layout. Use a supported layer or request the input feature `gnn-id`. |
+| KME `2657102` | Exact Gaussian kernel mean embeddings (KME), blocked Nyström transforms and frozen map identity | `test_exact_kme_selection.py`, `test_nystrom.py` | Keep model, layer, width, bandwidth and map fixed across pool and training data. Prepare a distinct basis per ensemble member. Selection with a single shared Nyström state accepts one model. The exact kernel is a Python reference for small problems. |
+| KME `2657102` | Versioned unscaled coordinates, ridge MaxDet, greedy and DIRECT selection | `test_greedy_selection.py`, `test_direct_birch_selection.py`, `test_selection_normalization.py` | Use `selection_kwargs.regularization=0` for unregularized MaxDet. DIRECT requires scikit-learn. Fixed-budget MaxDist works without it. |
+| Local KME changes on `38a2c02` | Shared streams, randomized pivoted Cholesky, block pivots, projection residuals, adaptive budgets and reusable DIRECT preprocessing | `test_selection_streams.py`, `test_projection_residual.py`, `test_adaptive_selection.py` | Python callers can use `select_until` on a nested prefix. Use `evaluate_budget_grid` for whole DIRECT subsets. Fixed-budget selectors remain available. |
+| Local Agent changes on `a98b060` and native PaiNN on `1505713` | Packaged scalar hooks, domain selection, edge readout grouping, HDF5 streaming, correct frame indices and PaiNN weight multipliers | `test_selection_indices.py`, `test_readout_gradient_factors.py` | An edge readout needs supplied edges grouped by structure with at least one edge per structure. Local Mahalanobis scoring expects atoms. Use global pooling for edge features. Test doubles cover external hooks. |
+| Ignored tests in local KME | Reciprocal Ewald terms, ZBL screening and atomic energy rescaling | `test_ewald.py`, `test_pair_repulsion.py`, `test_global_rescale_shift_atomic_energy.py` | Three of 28 ignored Python files were extracted. Remaining scripts include external weights, CUDA library checks, prior conversion interfaces, workflow and benchmark drivers. |
+| Local KME adapter changes | External checkpoint calibration and MatGL gradient path | `test_external_checkpoint_loading.py`, `test_external_checkpoint_metadata.py`, `test_matgl_finetune_adapter.py` | Provider runtimes and real checkpoints require separate validation. Keep the native checkpoint as a comparison. |
+
+A minimal call on a loaded, evaluation-mode PaiNN model and a trajectory uses
+the same preset and batch sizes for both datasets.
+
+```python
+from curator.select import GeneralActiveLearning
+
+selector = GeneralActiveLearning(
+    [model], device="cpu", batch_size=2, selection="max_det_greedy",
+    feature_specs=[{"preset": "fg-sketch", "seed": 3407}],
+    save_features="pool.h5",
+)
+indices = selector.select("pool.traj", train_set="train.traj", select_batch_size=4)
+```
+
+Indices refer to the original pool trajectory. The training rows form an
+excluded tail. Passing `compute_features_only=True` with an HDF5 destination
+streams raw rows directly to disk for the pool and optional training set.
+Interrupted exports resume independently per kernel. The cache checks the
+feature specification, extractor settings, model count, dataset size and
+Nyström map. It cannot detect a replacement checkpoint or reordered frames
+with the same dimensions. Use fresh paths when the model, dataset or filter
+changes. Preserve old results for comparisons.
+
+The JSON selection protocol is version 2. The default preserves feature
+distances. Historical variance normalization is explicit via
+`legacy_variance_normalization=true` or the older
+`export_normalized_features=true` alias. It changes selection and is
+incompatible with an independent training set or a Nyström map. HDF5
+coordinates remain raw. Earlier schedules, optimizer and EMA patches from
+`cb007eb` through `38a2c02` require separate training regressions.
+
+## Agent extraction
+
+| Source | Scope | Checks | Omission and fallback |
+| --- | --- | --- | --- |
+| Agent `31a1eee` | Shared command configuration and backend choice | Current `test_backend_config.py`, `test_mcp_contract.py` | Use Torch and local CLI defaults to bypass optional runtimes. |
+| Agent `31a1eee` | Foundation registry, adapter capability filtering and optional MCP runners | Current `test_foundation_registry.py`, `test_mcp_contract.py` | Registry checks are offline. Validate real providers in their own environments. Native models do not require MCP. |
+| Agent `31a1eee` | Simulation planning, ASE and TorchSim execution, velocity initialization, summaries, physical units and validation | Current `simulation/test_simulation_contract.py` | Use ASE for a single case. LAMMPS simulation dispatch is explicitly unsupported. Keep its deployment and MPI validation separate. |
+| Agent `31a1eee` | Native readout uncertainty and scriptable node-feature Mahalanobis injection | Current `simulation/test_uncertainty_injection.py` | Use `uncertainty_method="none"` for an unscored smoke run. Such a run cannot establish uncertainty quality. |
+| Agent `31a1eee` | Experimental direct forces, response heads and new distillation objectives | Source `test_direct_force_output.py`, `test_direct_force_transform_order.py`, `test_feature_distillation.py`, `test_distill_normalization.py` | Preserve the source checkpoint and its transform order. The default reference remains a conservative energy derivative. |
+| Agent `31a1eee` | Further QEq task growth, evaluator changes, dynamic loss and PaiNN optimization candidates | Source `test_qeq_task_growth.py`, `test_evaluator_metrics.py`, `test_dynamic_phl.py`, `test_painn_engineering.py` | Compare separately against the native calibration, effective component masks and timing conventions before porting. |
+
+For `curator.simulate.simulation.run_simulation`, supply a timestep in fs,
+temperature in K and pressure in GPa. NPT requires explicit stress capability.
+ASE Berendsen also requires `compressibility_GPa_inv`. A direct-use
+Mahalanobis check needs independent reference data with a declared role
+(`training_reference`, `calibration_reference` or `dft_audit_reference`).
+The guard checks the declared role and path equality. The caller must
+establish sample independence across different files.
+
+The three-way comparison used local bytes against base `a98b060` and
+upstream `31a1eee`. It covered 48 tracked changes and 52 new source,
+configuration, documentation and runtime files. Of those 100 paths, 60
+matched upstream exactly. A file-level three-way merge of the remaining
+40 produced upstream contents for 12, local contents for two, a clean
+combined result for one and overlapping edits for 25. Of the 40, 30
+matched an earlier Agent revision or a saved A800 workspace blob.
+
+The ten remaining paths fall into four groups.
+
+- `layer/feature/{calculator,statistics,extractor}.py` and
+  `select/active_learning.py` supplied the hook, grouping and export cases
+  above. Raw edge counts are validated before pooling.
+- `commands/select.py` and `configs/select.yaml` predated the current
+  selection options. Keep versioned presets and the DIRECT options.
+- `layer/_mace_readout_adapter.py` differed in line wrapping.
+- `model/adapter/{mattersim,orb,sevennet}.py` exposed provider-specific model
+  attributes. Validate each provider against its actual package before
+  relying on its internals for readout gradients.
+
+## Native models, LAMMPS and ACVR
+
+| Source | Scope | Checks | Omission and fallback |
+| --- | --- | --- | --- |
+| LAMMPS `4d7e364` | Reusable MTP and NEP Torch references, optional MTP native derivatives | Current `test_mtp.py`, `test_mtp_backend.py`, `test_mtp_native_math.py`, `test_nep.py` | CPU results do not certify device execution. Use the Torch reference for parity and as a runtime fallback. |
+| LAMMPS `4d7e364` | ACE, CACE, DPA4C, CDESC and additional native backends | Source `test_ace.py`, `test_cace.py`, `test_dpa4c.py`, matching backend tests, `test_nep_backend.py`, `test_dpa4c_cutoff.py`, `test_cdesc.py` | Port models individually with mixed-derivative checks. Retain the stable cutoff and derivative in both Python and CUDA. Keep unvalidated backends on the source revision. |
+| LAMMPS `4d7e364` | Packaging, pressure, MPI, QEq, KSpace and fused PaiNN deployment | Source `test_lammps_package.py`, `lammps_unified_smoke.py`, `lammps_device_pressure_smoke.py`, `test_qeq_lammps_contract.py`, `test_acvr_lammps_oracle.py`, `test_painn_fused.py`, `test_painn_lammps_runtime.py` | Requires standalone ABI, ghost-atom and partition checks. Use the existing deployment path until energy, forces and virials agree. |
+| ACVR v1 `99e1462` | Experimental conditioned datasets, joint losses, charge constraints, q-EFA, variational and phonon response | Source `test_acvr_condition_inputs.py`, `test_acvr_joint_loss.py`, `test_acvr_periodic_charge_oracle.py`, `test_efa_periodic.py`, `test_acvr_implicit_backward.py`, `test_acvr_phonon_response.py` | Keep training lifecycle, boundaries and calibration with v1. Dataset conventions and finite differences are candidates for independent reuse. |
+| Directional ACVR `e9feb28` | Deployment archive and four root charge, proposal and Ewald changes | Source `experiments/dpa4c_directional_20261117/src/experiments/dpa4c_directional/check_transport.py` | Preserve its manifest and input hashes. Reproduction also needs the original data, split, checkpoint and environment. |
+| Curator VELM ACVR v2 `a8de2bc` | Comparison for data, batching and native operators. Experimental Green functions, solver, response, resume and ML-IAP | Source `test_acvr_v2_data.py`, `test_acvr_v2_green.py`, `test_acvr_v2_solver.py`, `test_acvr_v2_response.py`, `test_acvr_v2_training_e2e.py`, `test_acvr_v2_mliap.py` | Keep the v2 solver, residual thresholds, boundary conditions and checkpoint format together. Avoid mixing v1 and v2 calibration. |
+
+The local LAMMPS tree had six modified and three new paths.
+`dpa4c_small.py`, `dpa4c_small.cu`, `dpa4c_backend.py` and its backend
+test matched v2 byte-for-byte. The DPA4C model, model test and
+`features.py` differed. The two local data presets use 6 Å. Keep 5 Å as
+the general default and request a model-specific cutoff explicitly.
+
+Agent requires positive scalar and vector channel counts, or a separate
+flattened e3nn irreps description. Local LAMMPS permits zero vector
+channels and packs vectors from `[atoms, 3, channels]` into channel-major
+triples following the scalars. V2 additionally separates species and
+channel-major moments with explicit parity. Validate the layout at the
+consuming output head. The three `model/features.py` files are incompatible
+as drop-in replacements.
+
+## CPU evidence and rollback
+
+The selection, simulation and three recovered offline test groups passed
+379 CPU cases with the shared CLI and artifact helpers in place. On the
+fixed LiFePO4 PaiNN checkpoint, two runs over the same 16-frame pool and
+four reference frames selected pool rows `[15, 7, 11, 1]`. Three-step CPU
+checks exercised ASE Langevin, ASE with a separate four-frame Mahalanobis
+reference and a two-structure TorchSim NVE batch in double precision.
+These are execution checks. They do not measure scientific accuracy,
+long-time stability, CUDA, MPI or external service behavior.
+
+To isolate a regression, use the runtime alternatives in each row, retain
+output files and compare the same inputs with the pinned baseline.
+For a code rollback, revert dependent integration commits in reverse order,
+including command and configuration wiring when removing a feature.
+Use a fresh cache and a new results path for either revision. Source
+branches, model files and original local workspaces remain separate.
