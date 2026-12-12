@@ -7,6 +7,7 @@ import torch
 from collections import OrderedDict
 from omegaconf import OmegaConf
 from curator.data import properties
+from curator.data.atoms_data import is_atomwise_target
 from .metrics import AtomsMetric
 from .sampling import OutputSampler
 from .reduction import observation_layout, weighted_sum
@@ -118,6 +119,15 @@ class ModelOutput(nn.Module):
     def _label_key(self):
         return None if self.is_penalty else self.target_property
 
+    def _layout_key(self):
+        # A custom reference field can still correspond to a standard atomwise head.
+        for key in (self.target_property, self.prediction_property, self.name):
+            if is_atomwise_target(key) or key in (
+                properties.stress, properties.energy_hessian, properties.energy_hessian_projected,
+            ):
+                return key
+        return self.target_property
+
     def _skip_loss(self, target):
         missing = self.loss_fn is None or target is None or self.target_property not in target
         return self.loss_weight == 0 or (not self.is_penalty and missing)
@@ -147,7 +157,7 @@ class ModelOutput(nn.Module):
             indices = predictions.get(self.sampler.sample_indices_key(self.prediction_property))
         reference = reference.to(prediction)
         valid, weight, graph = observation_layout(
-            batch, self.target_property, reference, label=self._label_key(),
+            batch, self._layout_key(), reference, label=self._label_key(),
             sample_indices=indices, blocks=raw if isinstance(raw, list) else None,
         )
         if self.per_atom_loss and properties.n_atoms in batch:
@@ -174,17 +184,33 @@ class ModelOutput(nn.Module):
     def update_metrics(self, pred: Dict, target: Dict, subset: str) -> None:
         self.calculate_metrics(pred, target, subset)
 
-    def calculate_metrics(self, pred: Dict, target: Dict, subset: str, *, metrics=None):
-        if metrics is None:
-            if self.metrics is None or subset not in self.metrics:
-                return {}
-            metrics = self.metrics[subset]
-        if not metrics or (self._label_key() is not None and self._label_key() not in target):
+    def calculate_metrics(self, pred: Dict, target: Dict, subset: str, *, metrics=None, physical=None):
+        if metrics is None and self.metrics:
+            metrics = self.metrics.get(subset)
+        if not metrics and physical is None:
+            return {}
+        if subset != "train" and getattr(self, "only_train", False):
+            return {}
+        label = self._label_key()
+        if label is not None and label not in target:
             return {}
         pred, target = self._resolve_inputs(pred, target, apply_sampling=False)
-        p = self._flatten_value(pred[self.prediction_property]).detach()
-        y = self._flatten_value(target[self.target_property]).detach().reshape_as(p)
-        valid, _, _ = observation_layout(target, self.target_property, y, label=self._label_key())
+        raw = pred[self.prediction_property]
+        p = self._flatten_value(raw).detach()
+        y = (torch.zeros_like(p) if self.is_penalty else
+             self._flatten_value(target[self.target_property]).detach().reshape_as(p))
+        if p.ndim == 0:
+            p, y = p.reshape(1), y.reshape(1)
+        valid, weight, graph = observation_layout(
+            target, self._layout_key(), y, label=label, blocks=raw if isinstance(raw, list) else None,
+            check_stress=physical is None,  # Validation already checked cell volumes on the loss path.
+        )
+        if label is None and not self.is_penalty:
+            valid = valid & torch.isfinite(y)
+        if physical is not None:
+            physical.add(self.name, p, y, valid, target, graph.reshape(weight.shape))
+        if not metrics:
+            return {}
         filtered = p[valid], y[valid]
         if not filtered[0].numel():
             return {}

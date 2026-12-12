@@ -4,13 +4,15 @@ from collections import OrderedDict
 
 import torch
 from torch import distributed as dist
+from ase.data import chemical_symbols
 
 from curator.data import properties as p
 from curator.data.atoms_data import is_atomwise_target
 from .losses import SpeciesBalancedLoss, StructureBalancedLoss
+from .metrics import LabelWiseMetricBase, SizeIndependentMetricBase
 
 
-def observation_layout(batch, key, value, *, label=None, sample_indices=None, blocks=None):
+def observation_layout(batch, key, value, *, label=None, sample_indices=None, blocks=None, check_stress=True):
     """Map graph weights and availability onto target rows, never onto predictions.
 
     Labels are normally masked per graph. Node padding and non-finite target
@@ -59,7 +61,7 @@ def observation_layout(batch, key, value, *, label=None, sample_indices=None, bl
     valid = valid.reshape(row_shape).expand_as(value)
     if label is not None:
         valid = valid & torch.isfinite(value)
-        if key == p.stress and p.cell in batch:
+        if check_stress and key == p.stress and p.cell in batch:
             cell = batch[p.cell].detach().reshape(-1, 3, 3)
             volume = (cell[:, 0] * cell[:, 1].cross(cell[:, 2], dim=-1)).sum(dim=1).abs()
             if ((volume[graph] == 0) & valid.reshape(len(graph), -1).any(dim=1)).any():
@@ -143,11 +145,68 @@ def loss_fn(outputs, pred, batch, subset, *, scale_factor=None, sync=True):
     return ({total: sum(means.values()), **means}, {total: sum(counts.values()), **counts})
 
 
+class _PhysicalTotals:
+    """Fixed slots let ranks with different labels and elements reduce once."""
+
+    def __init__(self, outputs, device):
+        self.rows = {}
+        self.species = {}
+        for out in outputs:
+            if getattr(out, "only_train", False):
+                continue
+            name = out.name
+            metrics = out.metrics["val"].values() if out.metrics else ()
+            self.rows[name] = len(self.rows)
+            if (p.energy in (name, out.prediction_property, out.target_property) or out.per_atom_loss
+                    or any(isinstance(m, SizeIndependentMetricBase) for m in metrics)):
+                self.rows[name, "pa"] = len(self.rows)
+            if (isinstance(out.loss_fn, SpeciesBalancedLoss)
+                    or any(isinstance(m, LabelWiseMetricBase) for m in metrics)):
+                start = len(self.rows)
+                for z in range(len(chemical_symbols)):
+                    self.rows[name, z] = len(self.rows)
+                self.species[name] = slice(start, len(self.rows))
+        self.data = torch.zeros((len(self.rows), 3), dtype=torch.float64, device=device)
+        self.result = None
+
+    @torch.no_grad()
+    def add(self, name, prediction, reference, valid, batch, graph):
+        self.result = None
+        residual = (prediction.double() - reference.double()).masked_fill(~valid, 0.)
+        absolute, squared = residual.abs(), residual.square()
+        count = valid.sum(dtype=torch.float64)
+        self.data[self.rows[name]] += torch.stack((absolute.sum(), squared.sum(), count))
+        if (name, "pa") in self.rows and p.n_atoms in batch:
+            size = batch[p.n_atoms].reshape(-1)[graph].clamp_min(1)
+            per_atom = residual / size
+            self.data[self.rows[name, "pa"]] += torch.stack((per_atom.abs().sum(), per_atom.square().sum(), count))
+        if name in self.species:
+            # Sum the observed Cartesian components of each atom before grouping.
+            rows = torch.stack([
+                x.flatten(1).sum(1) if x.ndim > 1 else x for x in (absolute, squared, valid)
+            ], dim=1)
+            numbers = batch[p.Z].reshape(-1).long().masked_fill(rows[:, 2] == 0, 0)
+            self.data[self.species[name]].index_add_(0, numbers, rows)
+
+    def compute(self):
+        if self.result is None:
+            totals = self.data.clone()
+            if totals.numel() and dist.is_available() and dist.is_initialized():
+                dist.all_reduce(totals)
+            self.result = {
+                key: (absolute, squared, int(count))
+                for key, (absolute, squared, count) in zip(self.rows, totals.tolist())
+                if count or not isinstance(key, tuple) or key[1] == "pa"
+            }
+        return dict(self.result)
+
+
 class EpochSummary:
     """Add local numerators online and synchronize once at the epoch boundary."""
 
-    def __init__(self, outputs, stage):
+    def __init__(self, outputs, stage, *, device=None):
         self.stage = stage
+        self.physical = _PhysicalTotals(outputs, device) if stage == "val" else None
         self.sums = {}
         self.counts = {}
         self.metrics = {
@@ -157,6 +216,14 @@ class EpochSummary:
         for bank in self.metrics.values():
             for metric in bank.values():
                 metric.reset()
+
+    def physical_totals(self) -> dict[str | tuple[str, str | int], tuple[float, float, int]]:
+        """Unweighted physical absolute sums, square sums and valid scalar counts.
+
+        Keys are output names, (name, "pa") for size normalization and (name, Z)
+        for observed species. All ranks must call this at the validation boundary.
+        """
+        return self.physical.compute() if self.physical is not None else {}
 
     def update(self, losses, counts):
         for key, value in losses.items():
