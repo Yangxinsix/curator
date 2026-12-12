@@ -30,20 +30,36 @@ class DistanceMetrics:
         reduction: Optional[Reduction] = None,
     ) -> None:
         feats = self._prepare_features(features)
-        mean = torch.mean(feats, dim=0)
-        std = torch.std(feats, dim=0)
-        std = torch.where(std == 0, torch.ones_like(std), std)
-        norm = (feats - mean) / std
-        denom = max(norm.shape[0] - 1, 1)
-        covariance = norm.T @ norm / denom
-        eye = torch.eye(covariance.shape[0], device=covariance.device, dtype=covariance.dtype)
-        covariance = covariance + self.regularization * eye
-        self.mean = mean
-        self.std = std
-        self.precision = torch.linalg.inv(covariance)
-        dist_sq = torch.einsum("bi,ij,bj->b", norm, self.precision, norm)
-        distances = torch.sqrt(torch.clamp(dist_sq, min=0.0))
-        self.reference_distances = self._reduce(distances, image_idx, reduction)
+        self.mean, self.std, self.precision = self._moments([feats])
+        self.reference_distances = self.score(feats, image_idx, reduction)
+
+    def _moments(self, blocks) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Merge centered cross-products and standardize before inversion."""
+        count = 0
+        for block in blocks:
+            if block.numel() == 0:
+                continue
+            block = block.double()
+            n = len(block)
+            center = block.mean(dim=0)
+            diff = block - center
+            if not count:
+                mean = center
+                cross = diff.T @ diff
+            else:
+                delta = center - mean
+                cross += diff.T @ diff + torch.outer(delta, delta) * (n * count / (count + n))
+                mean += delta * (n / (count + n))
+            count += n
+        if not count:
+            raise ValueError("No reference features available.")
+        cov = cross / max(1, count - 1)
+        std = cov.diagonal().clamp_min(0).sqrt()
+        std = torch.where(std > 0, std, torch.ones_like(std))
+        cov = cov / torch.outer(std, std)
+        cov.diagonal().add_(self.regularization)
+        precision = torch.linalg.inv(cov)
+        return mean, std, precision
 
     def fit_from_stats(
         self,
@@ -76,39 +92,9 @@ class DistanceMetrics:
         self.reference_distances = self._reduce(distances, image_idx, reduction)
 
     def _streaming_stats(self, stats, kernel: KernelName) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        count = 0
-        sum_x = None
-        sum_x2 = None
-        sum_xxT = None
-        for feats in stats.iter_kernel_features(kernel):
-            feats = self._prepare_features(feats.detach().cpu())
-            if feats.numel() == 0:
-                continue
-            batch_n = feats.shape[0]
-            batch_sum = feats.sum(dim=0)
-            batch_sum2 = feats.pow(2).sum(dim=0)
-            batch_sum_xxT = feats.T @ feats
-            if sum_x is None:
-                sum_x = batch_sum
-                sum_x2 = batch_sum2
-                sum_xxT = batch_sum_xxT
-            else:
-                sum_x += batch_sum
-                sum_x2 += batch_sum2
-                sum_xxT += batch_sum_xxT
-            count += batch_n
-        if sum_x is None or sum_x2 is None or sum_xxT is None or count == 0:
-            raise RuntimeError("No features available for streaming statistics.")
-        denom = max(count - 1, 1)
-        mean = sum_x / count
-        var = (sum_x2 - count * mean.pow(2)) / denom
-        std = torch.sqrt(var)
-        std = torch.where(std == 0, torch.ones_like(std), std)
-        covariance = (sum_xxT - count * torch.outer(mean, mean)) / denom
-        eye = torch.eye(covariance.shape[0], device=covariance.device, dtype=covariance.dtype)
-        covariance = covariance + self.regularization * eye
-        precision = torch.linalg.inv(covariance)
-        return mean, std, precision
+        return self._moments(
+            self._prepare_features(feats.detach().cpu()) for feats in stats.iter_kernel_features(kernel)
+        )
 
     def _streaming_distances(
         self,

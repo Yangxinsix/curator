@@ -42,7 +42,7 @@ class MahalanobisUncertainty(BaseUncertainty):
 
         if self.calc is not None:
             for module in self.calc.model.output_modules:
-                if isinstance(module, FeatureCalculator):
+                if isinstance(module, FeatureCalculator) or hasattr(module, "maha_dist"):
                     self.feature_calculator = module
                     break
 
