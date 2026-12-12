@@ -1,10 +1,13 @@
 import inspect
 import math
 import operator
+from bisect import bisect_right
+from itertools import islice
 from typing import Any, Callable, Optional
 
 import torch
 from .kernel import KernelMatrix
+from .streams import iter_lcmd, iter_maxdet, iter_maxdist
 
 
 def _call_selection(
@@ -32,11 +35,13 @@ def _call_selection(
     call_kwargs.update(user_kwargs)
     return selection_fn(**call_kwargs)
 
-def max_diag(matrix: KernelMatrix, batch_size: int) -> torch.Tensor:
-    """
-    maximize uncertainty selection method
-    """
-    return torch.argsort(matrix.get_diag())[-batch_size:]
+
+def max_diag(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> torch.Tensor:
+    """Select the largest pool diagonals, excluding any training tail."""
+    n_pool, budget = _selection_sizes(matrix, batch_size, n_train)
+    scores = matrix.get_diag()[:n_pool]
+    return torch.argsort(scores)[n_pool - budget:]
+
 
 def _selection_sizes(matrix: KernelMatrix, batch_size: int, n_train: int) -> tuple[int, int]:
     """Validate the shared pool/train layout and cap the requested pool budget."""
@@ -53,46 +58,17 @@ def _selection_sizes(matrix: KernelMatrix, batch_size: int, n_train: int) -> tup
     n_pool = n_total - n_train
     return n_pool, min(batch_size, n_pool)
 
+
+def _prefix(matrix, stream, budget: int) -> torch.Tensor:
+    indices = [i for i, _ in islice(stream, budget)]
+    return torch.tensor(indices, device=matrix.get_diag().device, dtype=torch.long)
+
+
 def max_dist_greedy(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> torch.Tensor:
-    """Greedily select points that maximise the distance to the current set.
+    """Farthest-point selection with the last n_train columns as initial centres."""
+    _, budget = _selection_sizes(matrix, batch_size, n_train)
+    return _prefix(matrix, iter_maxdist(matrix, n_train), budget)
 
-    When ``n_train`` is provided, the last ``n_train`` columns are considered
-    already-selected (training) points and are used to initialise the distance
-    landscape before picking new pool elements.
-    """
-
-    n_pool, batch_size = _selection_sizes(matrix, batch_size, n_train)
-    diag = matrix.get_diag()[:n_pool]
-    device = diag.device
-    dtype = diag.dtype
-    if batch_size == 0:
-        return torch.empty(0, dtype=torch.long, device=device)
-
-    min_sq_dists = torch.full((n_pool,), float('inf'), device=device, dtype=dtype)
-    if n_train > 0:
-        for j in range(n_pool, n_pool + n_train):
-            train_dists = matrix.get_sq_dists(j)[:n_pool]
-            min_sq_dists = torch.minimum(min_sq_dists, train_dists)
-        start_idx = torch.argmax(min_sq_dists)
-    else:
-        # The origin only determines the first point; it is not an extra centre.
-        start_idx = torch.argmax(diag)
-
-    selected = [start_idx]
-    selected_mask = torch.zeros(n_pool, dtype=torch.bool, device=device)
-    selected_mask[start_idx] = True
-
-    while len(selected) < batch_size:
-        sq_dists = matrix.get_sq_dists(selected[-1])[:n_pool]
-        min_sq_dists = torch.minimum(min_sq_dists, sq_dists)
-        min_sq_dists = min_sq_dists.masked_fill(selected_mask, float('-inf'))
-        next_idx = torch.argmax(min_sq_dists)
-        if selected_mask[next_idx]:
-            break
-        selected.append(next_idx)
-        selected_mask[next_idx] = True
-
-    return torch.tensor(selected, device=device, dtype=torch.long)
 
 def max_det_greedy(
     matrix: KernelMatrix,
@@ -118,7 +94,7 @@ def max_det_greedy(
     returning fewer structures. Kernel columns must describe a finite PSD
     matrix; float64 accumulation cannot repair inaccurate input kernel values.
     """
-    n_pool, batch_size = _selection_sizes(matrix, batch_size, n_train)
+    _, batch_size = _selection_sizes(matrix, batch_size, n_train)
     try:
         regularization = float(regularization)
     except (TypeError, ValueError) as exc:
@@ -126,147 +102,49 @@ def max_det_greedy(
     if not math.isfinite(regularization) or regularization < 0:
         raise ValueError("regularization must be a finite nonnegative number.")
 
-    diag = matrix.get_diag().detach().to(dtype=torch.float64)
-    n_total = matrix.get_number_of_columns()
-    if diag.shape != (n_total,) or not torch.isfinite(diag).all() or (diag < 0).any():
-        raise ValueError("MaxDet requires a finite, nonnegative kernel diagonal.")
-    if batch_size == 0:
-        return torch.empty(0, dtype=torch.long, device=diag.device)
+    selected = _prefix(matrix, iter_maxdet(matrix, n_train, regularization), batch_size)
+    if len(selected) != batch_size:
+        raise ValueError(
+            "Unregularized MaxDet exhausted the numerical kernel rank before "
+            "the requested budget. Use positive regularization."
+        )
+    return selected
 
-    pool_max = diag[:n_pool].max()
-    if pool_max == 0:
-        scale = diag.new_tensor(1.0)
-    else:
-        # Taking a raw sum/mean can overflow even if every Kii is finite.
-        scale = pool_max * (diag[:n_pool] / pool_max).mean()
-    residuals = diag / scale + regularization
-    if not torch.isfinite(residuals).all():
-        raise ValueError("Kernel scaling overflowed; rescale the kernel before MaxDet.")
-    tolerance = 64 * torch.finfo(torch.float64).eps * max(1.0, float(residuals.max()))
-    rows = torch.empty(
-        (n_train + batch_size - 1, n_total), dtype=torch.float64, device=diag.device
-    )
-    used = torch.zeros(n_total, dtype=torch.bool, device=diag.device)
-    selected: list[int] = []
 
-    for step in range(n_train + batch_size):
-        if step < n_train:
-            index = n_pool + step
-        else:
-            index = int(torch.argmax(residuals[:n_pool].masked_fill(used[:n_pool], -float('inf'))))
+def max_det_greedy_local(
+    matrix: KernelMatrix,
+    batch_size: int,
+    num_atoms: torch.Tensor,
+    n_train: int = 0,
+    regularization: float = 1e-6,
+) -> torch.Tensor:
+    """Choose structures in order of their first selected atomic pivot.
 
-        pivot = residuals[index]
-        minimum_pivot = tolerance * max(1, step) if regularization == 0 else 0.0
-        if pivot <= minimum_pivot:
-            if regularization == 0:
-                raise ValueError(
-                    "Unregularized MaxDet exhausted the numerical kernel rank before "
-                    "the requested budget; use positive regularization."
-                )
-            raise ValueError(
-                "Regularized MaxDet encountered a nonpositive pivot; check that the "
-                "kernel is PSD, compute its columns in higher precision, or increase regularization."
-            )
-        used[index] = True
-        if step >= n_train:
-            selected.append(index)
-        if len(selected) == batch_size:
-            break
-
-        column = matrix.get_column(index).detach().to(dtype=torch.float64)
-        if column.shape != (n_total,) or not torch.isfinite(column).all():
-            raise ValueError("MaxDet requires finite kernel columns matching its diagonal.")
-        column = column / scale
-        column[index] += regularization
-        if step:
-            column = column - rows[:step, index] @ rows[:step]
-        rows[step] = column / torch.sqrt(pivot)
-        residuals = residuals - rows[step].square()
-        if not torch.isfinite(residuals).all():
-            raise ValueError("MaxDet Cholesky updates became nonfinite; check kernel scale and precision.")
-        if (residuals[~used] < -tolerance * (step + 1)).any():
-            raise ValueError(
-                "MaxDet encountered a negative conditional variance; the supplied "
-                "kernel is not PSD at this precision. Check kernel columns or increase regularization."
-            )
-
-    return torch.tensor(selected, dtype=torch.long, device=diag.device)
-
-def max_det_greedy_local(matrix: KernelMatrix, batch_size: int, num_atoms: torch.Tensor) -> torch.Tensor:
-    vec_c = matrix.get_diag()
-    batch_idxs = [torch.argmax(vec_c)]
-
-    l_n = None
-    image_idx = torch.arange(
-        num_atoms.shape[0],
-        device=num_atoms.device,                                   
-    )
-    image_idx = torch.repeat_interleave(image_idx, num_atoms)
-    
-    selected_idx = []
-    n = 0
-    while len(selected_idx) < batch_size:
-        opt_idx = batch_idxs[-1]
-        l_n_T_l_n = 0.0 if l_n is None else torch.einsum('w,wc->c', l_n[:, opt_idx], l_n)
-        mat_col = matrix.get_column(opt_idx)
-        update = (1 / torch.sqrt(vec_c[opt_idx])) * (mat_col - l_n_T_l_n)
-        vec_c = vec_c - update ** 2
-        l_n = update.unsqueeze(0) if l_n is None else torch.concat((l_n, update.unsqueeze(0)))
-        new_idx = torch.argmax(vec_c)
-        if vec_c[new_idx] <= 1e-12 or new_idx in batch_idxs:
-            break
-        else:
-            batch_idxs.append(new_idx)
-        if image_idx[new_idx] not in selected_idx:
-            selected_idx.append(image_idx[new_idx])
- 
-    return torch.stack(selected_idx)
-
-def lcmd_greedy(matrix: KernelMatrix, batch_size: int, n_train: int) -> torch.Tensor:
+    Atomic columns are contiguous by structure. The training tail and n_train
+    count atoms. The selection budget and output indices count structures.
     """
-    Selects batch elements by greedily picking those with the maximum distance in the largest cluster,
-    including training points. Assumes that the last ``n_train`` columns of ``matrix`` correspond to training points.
+    n_pool, budget = _selection_sizes(matrix, batch_size, n_train)
+    if num_atoms.ndim != 1 or num_atoms.is_floating_point() or (num_atoms <= 0).any():
+        raise ValueError("num_atoms must contain positive integer counts.")
+    ends = num_atoms.cumsum(0).tolist()
+    if (ends[-1] if ends else 0) != matrix.num_columns or (n_pool and n_pool not in ends):
+        raise ValueError("Atom counts and training boundary must match whole structures.")
+    device = matrix.get_diag().device
+    if budget == 0:
+        return torch.empty(0, device=device, dtype=torch.long)
+    chosen = {}
+    budget = min(budget, bisect_right(ends, n_pool))
+    for atom, _ in iter_maxdet(matrix, n_train, regularization):
+        chosen[bisect_right(ends, atom)] = None
+        if len(chosen) == budget:
+            break
+    return torch.tensor(list(chosen), device=device, dtype=torch.long)
 
-    :param matrix: Kernel matrix.
-    :param batch_size: Size of the AL batch.
-    :param n_train: Number of training structures.
-    :return: Indices of the selected structures.
-    """
-    # assumes that the matrix contains pool samples, optionally followed by train samples
-    n_pool = matrix.get_number_of_columns() - n_train
-    batch_size = min(batch_size, n_pool)
-    if batch_size <= 0:
-        return torch.empty(0, dtype=torch.long)
 
-    sq_dists = matrix.get_diag()
-    batch_idxs = [n_pool if n_train > 0 else torch.argmax(sq_dists)]
-    selected_mask = torch.zeros(n_pool, dtype=torch.bool, device=sq_dists.device)
-    if n_train == 0:
-        selected_mask[batch_idxs[0]] = True
-    closest_idxs = torch.zeros((n_pool,), dtype=int, device=sq_dists.device)
-    min_sq_dists = matrix.get_sq_dists(batch_idxs[-1])[:n_pool]
-    min_sq_dists[selected_mask] = 0
-
-    for i in range(1, batch_size + n_train):
-        if i < n_train:
-            batch_idxs.append(n_pool+i)
-        else:
-            bincount = torch.bincount(closest_idxs, weights=min_sq_dists, minlength=i)
-            max_bincount = torch.max(bincount)
-            scores = torch.where(
-                torch.gather(bincount, 0, closest_idxs) == max_bincount, 
-                min_sq_dists, 
-                torch.zeros_like(min_sq_dists)-float("Inf"))
-            new_idx = torch.argmax(scores.masked_fill(selected_mask, float("-Inf")))
-            batch_idxs.append(new_idx)
-            selected_mask[new_idx] = True
-        sq_dists = matrix.get_sq_dists(batch_idxs[-1])[:n_pool]
-        new_min = sq_dists < min_sq_dists
-        closest_idxs = torch.where(new_min, i, closest_idxs)
-        min_sq_dists = torch.where(new_min, sq_dists, min_sq_dists)
-        min_sq_dists[selected_mask] = 0
-
-    return torch.hstack(batch_idxs[n_train:])
+def lcmd_greedy(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> torch.Tensor:
+    """Distance-weighted largest-cluster selection with optional training centres."""
+    _, budget = _selection_sizes(matrix, batch_size, n_train)
+    return _prefix(matrix, iter_lcmd(matrix, n_train), budget)
 
 
 def direct_birch(
@@ -304,20 +182,38 @@ def direct_birch(
     ).select(batch_size)
 
 
-def deterministic_CUR(matrix: KernelMatrix, batch_size: int, lambd: float=0.1, eposilon: float=1E-3) -> torch.Tensor:
-    """
-    CUR matrix decomposition, the matrix must be normalized.
-    """
+def deterministic_CUR(
+    matrix: KernelMatrix,
+    batch_size: int,
+    lambd: float = 0.1,
+    eposilon: float = 1e-3,
+    n_train: int = 0,
+    max_iter: int = 1000,
+) -> torch.Tensor:
+    """Solve the normalized kernel CUR group-lasso objective by row updates."""
+    n_pool, budget = _selection_sizes(matrix, batch_size, n_train)
+    diag = matrix.get_diag()
+    if not budget:
+        return torch.empty(0, device=diag.device, dtype=torch.long)
+    if not math.isfinite(lambd) or lambd < 0 or not math.isfinite(eposilon) or eposilon <= 0:
+        raise ValueError("lambd must be finite and nonnegative and eposilon positive.")
+    if not torch.isfinite(diag).all() or (diag < 0).any():
+        raise ValueError("CUR requires a finite, nonnegative kernel diagonal.")
     n = matrix.num_columns
-    W = torch.zeros(n, n)
-    I = torch.eye(n, n)
-    while True:
-        W_t = W
-        for i in range(matrix.num_columns):
-            z = matrix.get_column(i) @ (I - W) + matrix.get_diag()[i] * W[i]
-            coeff = 1 - lambd / torch.linalg.norm(z)
-            W[i] = coeff * z if coeff > 0 else 0 * z
-        if torch.linalg.norm(W - W_t) < eposilon:
-            break
-    
-    return torch.argsort(torch.linalg.norm(W, dim=1))[-batch_size:]
+    weights = diag.new_zeros(n, n)
+    identity = torch.eye(n, dtype=diag.dtype, device=diag.device)
+    for _ in range(max_iter):
+        previous = weights.clone()
+        for i in range(n):
+            if not diag[i]:
+                continue
+            z = matrix.get_column(i) @ (identity - weights) + diag[i] * weights[i]
+            norm = torch.linalg.vector_norm(z)
+            if norm > lambd:
+                weights[i] = ((1 - lambd / norm) / diag[i]) * z
+            else:
+                weights[i].zero_()
+        if torch.linalg.vector_norm(weights - previous) < eposilon:
+            scores = torch.linalg.vector_norm(weights[:n_pool], dim=1)
+            return torch.argsort(scores)[n_pool - budget:]
+    raise RuntimeError("CUR failed to converge within max_iter.")

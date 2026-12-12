@@ -228,9 +228,13 @@ class ExactGaussianKMEKernelMatrix(KernelMatrix):
                     kernel[positions - xs, positions - ys] = 1.0
                 # Contiguous segmented reduction avoids CUDA atomic scatter-add
                 # ordering; structures crossing a block boundary are accumulated.
-                column[first:last].add_(torch.segment_reduce(
-                    kernel.sum(dim=1), "sum", lengths=lengths,
-                ))
+                row_sums = kernel.sum(dim=1)
+                if hasattr(torch, "segment_reduce"):
+                    reduced = torch.segment_reduce(row_sums, "sum", lengths=lengths)
+                else:
+                    # Preserve the same segment order on older supported Torch builds.
+                    reduced = torch.stack([part.sum() for part in row_sums.split(lengths.tolist())])
+                column[first:last].add_(reduced)
         if bool(invalid):
             raise ValueError("Exact atomic squared distances overflowed or are materially negative.")
         column.div_(self._counts).div_(self.counts[i])

@@ -39,7 +39,7 @@ def _pool_diagonal(matrix: KernelMatrix, n_train: int) -> tuple[int, torch.Tenso
 def _column(matrix: KernelMatrix, index: int, diag: torch.Tensor) -> torch.Tensor:
     column = matrix.get_column(index).detach()
     if column.shape != diag.shape or column.device != diag.device or not torch.isfinite(column).all():
-        raise ValueError("Kernel columns must be finite vectors matching the diagonal and device.")
+        raise ValueError("Expected finite kernel columns matching the diagonal and device.")
     return column
 
 
@@ -154,6 +154,8 @@ def _iter_cholesky(matrix: KernelMatrix, n_train: int, regularization: float, se
         else:
             unavailable = used[:n_pool] | (residual[:n_pool] <= minimum[:n_pool])
             if unavailable.all():
+                if regularization > 0:
+                    raise ValueError("Regularized Cholesky encountered a nonpositive pivot.")
                 return
             scores = residual[:n_pool].masked_fill(unavailable, 0 if generator is not None else -float("inf"))
             if generator is None:
@@ -177,7 +179,7 @@ def _iter_cholesky(matrix: KernelMatrix, n_train: int, regularization: float, se
         residual = residual - row.square()
         slack = epsilon * rank * scaled_diag if regularization == 0 else torch.full_like(diag, tolerance * rank)
         if not torch.isfinite(residual).all() or (residual[~used] < -slack[~used]).any():
-            raise ValueError("Cholesky encountered invalid conditional variances; check kernel precision and PSD.")
+            raise ValueError("Cholesky encountered invalid conditional variances. The kernel is not PSD at this precision.")
         if step >= n_train:
             yield index, raw_column
 

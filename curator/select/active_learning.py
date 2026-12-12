@@ -101,6 +101,14 @@ class GeneralActiveLearning:
         self.feature_spec_map = {spec.kernel_name: spec for spec in self.feature_specs}
         self.selection_feature = normalize_kernel(selection_feature) if selection_feature else available[0]  # type: ignore[arg-type]
         if self.selection_feature not in available:
+            # Legacy YAMLs named a preset rather than its versioned output.
+            aliases = {
+                spec["preset"]: parsed.kernel_name
+                for spec, parsed in zip(feature_specs, self.feature_specs)
+                if isinstance(spec, dict) and "preset" in spec and "name" not in spec
+            }
+            self.selection_feature = aliases.get(self.selection_feature, self.selection_feature)
+        if self.selection_feature not in available:
             raise ValueError(
                 f"selection_feature '{self.selection_feature}' not found in feature_specs: {available}"
             )
@@ -263,10 +271,11 @@ class GeneralActiveLearning:
             raise ValueError(f"Unknown selection method '{self.selection}'.")
         if self.selection == "max_det_greedy_local" and num_atoms is None:
             raise ValueError("max_det_greedy_local requires local features.")
-        if self.selection == "direct_birch" and num_atoms is not None:
-            raise ValueError("direct_birch currently requires global structure-level features.")
+        if self.selection != "max_det_greedy_local" and num_atoms is not None:
+            raise ValueError(f"{self.selection} requires global structure-level features.")
+
         selection_kwargs = dict(self.selection_kwargs)
-        if self.selection == "max_det_greedy":
+        if self.selection in {"max_det_greedy", "max_det_greedy_local"}:
             # Resolve the default here as well so saved metadata includes the
             # actual ridge rather than an ambiguous empty kwargs dictionary.
             selection_kwargs.setdefault("regularization", 1e-6)
@@ -278,7 +287,10 @@ class GeneralActiveLearning:
             n_train=n_train,
             num_atoms=num_atoms,
         )
-        selected = idxs.cpu().tolist()
+        # Store rows belong to the filtered pool. Only trajectory artifacts use
+        # the original frame IDs.
+        filtered_ids = idxs.cpu().tolist()
+        selected = filtered_ids
         if pool_map is not None:
             selected = [pool_map[i] for i in selected]
         if save_json is not None:
@@ -318,7 +330,7 @@ class GeneralActiveLearning:
                 save_path = Path(save_selected_features)
             else:
                 save_path = Path("selected_features.h5")
-            self._save_selected_feature_store(pool_store, save_path, selected)
+            self._save_selected_feature_store(pool_store, save_path, filtered_ids)
         return selected
 
     def _stats(
@@ -483,6 +495,9 @@ class GeneralActiveLearning:
         if not selected_list:
             return
         path = Path(store_path)
+        if path.resolve() == save_path.resolve() or (save_path.exists() and save_path.samefile(path)):
+            raise ValueError("save_selected_features must differ from the source feature store.")
+        save_path.parent.mkdir(parents=True, exist_ok=True)
         if save_path.exists():
             save_path.unlink()
         with h5py.File(path, "r") as src:
@@ -502,6 +517,8 @@ class GeneralActiveLearning:
                 kernels=kernels,
                 dataset_size=len(selected_list),
             )
+            if "feature_identities" in src.attrs:
+                selected_store.ensure(feature_identities=json.loads(src.attrs["feature_identities"]))
             selected_set = set(selected_list)
             remap = {idx: i for i, idx in enumerate(selected_list)}
             for kernel in kernels:
@@ -528,7 +545,9 @@ class GeneralActiveLearning:
                             torch.from_numpy(mapped),
                         )
                     else:
-                        feats = data[model_idx, selected_list, :]
+                        # h5py advanced indexing must be strictly increasing.
+                        ordered, inverse = np.unique(selected_list, return_inverse=True)
+                        feats = data[model_idx, ordered, :][inverse]
                         selected_store.append(kernel, model_idx, torch.from_numpy(feats))
         logger.info("Saved selected features to %s", save_path)
 
@@ -539,6 +558,10 @@ class GeneralActiveLearning:
     ) -> Optional[List[int]]:
         if not isinstance(filtered, Subset):
             return None
+        if isinstance(filtered.dataset, Subset) and filtered.dataset is not original:
+            parent = GeneralActiveLearning._index_map(original, filtered.dataset)
+            if parent is not None:
+                return [parent[i] for i in filtered.indices]
         if isinstance(original, Subset):
             if filtered.dataset is original:
                 return list(filtered.indices)

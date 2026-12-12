@@ -180,3 +180,11 @@ def test_kernel_is_not_rbf_of_mean():
     raw = torch.tensor([[-1.], [1.], [0.], [0.]])
     matrix = ExactGaussianKMEKernelMatrix(raw, [2, 2], 1.)
     assert matrix.get_sq_dists(0)[1] > 0.1  # Both structure means are zero.
+
+
+def test_segment_reduce_compatibility(monkeypatch):
+    counts, pairs = _data()
+    kernel = ExactGaussianKMEKernelMatrix(pairs, counts, sigma=3.7, block_size=4)
+    expected = _oracle(_dense(pairs), counts, 3.7)
+    monkeypatch.delattr(torch, "segment_reduce", raising=False)
+    torch.testing.assert_close(kernel.get_column(4), expected[:, 4])

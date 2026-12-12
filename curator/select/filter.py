@@ -124,7 +124,7 @@ class ForceFilter(Filter):
             except Exception:
                 return None
         if isinstance(item, dict):
-            return item.get(properties.forces) or item.get("forces")
+            return item.get(properties.forces)
         try:
             return item[properties.forces]
         except Exception:
