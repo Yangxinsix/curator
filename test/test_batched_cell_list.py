@@ -234,3 +234,81 @@ def test_ase_reader_can_reuse_verlet_candidates():
         atoms.positions[0, 0] += .02
     assert graph.cache_hits == 2
     assert len(reader.transforms) == 1
+
+
+def test_scripted_torch_with_neighbor_cap_preserves_image_alignment():
+    transform = torch.jit.script(BatchNeighborList(
+        2.1, neighbor_list="Torch", max_neighbors=3, return_cell_displacements=True
+    ))
+    graph = transform({p.positions: torch.zeros(1, 3), p.n_atoms: torch.tensor([1]), p.cell: 2. * torch.eye(3)})
+    assert graph[p.n_pairs].tolist() == [3]
+    torch.testing.assert_close(graph["_cell_shift"].float() * 2, graph[p.edge_diff])
+
+
+def test_custom_edge_order_becomes_valid_csr():
+    class Reversed(NativeNeighborList):
+        def forward(self, data):
+            graph = super().forward(data)
+            for key in (p.edge_idx, p.edge_diff, "_cell_shift"):
+                graph[key] = graph[key].flip(0)
+            return graph
+
+    graph = BatchNeighborList(1., neighbor_list=Reversed(1.))({
+        p.n_atoms: torch.tensor([2]), p.positions: torch.tensor([[0., 0., 0.], [.1, 0., 0.]])
+    })
+    assert graph["_edge_ptr"].tolist() == [0, 1, 2]
+    assert graph[p.edge_idx].tolist() == [[0, 1], [1, 0]]
+    torch.testing.assert_close(graph[p.edge_diff][:, 0], torch.tensor([.1, -.1]))
+
+
+def test_empty_periodic_frame_can_supply_a_zero_cell():
+    _compare({p.n_atoms: torch.tensor([0, 1]), p.positions: torch.zeros(1, 3),
+              p.cell: torch.stack([torch.zeros(3, 3), torch.eye(3)])}, 1.1)
+
+
+@pytest.mark.parametrize("backend", ["Native", "Batched"])
+@pytest.mark.parametrize("with_frame_indices", [False, True])
+def test_recompute_from_positions_and_integer_images(backend, with_frame_indices):
+    from curator.layer import PairwiseDistance
+
+    batch = _mixed(dtype=torch.float32)
+    batch[p.cell].requires_grad_()
+    if with_frame_indices:
+        batch[p.image_idx] = torch.repeat_interleave(torch.arange(5), batch[p.n_atoms])
+    nl = BatchNeighborList(4.85, neighbor_list=backend)
+    expected = nl(batch.copy())
+    assert p.cell_displacements not in expected
+    layer = PairwiseDistance(
+        compute_neighbor_list=True, compute_distance_from_R=True, cutoff=4.85, batch_neighbor_list=nl
+    )
+    actual = layer(batch.copy())
+    torch.testing.assert_close(actual[p.edge_diff], expected[p.edge_diff], rtol=0., atol=1e-6)
+    grads = torch.autograd.grad(actual[p.edge_dist].sum(), (batch[p.positions], batch[p.cell]))
+    assert all(torch.isfinite(grad).all() and grad.abs().max() > 0 for grad in grads)
+
+
+def test_scripted_pairwise_distance_uses_current_cell():
+    from curator.layer import PairwiseDistance
+
+    graph = NativeNeighborList(1.)({
+        p.positions: torch.tensor([[.1, 0., 0.], [3.9, 0., 0.]]), p.cell: 4. * torch.eye(3),
+    })
+    graph[p.cell][0, 0] += .1
+    layer = torch.jit.script(PairwiseDistance(compute_distance_from_R=True))
+    torch.testing.assert_close(layer(graph)[p.edge_dist], torch.tensor([.3, .3]))
+
+
+@pytest.mark.parametrize("store_cartesian", [False, True])
+def test_strain_derivative_consistent_for_integer_or_cartesian_offsets(store_cartesian):
+    from curator.layer import PairwiseDistance, Strain
+
+    graph = NativeNeighborList(1., return_cell_displacements=store_cartesian)({
+        p.positions: torch.tensor([[.1, 0., 0.], [3.9, 0., 0.]], dtype=torch.double),
+        p.cell: 4. * torch.eye(3, dtype=torch.double),
+        p.image_idx: torch.zeros(2, dtype=torch.long),
+    })
+    strained = torch.jit.script(Strain())(graph)
+    actual = PairwiseDistance(compute_distance_from_R=True)(strained)
+    energy = .5 * actual[p.edge_dist].square().sum()
+    grad, = torch.autograd.grad(energy, actual[p.strain])
+    torch.testing.assert_close(grad[0], torch.diag(torch.tensor([.08, 0., 0.], dtype=torch.double)))

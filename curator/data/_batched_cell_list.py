@@ -113,7 +113,7 @@ class Search:
         # Enumerate zero and lexicographically positive lattice translations.
         extent = (radius * torch.linalg.vector_norm(self.inverse, dim=1)).ceil().long()
         if bool((extent > 127).any()):
-            raise ValueError("periodic search exceeds 127 images along one axis")
+            raise CellListOverflow("periodic search exceeds 127 images along one axis")
         shape = extent * 2 + 1
         half = shape.prod(-1) // 2
         j, rank = _expand(half[self.frames] + 1, capacity, "image sites")
