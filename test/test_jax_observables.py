@@ -141,3 +141,37 @@ def test_domain_calibration_preserves_conservation_and_inverts(batch):
         np.testing.assert_allclose(scaled["stress"][g], raw["stress"][g] * cal.scale[domain])
         np.testing.assert_allclose(scaled["forces"][nodes], raw["forces"][nodes] * cal.scale[domain])
         assert scaled["atomic_energy"][-1] == 0.
+
+
+def test_painn_mixed_derivatives_on_padded_periodic_graph(batch):
+    from curator.backends.jax.objectives import objective
+    from curator.backends.jax.painn import PaiNN
+
+    model = PaiNN(num_features=4, num_interactions=1, num_basis=3, cutoff=3.)
+    params = model.initialize(71, np.float64)
+    batch["_edge_index"] = np.array([[0, 1], [1, 0], [2, 3], [3, 2], [4, 4]])
+    batch["_cell_shift"] = np.array([[-1, 0, 0], [1, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+    batch["edge_mask"] = np.array([True, True, True, True, False])
+    batch["targets"] = {
+        "forces": np.full_like(batch["positions"], 0.4),
+        "stress": np.full((3, 6), -0.3),
+        "energy_hessian_projected": np.zeros_like(batch["energy_hessian_probe_vectors"]),
+    }
+    weights = {key: 1. for key in batch["targets"]}
+    cal = SimpleNamespace(shift=0., scale=1.3)
+
+    def evaluate(p, b):
+        return objective(model, p, b, cal, weights)[0]
+
+    # A common parameter direction exercises message passing and the readout.
+    rng = np.random.default_rng(517)
+    direction = jax.tree.map(lambda x: rng.normal(size=x.shape) / 10., params)
+    loss_grad = jax.jit(jax.value_and_grad(evaluate))
+    _, grad = loss_grad(params, batch)
+    derivative = sum(jax.tree.leaves(jax.tree.map(jnp.vdot, grad, direction)))
+    h = 1.e-5
+    plus = jax.tree.map(lambda p, v: p + h * v, params, direction)
+    minus = jax.tree.map(lambda p, v: p - h * v, params, direction)
+    fd = (loss_grad(plus, batch)[0] - loss_grad(minus, batch)[0]) / (2 * h)
+    assert abs(derivative) > 1.e-8
+    np.testing.assert_allclose(derivative, fd, rtol=1.e-7, atol=1.e-10)
