@@ -15,6 +15,14 @@ from ase.io.trajectory import TrajectoryReader
 from curator.core.index import file_fingerprint, fingerprint
 
 
+def check_geometry(atoms):
+    """Reject invalid coordinates before passing them to the native cell list."""
+    if not len(atoms) or np.any((atoms.numbers < 1) | (atoms.numbers > 118)):
+        raise ValueError("JAX requires nonempty frames with atomic numbers 1..118")
+    if not np.isfinite(atoms.positions).all() or not np.isfinite(atoms.cell.array).all():
+        raise ValueError("JAX requires finite positions and cell vectors")
+
+
 def paths(source):
     """Normalize local paths but leave ASE's optional @start:stop:step intact."""
     if isinstance(source, (str, Path)):

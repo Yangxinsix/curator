@@ -8,6 +8,7 @@ import numpy as np
 
 from curator.core.index import HalfEdgeWriter, fingerprint, read_half_edges
 from curator.core.topology import expand_half_edges
+from .sources import check_geometry
 
 
 def _options(digest, ids, domain, topology):
@@ -48,6 +49,7 @@ def load_cached_frames(root, digest, subset, ids, domain, topology, frame_at, ma
         rows = []
         for i in ids:
             atoms = frame_at(i)
+            check_geometry(atoms)
             pairs = neighbor_pairs(atoms.positions, topology["cutoff"], cell=atoms.cell.array, pbc=atoms.pbc)
             graph = expand_half_edges(pairs.i, pairs.j, pairs.offsets, atoms.positions,
                                       atoms.cell.array, topology["max_neighbors"])

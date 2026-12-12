@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import partial
+from numbers import Integral
 
 import numpy as np
 from ase.data import atomic_numbers
@@ -12,7 +13,7 @@ from curator.core.splits import resolve_split
 from curator.core.statistics import TrainingStatistics
 from curator.core.topology import native_edges
 from .labels import collate_labels, read_labels
-from .sources import dataset_sha256, open_sources
+from .sources import check_geometry, dataset_sha256, open_sources
 from .cache import load_cached_frames
 
 
@@ -35,13 +36,13 @@ class Frame:
     @classmethod
     def from_atoms(cls, atoms, cutoff, max_neighbors=None, *, domain_id=0, domain_weight=1.,
                    index=-1, topology=None):
-        if not len(atoms) or np.any((atoms.numbers < 1) | (atoms.numbers > 118)):
-            raise ValueError("JAX requires nonempty frames with atomic numbers 1..118")
+        if topology is None:
+            check_geometry(atoms)
         targets, probes = read_labels(atoms)
-        charge = float(atoms.info.get("total_charge", 0.))
+        charge = float(np.asarray(atoms.info.get("total_charge", 0.)).item())
         if not np.isfinite(charge):
             raise ValueError("total_charge must be finite")
-        weight = float(atoms.info.get("weight", 1.0))
+        weight = float(np.asarray(atoms.info.get("weight", 1.0)).item())
         if not np.isfinite(weight) or weight < 0:
             raise ValueError("Frame weight must be finite and nonnegative")
         if not np.isfinite(domain_weight) or domain_weight < 0:
@@ -64,6 +65,8 @@ def read_frames(path, cutoff, max_neighbors=None, *, split_options=None, domain_
                 domain_weight=1., indices=None, cache_dir=None, cache_topology=False,
                 source_digest=None, domain_name="default", split_name="evaluation"):
     """Read selected frames in split order. Evaluation keeps the given order."""
+    if max_neighbors is not None and (type(max_neighbors) is not int or max_neighbors < 1):
+        raise ValueError("max_neighbors must be a positive integer")
     if cache_topology and not cache_dir:
         raise ValueError("data.cache_topology requires data.cache_dir")
     if cache_topology and source_digest is None:
@@ -72,7 +75,10 @@ def read_frames(path, cutoff, max_neighbors=None, *, split_options=None, domain_
                          domain_id=domain_id, domain_weight=domain_weight)
     with open_sources(path) as (size, frame_at):
         if split_options is None:
-            splits = {"evaluation": list(range(size)) if indices is None else [int(i) for i in indices]}
+            ids = range(size) if indices is None else list(indices)
+            if any(isinstance(i, bool) or not isinstance(i, Integral) for i in ids):
+                raise ValueError("Evaluation frame ids must be integers")
+            splits = {"evaluation": list(map(int, ids))}
         else:
             if indices is not None:
                 raise ValueError("Use either evaluation indices or training split options")

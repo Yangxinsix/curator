@@ -251,3 +251,29 @@ def test_collate_only_selected_labels_for_evaluation():
         assert batch["energy_hessian_probe_vectors"].shape == (3, 4, 3)
         assert batch["targets"][keys[0]].shape == (3, 4, 3)
         assert batch["masks"][keys[0]].tolist() == [len(sample.numbers) == 2, False, False]
+
+
+def test_observation_metadata_and_strict_indices(tmp_path):
+    atoms = structure(-1.)
+    atoms.info.update(weight=np.array([.2]), total_charge=np.array([-2.]))
+    path = tmp_path / "metadata.traj"
+    write(path, atoms)
+    frames, _ = read_frames(path, 3., indices=np.array([0], dtype=np.int32))
+    assert frames["evaluation"][0].weight == .2
+    assert frames["evaluation"][0].total_charge == -2.
+    for invalid_id in (False, .5, "0"):
+        with pytest.raises(ValueError, match="frame ids"):
+            read_frames(path, 3., indices=[invalid_id])
+    with pytest.raises(ValueError, match="max_neighbors"):
+        read_frames(path, 3., max_neighbors=1.5)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_nonfinite_geometry_rejected_before_neighbor_search(tmp_path, monkeypatch, cached):
+    atoms = structure(-1.)
+    atoms.positions[0, 1] = np.nan
+    source = tmp_path / "broken.traj"
+    write(source, atoms)
+    monkeypatch.setattr("curator.native.neighbor_pairs", lambda *a, **kw: pytest.fail("invalid geometry"))
+    with pytest.raises(ValueError, match="finite positions"):
+        read_frames(source, 4., cache_topology=cached, cache_dir=tmp_path)
