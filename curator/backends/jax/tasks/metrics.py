@@ -7,7 +7,7 @@ from functools import partial
 import jax
 import numpy as np
 
-from . import objectives, observables
+from . import objectives, observables, torchmetrics as cpu_metrics
 from ..data import collate
 
 
@@ -134,7 +134,7 @@ def _unpad(prop, value, graphs, nodes, image):
     return value[graphs]
 
 
-def measure_batches(predict, params, batches, targets, weights, *, save_to=None):
+def measure_batches(predict, params, batches, targets, weights, *, save_to=None, torchmetrics=None):
     """Evaluate already collated batches. Return metrics and mergeable loss totals.
 
     Per-species numerators and counts stay indexed by atomic number until all
@@ -145,6 +145,10 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None)
     targets = tuple(t for t in targets if not t.only_train)
     selected = {t.name: weights[t.name] for t in targets}
     scores = {t.name: _Score(t.prediction) for t in targets}
+    extra = {
+        key: {name: metric.clone() for name, metric in group.items()}
+        for key, group in (torchmetrics or {}).items() if key in selected
+    }
     totals, records = {}, []
     count = 0
     for batch in batches:
@@ -168,6 +172,8 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None)
             pred, true, mask = (
                 _unpad(prop, array, graphs, nodes, image) for array in observations[key]
             )
+            if key in extra and mask.any():
+                cpu_metrics.update(extra[key], key, pred[mask], true[mask])
             residual = np.subtract(pred, true, dtype=np.float64, where=mask, out=np.zeros(pred.shape))
             scores[key].update(
                 residual, mask, n_atoms, numbers if prop in _NODE else None,
@@ -196,6 +202,8 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None)
             result[target.name] = score.metrics(
                 per_species=target.per_species_metrics or target.reduction == "per_species",
             )
+            if target.name in extra:
+                result[target.name]["torchmetrics"] = cpu_metrics.compute(extra[target.name], target.name)
     if any(weight and np.any(totals[key + "_count"]) for key, weight in selected.items()):
         result["total_loss"] = float(objectives.reduce_loss(totals, selected))
     return result, totals
