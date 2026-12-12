@@ -12,6 +12,7 @@ from .artifacts import (
 
 
 _ALLOWED_FORMATS = {
+    "lammps",
     "torchscript",
     "pair-curator",
     "pair_curator",
@@ -39,6 +40,10 @@ def _normalize_format(format: str) -> str:
 
 
 def _target_file(run_dir: Path, format: str) -> Path:
+    if format == "lammps":
+        from curator.simulate.lammps_package import manifest_path
+
+        return manifest_path(run_dir)
     if format == "torchscript":
         return run_dir / "torchscript_model.pt"
     if format == "pair-curator":
@@ -77,6 +82,9 @@ def deploy_model(
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
     device: str = "cpu",
+    backend: str = "auto",
+    head: Optional[int] = None,
+    reference_fallback: bool = True,
 ) -> Dict[str, Any]:
     """Deploy an existing model into a deployable model format."""
 
@@ -112,6 +120,10 @@ def deploy_model(
             "lammps_mliap": deploy_format in {"mliap", "mliap-kk"},
             "element_types": element_types,
         }
+        if deploy_format == "lammps":
+            request.update(target="lammps", backend=backend, head=head, reference_fallback=reference_fallback)
+        elif backend != "auto" or head is not None or not reference_fallback:
+            raise ValueError("backend, head and reference_fallback require format='lammps'.")
         request_path = run_dir / "deploy_model_request.json"
         conflict = reserve_request(request_path, request, target_path, run_dir / "deploy_manifest.json")
         if conflict:
@@ -134,11 +146,40 @@ def deploy_model(
         )
         artifacts.update(logs)
         artifacts["model"] = str(target_path)
+        capabilities = _format_capabilities(deploy_format)
+        failure = None
+        if completed.returncode != 0:
+            message = f"Deploy subprocess failed with return code {completed.returncode}."
+            failure = ("DeployFailed", message, artifacts["stderr"])
+        elif not target_path.is_file():
+            message = f"Deploy completed but expected model artifact was not written: {target_path}"
+            failure = ("MissingArtifact", message, artifacts["stdout"])
+        elif deploy_format == "lammps":
+            from curator.simulate.lammps_package import read_manifest, validate_capabilities
+
+            try:
+                package = read_manifest(target_path)
+                validate_capabilities(package, species=element_types)
+            except (OSError, ValueError, TypeError) as exc:
+                failure = ("InvalidLammpsPackage", str(exc), artifacts["stdout"])
+            else:
+                capabilities = {
+                    **package["capabilities"],
+                    "deploy_format": deploy_format,
+                    "backend": package["backend"],
+                    "species": package["species"],
+                    "head": package.get("head"),
+                    "runtime": package["runtime"],
+                    "reference_fallback": "fallback" in package,
+                }
+                artifacts["payload"] = str(run_dir / package["payload"]["path"])
+                if "fallback" in package:
+                    artifacts["reference"] = str(run_dir / package["fallback"]["payload"]["path"])
         manifest = {
             "created_at": utc_now(),
             "tool": "deploy_model",
-            "ok": completed.returncode == 0 and target_path.exists(),
-            "status": "completed" if completed.returncode == 0 and target_path.exists() else "failed",
+            "ok": failure is None,
+            "status": "completed" if failure is None else "failed",
             "source_model_path": str(model_path),
             "model_path": str(target_path),
             "format": deploy_format,
@@ -146,28 +187,16 @@ def deploy_model(
             "source_uncertainty_manifest": source_manifest,
             "returncode": completed.returncode,
             "artifacts": artifacts,
-            "capabilities": _format_capabilities(deploy_format),
+            "capabilities": capabilities,
             "target_status": path_status(target_path),
         }
         artifacts["manifest"] = write_json(run_dir / "deploy_manifest.json", manifest)
 
-        if completed.returncode != 0:
+        if failure is not None:
+            error_type, message, log = failure
             return error_result(
-                "DeployFailed",
-                f"Deploy subprocess failed with return code {completed.returncode}.",
-                log_path=artifacts.get("stderr"),
-                artifacts=artifacts,
-                format=deploy_format,
-                returncode=completed.returncode,
-            )
-        if not target_path.exists():
-            return error_result(
-                "MissingArtifact",
-                f"Deploy completed but expected model artifact was not written: {target_path}",
-                log_path=artifacts["stdout"],
-                artifacts=artifacts,
-                format=deploy_format,
-                returncode=completed.returncode,
+                error_type, message, log_path=log, artifacts=artifacts,
+                format=deploy_format, returncode=completed.returncode,
             )
 
         return {
@@ -175,7 +204,7 @@ def deploy_model(
             "status": "completed",
             "format": deploy_format,
             "model_path": str(target_path),
-            "capabilities": _format_capabilities(deploy_format),
+            "capabilities": capabilities,
             "artifacts": artifacts,
             "returncode": completed.returncode,
         }

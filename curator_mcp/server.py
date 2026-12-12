@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 
 def _console_command(command_name: str, module_name: str, function_name: str) -> List[str]:
@@ -252,8 +252,17 @@ def deploy_model(
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
     device: str = "cpu",
+    backend: Literal["auto", "mliap", "torchscript", "native_cuda"] = "auto",
+    head: Optional[int] = None,
+    reference_fallback: bool = True,
 ) -> Dict[str, Any]:
-    """Deploy an existing model into torchscript, pair-curator, mliap, or mliap-kk format."""
+    """Deploy a model as lammps, torchscript, pair-curator, mliap, or mliap-kk.
+
+    With format="lammps", model_path in the result points to model.json.
+    Keep its payloads alongside it. The default backend uses ML-IAP. Use head
+    for a numeric domain ID and element_types in LAMMPS atom type order.
+    Only native_cuda can omit the ML-IAP reference via reference_fallback=False.
+    """
     from curator_mcp.runners.deploy import deploy_model as runner
 
     return runner(
@@ -265,6 +274,9 @@ def deploy_model(
         cfg_path=cfg_path,
         timeout_sec=timeout_sec,
         device=device,
+        backend=backend,
+        head=head,
+        reference_fallback=reference_fallback,
     )
 
 
