@@ -1,5 +1,5 @@
-from ._atomwise_nn import AtomwiseNN
-from ._ewald import EwaldSummation
+from .._atomwise_nn import AtomwiseNN
+from .ewald import EwaldSummation
 from curator.data import properties
 from typing import Union, Type, Optional, List
 from functools import partial

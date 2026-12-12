@@ -3,15 +3,15 @@ from torch import nn
 from curator.data import properties
 from e3nn.util.jit import compile_mode
 from e3nn import o3
-from ._ops import (
+from .._ops import (
     FullyConnectedNet,
     FullyConnectedTensorProduct,
     Linear,
     SymmetricContraction,
     TensorProduct,
 )
-from ._interaction import Interaction
-from .utils import (
+from .base import Interaction
+from ..utils import (
     tp_out_irreps_with_instructions,
     linear_out_irreps,
     reshape_irreps,

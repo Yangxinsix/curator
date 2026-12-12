@@ -5,9 +5,9 @@ from curator.data import properties
 from e3nn.nn import Gate, NormActivation
 from e3nn import o3
 
-from ._convnet import ConvNetLayer
-from .nonlinearities import ShiftedSoftPlus
-from .utils import tp_path_exists
+from .convnet import ConvNetLayer
+from ..nonlinearities import ShiftedSoftPlus
+from ..utils import tp_path_exists
 
 
 

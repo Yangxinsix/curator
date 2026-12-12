@@ -1,9 +1,9 @@
 import torch
 from torch import nn
-from ._ops import ScalarLinear
-from ._interaction import Interaction
-from .cutoff import CosineCutoff
-from .radial_basis import SineBasis
+from .._ops import ScalarLinear
+from .base import Interaction
+from ..cutoff import CosineCutoff
+from ..radial_basis import SineBasis
 from typing import Optional, Any, Tuple
 from curator.data import properties
 try:

@@ -1,6 +1,6 @@
 import torch
 from torch import nn
-from ._ops import ScalarLinear
+from .._ops import ScalarLinear
 
 class PainnUpdate(nn.Module):
     """Update function"""
