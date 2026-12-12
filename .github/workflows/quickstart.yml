@@ -36,7 +36,7 @@ jobs:
           curator-deploy runs/train/model_path --mliap --element-types Fe Li O P --target_path mliap_model.pt
           test -s mliap_model.pt
       - name: Check finite differences and ML-IAP edge forces
-        run: python test/check_exported_forces.py
+        run: python test/mliap/check_exported_forces.py
       - name: Evaluate the checkpoint and exported TorchScript
         run: |
           curator-evaluate --data example/LiFePO4.traj --model runs/train/model_path --device cpu --out runs/evaluate --save-data
@@ -85,4 +85,4 @@ jobs:
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e '.[jax]' pytest
       - name: Check CPU numerical parity and resume
-        run: python -m pytest -q test/test_jax*.py
+        run: python -m pytest -q test/backends/jax

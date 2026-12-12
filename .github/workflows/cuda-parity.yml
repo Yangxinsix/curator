@@ -33,5 +33,5 @@ jobs:
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
       - name: Run directed-edge and mixed-gradient checks serially
         run: |
-          python -m pytest -q -x test/test_batched_cell_list.py::test_cuda_directed_order_geometry_and_painn
-          python -m pytest -q -x test/test_mtp_backend.py::test_cuda_mtp_analytic_update_on_current_stream
+          python -m pytest -q -x test/data/test_batched_cell_list.py::test_cuda_directed_order_geometry_and_painn
+          python -m pytest -q -x test/model/test_mtp_backend.py::test_cuda_mtp_analytic_update_on_current_stream

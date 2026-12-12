@@ -154,7 +154,7 @@ reader. Appending with conflicting recorded units raises an error.
 Run the focused CPU regressions with the native neighbor extension installed.
 
 ```bash
-python -m pytest -q test/test_calibration_upgrade.py test/test_checkpoint_rescale_upgrade.py \
-    test/test_sqlite_io.py test/test_trajectory_io.py test/test_input_units.py \
-    test/test_evaluator_metrics.py
+python -m pytest -q test/commands/test_calibration_upgrade.py test/model/test_checkpoint_rescale_upgrade.py \
+    test/data/test_sqlite_io.py test/data/test_trajectory_io.py test/data/test_input_units.py \
+    test/commands/test_evaluator_metrics.py
 ```

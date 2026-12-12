@@ -72,7 +72,7 @@ invalidates the snapshot. Inspect `neighbors.rebuilds` and
 Run from the repository root with the C++ extension installed.
 
 ```sh
-python -m pytest -q test/test_batched_cell_list.py test/test_native_neighborlist.py
+python -m pytest -q test/data/test_batched_cell_list.py test/data/test_native_neighborlist.py
 python -m benchmarks.batched_neighbors --backend Native --workload md
 python -m benchmarks.batched_neighbors --backend Batched --workload md
 python -m benchmarks.batched_neighbors --backend Batched --workload md --skin 0.3

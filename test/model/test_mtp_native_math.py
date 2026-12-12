@@ -19,7 +19,7 @@ def host_row(tmp_path_factory):
     if compiler is None or sys.platform == "win32":
         pytest.skip("requires a POSIX C++ compiler")
     out = tmp_path_factory.mktemp("mtp") / "probe.so"
-    root = Path(__file__).parents[1]
+    root = Path(__file__).parents[2]
     subprocess.run([
         compiler, "-std=c++17", "-shared", "-fPIC", "-O2", "-o", str(out),
         "-I", str(root / "curator/native"), str(Path(__file__).with_name("mtp_math_probe.cpp")),

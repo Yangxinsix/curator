@@ -38,7 +38,7 @@ def _model():
 
 
 def test_hydra_mace_default_shapes_and_parameter_groups():
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     rep = yaml.safe_load((root / "curator/configs/model/representation/mace.yaml").read_text())
     model = build_mace(rep, [3, 8, 15, 26], 40.)
     assert model.lmax == 3 and model.num_features == 32 and model.correlation == (3,) * 3

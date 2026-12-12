@@ -102,7 +102,7 @@ def test_selection_does_not_overwrite_historical_or_different_geometry(monkeypat
 
 
 def test_cli_default_and_explicit_legacy_alias(caplog):
-    config = OmegaConf.load(Path(__file__).parents[1] / "curator/configs/select.yaml")
+    config = OmegaConf.load(Path(__file__).parents[2] / "curator/configs/select.yaml")
     assert not _legacy_variance_normalization(config)
     assert not _legacy_variance_normalization(OmegaConf.create({}))
     assert _legacy_variance_normalization(OmegaConf.create({"legacy_variance_normalization": True}))

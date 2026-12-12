@@ -20,7 +20,7 @@ from curator.train.callbacks import ExponentialMovingAverage, ValidationSchedule
 
 @pytest.mark.parametrize("representation", ["painn", "nequip", "mace"])
 def test_composed_optimizer_weight_decay(representation):
-    config_dir = Path(__file__).resolve().parents[1] / "curator" / "configs"
+    config_dir = Path(__file__).resolve().parents[2] / "curator" / "configs"
     overrides = [f"model/representation={representation}", "data.species=[C]"]
     if representation == "mace":
         overrides += ["model.representation.avg_num_neighbors=3", "model.representation.lmax=1",

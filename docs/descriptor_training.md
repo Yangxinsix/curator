@@ -27,10 +27,10 @@ The force-loss direction on a directed edge is the upstream force gradient on it
 
 ## Reproduce the checks
 
-Run from the repository root. The host test builds `test/mtp_math_probe.cpp` with an ordinary C++17 compiler and checks the same `mtp_math.h` used by the CUDA kernels. It covers both cutoffs, ghost neighbors, shuffled edges, force-only updates, joint gradients and higher-order fallback. Device execution still needs the optional CUDA tests. Run those on an idle CUDA test host with `CURATOR_TEST_CUDA=1` after checking its resource limits.
+Run from the repository root. The host test builds `test/model/mtp_math_probe.cpp` with an ordinary C++17 compiler and checks the same `mtp_math.h` used by the CUDA kernels. It covers both cutoffs, ghost neighbors, shuffled edges, force-only updates, joint gradients and higher-order fallback. Device execution still needs the optional CUDA tests. Run those on an idle CUDA test host with `CURATOR_TEST_CUDA=1` after checking its resource limits.
 
 ```sh
-python -m pytest -q test/test_mtp*.py test/test_nep.py test/test_descriptor*.py test/test_native_precomputed_scaling.py
+python -m pytest -q test/model/test_mtp*.py test/model/test_nep.py test/model/test_descriptor_padding.py test/mliap/test_descriptor_mliap.py test/model/test_native_precomputed_scaling.py
 python -m benchmarks.descriptor_training mtp --output mtp-streamed.json
 python -m benchmarks.descriptor_training mtp --fixed --output mtp-fixed.json
 python -m benchmarks.descriptor_training nep --output nep-streamed.json

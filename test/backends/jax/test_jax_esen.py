@@ -35,7 +35,7 @@ def _model(lmax=2):
 
 
 def test_preset_parameters_and_json_reconstruction():
-    path = Path(__file__).resolve().parents[1] / "curator/configs/model/representation/esen.yaml"
+    path = Path(__file__).resolve().parents[3] / "curator/configs/model/representation/esen.yaml"
     rep = yaml.safe_load(path.read_text())
     model = build_esen(rep, [1, 8], 2.5)
     assert model.feature_dim == 128 and model.lmax == 2
