@@ -13,8 +13,6 @@ data:
 jax:
   dtype: float32
   resume: null
-  lightning_logger: false  # set true to use trainer.logger (CSV by default)
-  torchmetrics: false      # set true for CPU regression metrics during validation
   # Capacity includes one spare graph and atom. Use [] to infer it for new data.
   buckets:
     - {graphs: 3, atoms: 64, edges: 2560}

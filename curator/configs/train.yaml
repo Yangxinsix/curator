@@ -54,5 +54,5 @@ jax:
   dtype: float32
   buckets: []
   resume: null
-  lightning_logger: false          # send JAX step and validation scalars to trainer.logger
-  torchmetrics: false              # run task.outputs regression metrics on CPU during validation
+  lightning_logger: null           # follow trainer.logger by default, false disables JAX logger forwarding
+  torchmetrics: null               # follow task.outputs.*.metrics by default, false disables CPU TorchMetrics
