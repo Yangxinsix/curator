@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from curator_mcp import server
+from curator_mcp import legacy_server as server
 from curator_mcp.runners import train
 
 

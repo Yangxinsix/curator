@@ -1,8 +1,7 @@
 {
   "mcpServers": {
     "curator": {
-      "command": "/home/xinyang/miniconda3/bin/curator-mcp",
-      "cwd": "/home/xinyang/work/agent-curator/curator"
+      "command": "curator-mcp"
     }
   }
 }
