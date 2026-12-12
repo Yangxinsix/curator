@@ -19,6 +19,7 @@ def observation_layout(batch, key, value, *, label=None, sample_indices=None, bl
     components are independent omissions. Neither sample nor domain weight
     changes the count of actual observations.
     """
+    dense_hessian = key == p.energy_hessian and blocks is None and value.ndim == 4
     counts = batch.get(p.n_atoms)
     mask = batch.get("masks", {}).get(label) if label is not None else None
     graph_mask = batch.get("graph_mask")
@@ -29,6 +30,8 @@ def observation_layout(batch, key, value, *, label=None, sample_indices=None, bl
         graphs = graph_mask.numel()
     elif mask is not None:
         graphs = mask.numel()
+    elif dense_hessian and p.image_idx not in batch:
+        graphs = 1
     else:
         graphs = value.shape[0]
     active = torch.ones(graphs, device=device, dtype=torch.bool)
@@ -49,23 +52,42 @@ def observation_layout(batch, key, value, *, label=None, sample_indices=None, bl
         graph = batch[p.image_idx].reshape(-1).to(device=device)
     elif atomwise and counts is not None:
         graph = torch.repeat_interleave(graph, counts.reshape(-1).to(device=device))
+    elif dense_hessian:
+        if graphs != 1:
+            raise ValueError("A batched Hessian requires n_atoms or image indices.")
+        graph = graph.new_zeros(value.shape[2])
     valid = active[graph]
     if atomwise and blocks is None and "node_mask" in batch:
         valid = valid & batch["node_mask"].to(device=device)
+    # Sampling selects row atoms only. The columns still span the original batch.
+    column_graph, column_valid = graph, valid
     if sample_indices is not None and blocks is None:
         graph, valid = graph[sample_indices], valid[sample_indices]
 
     row_shape = (-1,) + (1,) * (value.ndim - 1)
     if key == p.energy_hessian_projected and counts is not None:
         row_shape = (1, -1, 1)
-    valid = valid.reshape(row_shape).expand_as(value)
-    if label is not None:
+    if dense_hessian:
+        # Off-diagonal structure blocks are collator padding, not observations.
+        if value.shape[0] != len(graph) or value.shape[2] != len(column_graph):
+            raise ValueError("Hessian atom axes do not match the batch.")
+        within = graph[:, None] == column_graph[None, :]
+        valid = (within & valid[:, None] & column_valid[None, :])[:, None, :, None]
+    else:
+        valid = valid.reshape(row_shape)
+    valid = valid.expand_as(value)
+    if label is not None or key == p.stress:
         valid = valid & torch.isfinite(value)
-        if check_stress and key == p.stress and p.cell in batch:
+    if check_stress and key == p.stress:
+        # GradientOutput uses zero stress for missing or zero-volume cells.
+        # Those placeholders cannot serve as predictions for real labels.
+        labeled = valid.flatten(1).any(dim=1) if valid.ndim > 1 else valid
+        if p.cell in batch:
             cell = batch[p.cell].detach().reshape(-1, 3, 3)
             volume = (cell[:, 0] * cell[:, 1].cross(cell[:, 2], dim=-1)).sum(dim=1).abs()
-            if ((volume[graph] == 0) & valid.reshape(len(graph), -1).any(dim=1)).any():
-                raise ValueError("A stress label requires a nonzero cell volume.")
+            labeled = labeled & ~((volume > 0) & torch.isfinite(volume))[graph]
+        if labeled.any():
+            raise ValueError("A stress label requires a nonzero cell volume.")
     return valid, weight[graph].reshape(row_shape), graph
 
 
@@ -80,11 +102,18 @@ def weighted_sum(loss_fn, prediction, target, batch, valid, weight, graph):
         errors = loss_fn.loss_fn(prediction, target)
         if errors.ndim == 0:
             raise ValueError("Balanced losses require a nested loss with reduction='none'.")
-        values = errors.flatten(1).mean(dim=1) if errors.ndim > 1 else errors
-        present = valid.reshape(valid.shape[0], -1).all(dim=1)
+        if valid.ndim == 4:
+            # Dense Hessian rows contain structural padding even when every
+            # physical component has a label. Pool only within-graph errors.
+            observed = valid if errors.shape == valid.shape else valid.all(dim=-1)
+            present = observed.flatten(1).sum(dim=1)
+            values = errors.masked_fill(~observed, 0.).flatten(1).sum(dim=1)
+        else:
+            present = valid.reshape(valid.shape[0], -1).all(dim=1)
+            values = (errors.flatten(1).mean(dim=1) if errors.ndim > 1 else errors) * present
         groups = batch[p.Z].reshape(-1) if isinstance(loss_fn, SpeciesBalancedLoss) else graph
         _, group = torch.unique(groups, return_inverse=True)
-        totals = values.new_zeros(values.shape).index_add_(0, group, values * weight.flatten() * present)
+        totals = values.new_zeros(values.shape).index_add_(0, group, values * weight.flatten())
         n = values.new_zeros(values.shape).index_add_(0, group, present.to(values.dtype))
         return (totals / n.clamp_min(1)).sum(), (n > 0).sum()
     else:
