@@ -110,3 +110,49 @@ def test_optimizer_rejects_invalid_settings():
         optimizer(parameter_groups=_GROUPS, trainable=dict.fromkeys(_GROUPS, False))
     with pytest.raises(ValueError, match="momentum"):
         optimizer(parameter_groups=_GROUPS, optimizer_groups={"adapter": {"momentum": .8}})
+
+
+def test_painn_lora_update_keeps_frozen_base_and_updates_adapter():
+    from curator.backends.jax.data import Frame, collate
+    from curator.backends.jax.finetune import parameter_groups, prepare_model, trainable_mask
+    from curator.backends.jax.painn import PaiNN
+    from curator.backends.jax.step import Calibration
+    from curator.backends.jax.updates import make_update
+    from curator.core.batching import Bucket
+
+    model = prepare_model(PaiNN(4, 1, 3, 3.), {
+        "finetune": "lora", "wrapper": {"lora_rank": 2, "lora_target_groups": ["readout"]},
+    })
+    frame = Frame(
+        numbers=np.array([1, 8]), positions=np.eye(3)[:2], cell=np.eye(3), pbc=np.zeros(3, bool),
+        edges=np.array([[0, 1], [1, 0]]), shifts=np.zeros((2, 3), np.int32),
+        targets={"energy": 2., "forces": np.ones((2, 3))}, weight=1.,
+    )
+    batch = collate([frame], [Bucket(2, 3, 2)], "float32")
+    groups, mask = parameter_groups(model), trainable_mask(model)
+    tx = optimizer(lr=.01, amsgrad=True, weight_decay=.1, trainable=mask, parameter_groups=groups,
+                   optimizer_groups={"adapter": {"lr": .02, "weight_decay": 0.}})
+    run = make_update(model, Calibration(), (1., 100.), tx)
+    initial = model.initialize(17, "float32")
+    params, ema, state, _, _, used = run(initial, initial, tx.init(initial), [batch], .01, 0)
+    assert bool(used)
+    changed = {key for key in params if not np.array_equal(params[key], initial[key])}
+    assert any(groups[key] == "adapter" for key in changed)
+    assert any(groups[key] == "representation" for key in changed)
+    assert all(mask[key] for key in changed)
+    assert all(value.dtype == np.float32 for value in params.values())
+    for key in params:
+        if not mask[key]:
+            np.testing.assert_array_equal(ema[key], initial[key])
+    batch["weight"].fill(0)
+    inactive = run(params, ema, state, [batch], .01, 1)
+    assert not bool(inactive[-1])
+    _equal(inactive[:3], (params, ema, state))
+
+
+@pytest.mark.parametrize("options", [{"clip": -1.}, {"clip": np.inf}, {"decay": 1.1}])
+def test_step_rejects_invalid_clipping_or_decay(options):
+    from curator.backends.jax.step import Calibration, make_step
+
+    with pytest.raises(ValueError, match="gradient_clip_val|EMA decay"):
+        make_step(_Model(), Calibration(), (1., 100.), optimizer(), **options)
