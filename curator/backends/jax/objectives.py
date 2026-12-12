@@ -5,8 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 
-OUTPUTS = ("energy", "atomic_energy", "atomic_charge", "forces", "residual_forces", "stress", "virial", "energy_hessian",
-           "energy_hessian_sampled", "energy_hessian_projected")
+OUTPUTS = ("energy", "atomic_energy", "atomic_charge", "forces", "residual_forces", "stress", "virial",
+           "energy_hessian", "energy_hessian_sampled", "energy_hessian_projected")
 _LOSSES = {"MSELoss": "mse", "L1Loss": "mae", "HuberLoss": "huber", "SmoothL1Loss": "smooth_l1",
            "VectorL2MAELoss": "vector_mae", "VectorHuberLoss": "vector_huber"}
 
@@ -23,6 +23,8 @@ class Target:
     only_train: bool = False
     is_penalty: bool = False
     domain_loss: str | None = None
+    per_atom_metrics: bool = False
+    per_species_metrics: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "prediction", self.prediction or self.name)
@@ -91,10 +93,16 @@ def from_config(cfg):
                 label = "teacher_energy_hessian_projected"
         loss, reduction, delta = _loss(out.get("loss_fn") or {})
         per_atom = prop == "energy" and not distill and task.get("energy_per_atom_loss", True)
+        metrics = out.get("metrics") or {}
+        if isinstance(metrics, Mapping):
+            metrics = metrics.values()
+        classes = {m.get("_target_", "").split(".")[-1] for m in metrics if isinstance(m, Mapping)}
         target = Target(
-            name, prop, label, bool(out.get("per_atom_loss", per_atom)), loss,
-            out.get("reduction", reduction), delta, bool(out.get("only_train", distill)),
-            bool(out.get("is_penalty", False)), mode,
+            name, prediction=prop, label=label, per_atom=bool(out.get("per_atom_loss", per_atom)),
+            loss=loss, reduction=out.get("reduction", reduction), delta=delta,
+            only_train=bool(out.get("only_train", distill)), is_penalty=bool(out.get("is_penalty", False)),
+            domain_loss=mode, per_atom_metrics=bool(classes & {"PerAtomMAE", "PerAtomRMSE"}),
+            per_species_metrics=bool(classes & {"PerSpeciesMAE", "PerSpeciesRMSE"}),
         )
         targets.append(target)
         default = 100. if prop == "forces" else 1.

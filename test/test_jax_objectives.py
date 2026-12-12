@@ -74,6 +74,18 @@ def test_configuration():
         obj.from_config({"task": {"outputs": ["bad"]}})
 
 
+def test_hydra_metrics_do_not_change_loss_or_legacy_defaults():
+    hydra = pytest.importorskip("hydra")
+    with hydra.initialize_config_module(config_module="curator.configs", version_base=None):
+        default = hydra.compose(config_name="train")
+        cfg = hydra.compose(config_name="train", overrides=["task/outputs=energy_force_virial_per_species"])
+    assert obj.from_config(default) == obj.from_config({})
+    (energy, forces, virial), _ = obj.from_config(cfg)
+    assert energy.per_atom_metrics and virial.per_atom_metrics
+    assert forces.per_species_metrics and forces.reduction == "mean"
+    assert energy.per_atom and not virial.per_atom
+
+
 def test_masked_weighted_legacy_energy_force_loss_and_active(data):
     data["targets"]["forces"][0, 1] = np.nan
     data["masks"]["forces"][1] = False
