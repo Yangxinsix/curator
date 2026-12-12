@@ -16,6 +16,9 @@ class Monitor:
 
     def value(self, metrics):
         score = metrics.get(self.name)
+        key, slash, domain = self.name.partition("/")
+        if key.endswith("_loss") and metrics.get(key[:-5] + "_count" + slash + domain) == 0:
+            raise ValueError(f"Monitor {self.name!r} has no valid observations")
         if score is None or not isfinite(score):
             raise ValueError(
                 f"Monitor {self.name!r} is missing or non-finite. "
@@ -26,7 +29,7 @@ class Monitor:
     def improved(self, value, best, delta=0.):
         if best is None:
             return True
-        return best - value > delta if self.mode == "min" else value - best > delta
+        return value + delta < best if self.mode == "min" else value - delta > best
 
 
 @dataclass(frozen=True)
@@ -54,7 +57,7 @@ class Validation:
     epoch: int
     batches: int | None
     updates: int | None
-    global_step: int
+    global_step: int | None
     metrics: Mapping[str, float]
     eligible: bool = True
 

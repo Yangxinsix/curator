@@ -91,14 +91,17 @@ def settings(cfg, callbacks):
         options["patience"] = None
     if "scheduler" in task and task["scheduler"] is None:
         options["lr_patience"] = None
+    default = cfg.get("monitor", _DEFAULT)
     for key, policy in (("stop", stop), ("best", callbacks.get("ModelCheckpoint", {}))):
-        if policy.get("monitor", _DEFAULT) != _DEFAULT or policy.get("mode", "min") != "min":
-            options[key] = dict(monitor=policy.get("monitor", _DEFAULT), mode=policy.get("mode", "min"))
+        if policy.get("monitor", default) != _DEFAULT or policy.get("mode", "min") != "min":
+            options[key] = dict(monitor=policy.get("monitor", default), mode=policy.get("mode", "min"))
     if options["lr_patience"] is not None and options["gamma"] is None:
-        monitor = task.get("scheduler_monitor", _DEFAULT)
+        monitor = task.get("scheduler_monitor", default)
         if monitor != _DEFAULT:
             options["scheduler_monitor"] = monitor
-    if any(k in options for k in ("stop", "best", "scheduler_monitor")) and torchmetrics.enabled(cfg):
+    if any(k in options for k in ("stop", "best", "scheduler_monitor")) and (
+        cfg["jax"].get("torchmetrics") is True or torchmetrics.enabled(cfg)
+    ):
         # Changing the definition of a monitored metric invalidates saved scores.
         outputs = task.get("outputs") or []
         entries = outputs.values() if isinstance(outputs, dict) else outputs
@@ -122,8 +125,14 @@ def restore_reporting(cfg, saved):
     """Keep scores from older native-only runs comparable on implicit resume."""
     options = cfg["jax"]
     old = saved.get("settings", {})
-    if options.get("torchmetrics") is None and "metrics" not in old:
-        if "stop" in old or "best" in old or "scheduler_monitor" in old or "torchmetrics" not in options:
+    if options.get("torchmetrics") is None:
+        if "metrics" in old:
+            options["torchmetrics"] = True
+        elif "stop" in old or "best" in old or "scheduler_monitor" in old:
+            options["torchmetrics"] = False
+        elif "reporting" in saved:
+            options["torchmetrics"] = saved["reporting"].get("torchmetrics")
+        elif "torchmetrics" not in options:
             options["torchmetrics"] = False
     if "lightning_logger" not in options and "reporting" not in saved:
         options["lightning_logger"] = False
