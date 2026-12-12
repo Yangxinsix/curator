@@ -106,8 +106,10 @@ fine-tuning, local devices, resume and evaluation. Start with the YAML for
 [custom data](example/train/jax_custom.yaml), [MACE](example/train/jax_mace.yaml),
 [stress](example/train/jax_stress.yaml), [multiple domains](example/train/jax_multi_domain.yaml)
 or [distillation](example/train/jax_distill.yaml).
-To reuse a Lightning logger add `jax.lightning_logger=true`. For CPU validation
-metrics add `jax.torchmetrics=true`. See [logging and callback support](docs/jax.md#lightning-loggers-callbacks-and-metrics).
+The JAX preset uses the same Lightning CSV logger and configured validation
+metrics as Torch. Use `monitor: val_forces_rmse_global` to compare force
+errors across domains. Read `manifest.json` for the ranking metric, units
+and checkpoint paths. See [logging and callback support](docs/jax.md#lightning-loggers-callbacks-and-metrics).
 The quick start below uses the default Torch backend.
 
 ## Quick start

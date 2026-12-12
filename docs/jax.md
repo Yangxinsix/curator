@@ -4,7 +4,9 @@ Use `training_backend: jax` in the input YAML or `training_backend=jax` on the
 training command line. Torch remains the default. The optional extra installs JAX, Optax and e3nn-jax.
 The training loop handles seven model families, QEq, multiple domains,
 local devices and teacher supervision. CURATOR retains its Torch dependency.
-JAX training runs independently of Lightning. See the [code map](code-layout.md#jax-packages) for implementation and import paths.
+JAX and Optax run training. The two backends share validation ranking, early
+stopping and a run manifest. See the [code map](code-layout.md#training-management)
+for the implementation.
 
 ## First run on CPU
 
@@ -30,56 +32,100 @@ replacing logs and checkpoints.
 
 ## Lightning loggers, callbacks and metrics
 
-By default JAX writes `train.log`, `metrics.json` and NPZ files without
-importing Torch or Lightning. The following command adds CSV logging and
-CPU regression metrics to the example in `example/train`.
+For supported configurations, change `training_backend` to `jax`. The training
+preset already supplies a Lightning CSV logger and validation metrics. This
+example records every update and uses force RMSE for selection.
 
 ```bash
 curator-train cfg=jax.yaml run_path=../../runs/jax-logged \
-    jax.lightning_logger=true trainer/logger=csv trainer.log_every_n_steps=1 \
-    jax.torchmetrics=true \
-    trainer.callbacks.early_stopping.monitor=val_energy_mae \
-    trainer.callbacks.model_checkpoint.monitor=val_forces_rmse
+    trainer.log_every_n_steps=1 monitor=val_forces_rmse_global
 ```
 
-A fresh run adds `logs/curator-train/version_0/metrics.csv` and `hparams.yaml`.
-Eight optimizer steps produce eight step rows and one validation row. They can
-share a step number. Use nonempty `val_total_loss` to select validation rows.
-Resuming continues the step counter. CSVLogger normally starts a new version.
+In a fresh run, open `logs/curator-train/version_0/metrics.csv`. Eight updates
+produce eight rows with `train_total_loss_step` and one validation row with
+`val_total_loss`. The last two rows can share a step. CSVLogger normally
+starts a new version when resuming. Check `training.artifacts.metrics_csv`
+in `manifest.json` for the current file.
 
-| Setting | Scope |
+| Setting | Behavior on JAX |
 |---|---|
-| `jax.lightning_logger=true` | Construct the single [Lightning logger](https://lightning.ai/docs/pytorch/stable/extensions/logging.html) specified by `trainer.logger`. Only host scalars and basic run parameters cross the boundary. CSV works locally. The W&B preset requires its optional dependency and defaults to offline mode. |
-| `jax.torchmetrics=true` | Run scalar [TorchMetrics](https://lightning.ai/docs/torchmetrics/stable/pages/overview.html) from `task.outputs.*.metrics` during training validation. Use `torchmetrics.regression.*` metrics accepting flat predictions and targets. Each domain gets independent CPU state. Missing labels and padding are removed before updates. |
-| `trainer.callbacks.early_stopping` | The JAX loop applies `monitor`, `mode`, `min_delta`, `patience` and `trainer.min_epochs`. Removing the callback disables early stopping. |
-| `trainer.callbacks.model_checkpoint` | JAX selects the best completed epoch by `monitor` and `mode`. Use `save_top_k=1`. JAX writes `checkpoints/best.npz` and `checkpoints/last.npz` under `run_path`. Leave the Torch filename and directory fields at their preset values. |
-| `trainer.callbacks.learning_rate_monitor` and `ema` | Use `logging_interval=epoch` or `step` for the reference learning rate. Set `decay` and `use_num_updates` for native EMA updates. |
+| `trainer.logger` | One [Lightning logger](https://lightning.ai/docs/pytorch/stable/extensions/logging.html) receives host scalars and basic run settings. CSV is the preset. Use `trainer.logger=false` to keep only the native logs and artifacts. W&B needs its optional dependency and defaults to offline mode. |
+| `task.outputs.*.metrics` | Configured scalar [TorchMetrics](https://lightning.ai/docs/torchmetrics/stable/pages/overview.html) regression metrics run on the CPU with independent state per validation domain. Per-atom and per-species errors use native statistics. |
+| `trainer.callbacks.early_stopping` | Set `monitor`, `mode`, `min_delta` and `patience`. Patience counts eligible validations. `trainer.min_epochs` sets the earliest stopping epoch. Removing this callback disables early stopping. |
+| `trainer.callbacks.model_checkpoint` | Set `monitor` and `mode`. Keep `save_top_k=1`, `save_last=true` and the preset path fields. JAX writes `checkpoints/{best,last}.npz` under `run_path`. |
+| `trainer.callbacks.learning_rate_monitor` and `ema` | Use `logging_interval=epoch` or `step` for the reference learning rate. Configure native EMA with `decay` and `use_num_updates`. |
 
-The two JAX switches are independent and default to false. Native physical
-MAE/RMSE, per-atom and per-species reporting remain available with both off.
-To add force MSE to the configured metrics, run
+The JAX engine runs JIT-compiled updates and owns its optimizer, scheduler and
+checkpoints. It validates the supported callback settings before training.
+Arbitrary Lightning hooks that need a Trainer or LightningModule require the
+Torch backend. JAX validates at epoch boundaries. Use `1.0` for a full
+epoch. Integer intervals specify batch counts in Lightning.
+
+Existing inputs can still set `jax.lightning_logger=false` or
+`jax.torchmetrics=false` independently. With both integrations disabled,
+the JAX training path can run without importing Torch. Native `train.log`,
+`metrics.json`, physical scores and checkpoints remain available.
+
+### Choose a validation monitor
+
+The top-level `monitor` supplies the default for checkpoint ranking, early
+stopping and ReduceLROnPlateau. Override them independently through
+`trainer.callbacks.model_checkpoint.monitor`,
+`trainer.callbacks.early_stopping.monitor` and `task.scheduler_monitor`.
+
+```yaml
+training_backend: jax
+monitor: val_forces_rmse_global
+trainer:
+  callbacks:
+    early_stopping:
+      monitor: val_energy_mae_pa_global
+      patience: 50
+```
+
+Use the [multi-domain example](../example/train/jax_multi_domain.yaml) for
+a comparison across backends. Global metrics pool absolute or squared errors
+in physical units across all valid components before dividing by their count.
+RMSE takes the square root last. Padding, missing labels and non-finite labels
+contribute no observations. Training weights and domain weights do not enter
+these metrics. A missing or non-finite monitored value fails selection.
+
+| Name | Meaning |
+|---|---|
+| `val_forces_rmse_global` | Force RMSE in eV/Å across valid Cartesian components. `val_forces_component_count_global` gives the denominator. |
+| `val_forces_rmse/domain/target` | Same reduction for the domain named `target` in a multi-domain validation. |
+| `val_energy_mae_pa_global` | Mean absolute energy error in eV/atom after dividing each structure's error by its atom count. |
+| `val_forces_rmse_H_global` | Hydrogen force components when per-species statistics are configured. |
+| `val_total_loss` | Historical default. Torch weights domain losses by structure count. JAX pools each objective across domains. The rankings can differ. |
+
+For example, run the same two-domain input from `example/train` on CPU.
+
+```bash
+curator-train cfg=jax_multi_domain.yaml run_path=../../runs/domains-jax
+curator-train cfg=jax_multi_domain.yaml training_backend=torch trainer.accelerator=cpu \
+    deploy_model=false run_path=../../runs/domains-torch
+```
+
+Compare `training.monitor` in the two manifests. It records the name, mode,
+units, aggregation, current denominator, value, best score and winning
+validation number. Different initial weights can give different scores.
+
+### Add a validation metric
+
+Use a scalar `torchmetrics.regression` metric that accepts flat predictions
+and targets. For example, add force MSE to the existing output.
 
 ```bash
 curator-train cfg=jax.yaml run_path=../../runs/jax-mse \
-    jax.lightning_logger=true jax.torchmetrics=true \
     '++task.outputs.forces.metrics.mse._target_=torchmetrics.regression.MeanSquaredError'
 ```
 
-Inspect `forces.torchmetrics.mse` in `metrics.json` and `val_forces_mse` in
-the CSV. If a configured metric shares a native name, loggers and monitors
-use the configured scalar. The native result stays in `metrics.json`.
-`val_forces_count` counts loss observations, normally valid Cartesian
-components. `forces.count` in JSON counts atoms with a valid component.
-Multi-domain columns use `/dataloader_idx_0`, `/dataloader_idx_1`, etc. in
-manifest domain order. The unsuffixed `val_total_loss` is the joint JAX loss.
-
-[Lightning callbacks](https://lightning.ai/docs/pytorch/stable/extensions/callbacks.html)
-that need a Trainer or LightningModule cannot run in this loop. Unsupported
-targets are rejected during configuration checks. Optimizer state, gradients
-and checkpoints stay in JAX. The plateau scheduler tracks `val_total_loss`
-independently of checkpoint and early-stop monitors. Setting the scheduler
-to null in the resolved config disables it. Keep monitored metrics fixed
-when resuming.
+Read `forces.torchmetrics.mse` in `metrics.json` and `val_forces_mse` in
+the CSV. A configured scalar owns the matching log name. Its native
+counterpart remains in `metrics.json`. `val_forces_count` counts objective
+observations, while `forces.count` in JSON counts atoms with a valid
+component. Existing multi-domain columns retain `/dataloader_idx_0`,
+`/dataloader_idx_1` and so on in domain order.
 
 ## Choose a configuration
 
@@ -224,17 +270,21 @@ curator-train cfg=jax.yaml "run_path=$resume_run" "jax.resume=$resume_run" \
 tail -1 "$resume_run/train.log"
 ```
 
-A directory supplied to `jax.resume` selects `checkpoints/last.npz`. Use
-your original input YAML and CLI overrides, keeping the split, seed,
-model, dtype, optimizer, loss weights and batch settings fixed. Set
-`trainer.max_steps=-1` to use only the epoch limit. Keep `best.npz` next
-to `last.npz` to retain the best previous validation checkpoint.
+A directory supplied to `jax.resume` or `model_path.mode=resume` selects the
+last checkpoint. Increase the cumulative step or epoch limit. Keep the
+original data, split, seed, model, dtype, objective, monitor, optimizer and
+batch settings. Use `trainer.max_steps=-1` for the epoch limit alone.
+Keep `best.npz` beside `last.npz` to carry over earlier rankings. A step
+limit inside an epoch produces a diagnostic validation with `complete=false`.
+It leaves ranking, patience and the plateau schedule unchanged.
 
 ## Evaluate
 
-Use `--training-backend jax` for evaluation. A run directory selects
-`checkpoints/best.npz`. To evaluate the latest state, pass the full path
-to `checkpoints/last.npz`. Both use exponential moving average (EMA)
+Use `--training-backend jax` for evaluation. A run directory selects the
+recorded best checkpoint. If a completed run stopped before the first
+eligible validation, it has only `checkpoints/last.npz`. In that case
+evaluation uses the last checkpoint. Pass the explicit path to
+`checkpoints/last.npz` to select it in any run. Both use exponential moving average (EMA)
 weights. Use a separate output folder to protect training metrics.
 
 ```bash

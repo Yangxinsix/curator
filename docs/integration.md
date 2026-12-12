@@ -9,8 +9,9 @@ are independent options. The choice of equivariant wrapper stays in
 ## Run the two CPU examples
 
 From a source checkout, install the extras needed for the checks you want.
-The base package retains its Torch dependency. By default the JAX runner and its
-input pipeline import neither Torch nor Lightning. See the [optional logging
+The base package includes Torch. The JAX preset uses Lightning CSV logging
+and the configured validation metrics by default. Configuration checks and
+JAX data loading remain independent of these imports. See the [logging
 settings](jax.md#lightning-loggers-callbacks-and-metrics).
 
 ```sh
@@ -37,6 +38,38 @@ The Torch run writes `runs/bucketed/manifest.json`, `split.json`, `config.yaml`,
 in `checkpoints/`. The manifests include the source revision when the checkout
 or wheel provides one. Supply `CURATOR_GIT_COMMIT` when building from a
 source archive without Git metadata.
+
+## Read a training result
+
+Use `manifest.json` for both engines. The `training` section has schema
+version 1. Older top-level fields remain available. For example, run the
+following from the repository root after the two examples.
+
+```python
+import json
+from pathlib import Path
+
+for name in ("bucketed", "jax-painn"):
+    run = Path("runs") / name
+    record = json.loads((run / "manifest.json").read_text())["training"]
+    print(name, record["status"], record["progress"], record["monitor"])
+    for key, path in record["artifacts"].items():
+        if path:
+            print(key, run / path)
+```
+
+| Field under `training` | What to check |
+|---|---|
+| `engine`, `status`, `resumable` | Engine, lifecycle status and availability of a restart point. A checkpoint can exist while a job is still running. |
+| `progress` | One-based epoch, consumed batches, real optimizer updates, native global step, eligible validation count and eligibility of the latest result. Historical counters can be unknown. |
+| `domains`, `units`, `metrics` | Domain weights, output units and current validation scalars. |
+| `monitor`, `early_stopping` | Ranking rule, current and best values, winning validation, and patience state. Physical monitors include units and valid component count. |
+| `reporting`, `artifacts` | Logger and metric settings plus paths to configuration, native log, available metrics, best and last checkpoints. Paths inside the run are relative. |
+
+Use [the same physical monitor](jax.md#choose-a-validation-monitor) to
+compare across domains. Historical `val_total_loss` retains each backend's
+objective reduction. The temporary `curator-tmptrain` command publishes a
+best model only. It cannot resume optimizer state.
 
 ## Compare the same weights
 
@@ -71,7 +104,7 @@ can still split the graph.
 | [Calibration and data formats](data-compatibility.md) | Use the explicit comparison command before upgrading a legacy model. Keep original artifacts. A scalar-PBC database cannot recover partial periodicity. Rebuild from the source trajectory. |
 | [Loader and sampler](data-cache.md) | To restore ordinary batches, remove `cache_dir`, `cache_topology`, `micro_padding`, bucket settings and atom/edge budgets. A capacity error requires a larger bucket. `max_neighbors` changes the graph. |
 | Training objectives | Losses count valid observations separately per target. Sample and domain weights affect the numerator. Missing components, dummy items and repeated DDP tail batches contribute no observations. A window with no labels makes no optimizer or EMA update. Save on optimizer boundaries for exact resume. |
-| Checkpoints | `model_path.mode=model` keeps learned calibration. `weights` initializes the configured target for transfer. `resume` restores Lightning state and requires a completed accumulation window. Run directories and automatic CPU exports refer to the current trainer's best checkpoint. |
+| Checkpoints | `model_path.mode=model` keeps learned calibration. `weights` initializes the configured target for transfer. `resume` restores Lightning state and requires a completed accumulation window. Evaluation and automatic CPU export prefer ranked weights. A resume directory selects the recorded last checkpoint. |
 | [JAX](jax.md) | Set `training_backend=torch` and load a matching Torch checkpoint to return to Lightning. JAX supports seven native representations, QEq, fine-tuning, distillation, stress, virial, multiple domains and local data parallelism. Exchange standard single-domain PaiNN weights with the conversion CLI. Resume on the original backend. |
 | [Batched neighbors](batched_neighbors.md) | Use `neighbor_list="Native"` for the reference. Test candidate limits, periodic geometry and the optional skin on the target workload before enabling reuse. |
 | [MTP and NEP](descriptor_training.md) | Select `model.representation.inference_backend=reference`. Explicit native requests reject unsupported combinations. NEP uses the Torch reference. The MTP CUDA path needs independent device validation. |

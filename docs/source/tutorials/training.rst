@@ -114,9 +114,37 @@ for more examples.
 Saving checkpoints and resuming training
 ----------------------------------------
 
-The default Lightning ``ModelCheckpoint`` callback keeps the checkpoint with
-the lowest ``val_total_loss`` in the run directory under
-``model_path/best_model_{epoch}_{step}_{val_total_loss:.2f}.ckpt``.
+The Torch and JAX engines share checkpoint ranking and early stopping.
+The default Lightning ``ModelCheckpoint`` keeps the lowest
+``val_total_loss`` in ``model_path/best_model_{epoch}_{step}_{val_total_loss:.2f}.ckpt``.
+It also saves ``model_path/last.ckpt`` for resuming.
+
+For a physical comparison across domains, set the same monitor on both
+backends. This example ranks checkpoints and schedules plateau reductions
+by force RMSE while using energy MAE per atom for early stopping.
+
+.. code-block:: yaml
+
+    monitor: val_forces_rmse_global
+    trainer:
+      callbacks:
+        early_stopping:
+          monitor: val_energy_mae_pa_global
+          patience: 50
+
+Physical metrics pool valid components in physical units. Sample weights,
+domain weights and padded entries do not affect them. The historical
+``val_total_loss`` retains each backend's loss aggregation. Read
+``training.monitor`` in ``manifest.json`` for the selection score.
+The default filename continues to display ``val_total_loss`` even when the
+ranking uses a different quantity.
+
+The preset updates ReduceLROnPlateau before saving at each eligible
+validation. Set ``task.scheduler_monitor`` to select its input independently.
+Patience counts completed validation checks. Sanity checks and validations
+inside an unfinished accumulation window do not select checkpoints or
+advance the preset patience counter. Custom Lightning callback policies
+keep their native behavior.
 
 To save a checkpoint every ten epochs and keep all of them, add this
 section to your training configuration.
@@ -129,18 +157,24 @@ section to your training configuration.
           save_top_k: -1
           every_n_epochs: 10
 
-A plain ``model_path`` string loads a model. To resume training with optimizer
-and scheduler state, set ``mode`` to ``resume`` and specify the actual checkpoint
-path in your YAML file. Keep the original model configuration and data
-split, and set ``trainer.max_epochs`` to the desired total number of epochs.
+A plain ``model_path`` string loads a model. To resume training, pass a
+run directory with a recorded last checkpoint or an explicit checkpoint
+file. Keep the data, split, sampling, model, objectives, optimizer and
+monitor settings. Set ``trainer.max_epochs`` to the desired total.
 
 .. code-block:: yaml
 
     model_path:
-      path: model_path/best_model_epoch=9_step=80_val_total_loss=0.25.ckpt
+      path: /absolute/path/to/previous-run
       mode: resume
     trainer:
       max_epochs: 20
+
+The run directory selects the last checkpoint for resuming and the ranked
+model for evaluation. Keep the earlier best checkpoint next to the restart
+file when moving a run. Check ``training.artifacts`` and ``training.resumable``
+in the manifest. A snapshot taken inside an unfinished accumulation window
+supports inference only. Use ``mode: weights`` to initialize a new optimizer.
 
 Energy scaling and checkpoint migration
 ---------------------------------------

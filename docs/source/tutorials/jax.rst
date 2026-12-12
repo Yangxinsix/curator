@@ -62,39 +62,69 @@ The output directory is ``runs/jax-painn`` under the checkout root.
      - Latest state for resuming, including optimizer moments, raw and EMA
        weights, learning rate schedule and batch position.
    * - ``checkpoints/best.npz``
-     - Best EMA validation checkpoint across completed epochs. Before the
-       first epoch finishes, this file can hold a provisional result.
+     - Best EMA validation checkpoint across completed epochs. The file
+       first appears after an eligible validation.
 
 Use Lightning logs and TorchMetrics
 -----------------------------------
 
-Both integrations are optional. This example logs one row per optimizer step
-and one row for validation. Early stopping and checkpoint ranking can use
-different metrics.
+Set ``training_backend: jax`` on a supported training configuration. The
+preset uses the same CSV logger and output metric definitions as Torch.
+Use this command to log every optimizer update and rank by force RMSE.
 
 .. code-block:: bash
 
    curator-train cfg=jax.yaml run_path=../../runs/jax-logged \
-       jax.lightning_logger=true trainer/logger=csv trainer.log_every_n_steps=1 \
-       jax.torchmetrics=true \
-       trainer.callbacks.early_stopping.monitor=val_energy_mae \
-       trainer.callbacks.model_checkpoint.monitor=val_forces_rmse
+       trainer.log_every_n_steps=1 monitor=val_forces_rmse_global
 
 In a fresh run, read ``logs/curator-train/version_0/metrics.csv`` under the run
 directory. Select rows with ``val_total_loss`` for validation. Step rows have
 ``train_total_loss_step``. Both can share the same step number.
 
-* ``jax.lightning_logger`` constructs one Lightning logger from
-  ``trainer.logger``. The standard JAX files remain available.
-* ``jax.torchmetrics`` evaluates configured scalar ``torchmetrics.regression``
-  metrics on CPU per validation domain, using valid physical components.
-  Results appear under each output's ``torchmetrics`` key in
-  ``metrics.json``. Native per-atom and per-species metrics stay available.
-* JAX handles the preset early stopping, best checkpoint, learning rate
-  monitor and EMA settings directly. The checkpoint layout remains
-  ``checkpoints/{best,last}.npz``. Use ``run_path`` to choose the directory.
-  Callback hooks requiring a Lightning Trainer or LightningModule are
-  unsupported. Keep monitored metrics unchanged on resume.
+* ``trainer.logger`` selects one Lightning logger. Set ``trainer.logger=false``
+  to disable it. Native logs and checkpoints remain available.
+* ``task.outputs.*.metrics`` selects scalar ``torchmetrics.regression``
+  metrics on CPU per validation domain. Results appear under each output's
+  ``torchmetrics`` key in ``metrics.json``. Native per-atom and per-species
+  metrics stay available. Older files can still use ``jax.lightning_logger=false``
+  or ``jax.torchmetrics=false`` to opt out independently.
+* The JAX engine runs JIT and Optax updates. It supports the preset early
+  stopping, top-one checkpoint, learning rate monitor and EMA settings.
+  It checks unsupported callback options before training. Hooks that need
+  a Lightning Trainer or LightningModule require the Torch backend.
+
+Choose a monitor across domains
+--------------------------------
+
+The top-level ``monitor`` sets the default for checkpoint ranking, early
+stopping and ReduceLROnPlateau. Set different values with
+``trainer.callbacks.model_checkpoint.monitor``,
+``trainer.callbacks.early_stopping.monitor`` or ``task.scheduler_monitor``.
+
+.. code-block:: yaml
+
+   training_backend: jax
+   monitor: val_forces_rmse_global
+   trainer:
+     callbacks:
+       early_stopping:
+         monitor: val_energy_mae_pa_global
+         patience: 50
+
+The multi-domain example uses ``val_forces_rmse_global``. It sums squared
+errors in physical units over valid Cartesian components across all domains,
+divides by the component count and takes the square root. Missing labels,
+padding and training weights do not enter the result. To restrict this
+calculation to the domain named ``target``, use
+``val_forces_rmse/domain/target``. The energy monitor above divides each
+structure's absolute error by its atom count before averaging.
+
+The historical default ``val_total_loss`` weights domain losses by structure
+count on Torch and pools the objectives by target on JAX. It can give
+different rankings. Check ``training.monitor`` in ``manifest.json`` for
+the rule, units, current denominator, score and winning validation.
+``training.progress`` separates batches, updates and eligible validations.
+``training.artifacts`` identifies log files and both checkpoint paths.
 
 Train on your own trajectory
 -----------------------------
@@ -334,8 +364,8 @@ three epochs. Check the final ``step`` in ``train.log``.
 A directory passed to ``jax.resume`` selects ``checkpoints/last.npz``.
 You can also pass the NPZ file explicitly. Keep ``best.npz`` beside it
 to preserve the previous best. Use the original input YAML and keep the
-data, split, seed, model, dtype, loss, optimizer and batching settings
-unchanged. A mismatch identifies the changed field.
+data, split, seed, model, dtype, loss, optimizer, monitored quantities and
+batch settings unchanged. A mismatch identifies the changed field.
 
 Both limits are cumulative. Set ``trainer.max_steps=-1`` to use the epoch
 limit alone. A stop inside an epoch records a validation with
@@ -345,9 +375,10 @@ and early stopping advance only on completed epochs.
 Evaluate saved weights
 ----------------------
 
-Always pass ``--training-backend jax`` to the evaluation CLI. A run
-directory selects ``checkpoints/best.npz``. An explicit path to
-``checkpoints/last.npz`` selects the latest weights. Both use EMA for
+Pass ``--training-backend jax`` to the evaluation CLI. A run directory
+selects the best checkpoint. A completed run with only a diagnostic
+validation uses ``checkpoints/last.npz``. Pass the explicit path to
+``checkpoints/last.npz`` for the latest weights. Both use EMA for
 inference. Evaluation reads **all frames** in the supplied file. It does
 not apply the training split automatically.
 

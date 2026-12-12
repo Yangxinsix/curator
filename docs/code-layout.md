@@ -29,6 +29,37 @@ Common fixtures stay in [test/conftest.py](../test/conftest.py). Run
 `python -m pytest -q test/backends/jax` for the optional backend or
 `python -m pytest -q test` for the whole checkout.
 
+## Training management
+
+The selected engine owns batches, autodiff, device communication, optimizer
+updates and checkpoint serialization. A completed validation is the point
+where both engines use the same code.
+
+1. [Torch reductions](../curator/train/reduction.py) and [JAX metrics](../curator/backends/jax/tasks/metrics.py)
+   accumulate physical error sums and valid counts. [core/validation.py](../curator/core/validation.py)
+   combines these by output, domain and species and identifies the units.
+2. [core/training.py](../curator/core/training.py) takes a `Validation` event
+   and returns the next `TrainingState` and a `Decision`. It has no training
+   framework imports. A validation sequence number prevents replaying a
+   decision. The epoch, consumed batches, optimizer updates and framework step
+   remain separate.
+3. [train/management.py](../curator/train/management.py) binds the standard
+   Lightning checkpoint and early stopping callbacks to these decisions.
+   [train/callbacks.py](../curator/train/callbacks.py) handles EMA and plateau
+   scheduling. [JAX engine](../curator/backends/jax/train/engine.py) uses the
+   same policy directly after validation. [JAX callbacks](../curator/backends/jax/train/callbacks.py)
+   validate supported settings and advance native learning rates. The
+   temporary Torch loop uses its existing validation hook for selection.
+4. [core/artifacts.py](../curator/core/artifacts.py) normalizes paths and reads
+   the versioned `manifest.json` training section. [Torch artifacts](../curator/commands/training_artifacts.py)
+   and the JAX engine write the record. [MCP](../curator_mcp/runners/train.py)
+   uses its status, best and last paths, with a fallback for legacy runs.
+
+Add a shared decision in `core/training.py` and exercise it with
+[policy tests](../test/train/test_training_policy.py). Add a cross-backend
+measurement to [the validation comparison](../test/backends/jax/test_cross_backend_validation.py).
+Numerical kernels and device state stay in each engine.
+
 ## JAX packages
 
 | Package under `curator.backends.jax` | Contents |
@@ -37,7 +68,7 @@ Common fixtures stay in [test/conftest.py](../test/conftest.py). Run
 | [data](../curator/backends/jax/data) | `sources` and `cache` read datasets and cached topology, `frames` and `labels` build host graphs, `datasets` creates training domains, `batching` packs static shapes. |
 | [models](../curator/backends/jax/models) | `factory` builds, loads and transfers models. Each representation has its own module alongside shared `equivariant` and `descriptors` functions. `finetune` handles freezing and LoRA. |
 | [tasks](../curator/backends/jax/tasks) | `observables` differentiates energy, `calibration` restores units, `objectives` handles masks and reductions, `metrics` reports physical errors, `torchmetrics` adds optional CPU metrics, `distill` supplies teachers. |
-| [train](../curator/backends/jax/train) | `engine` owns the loop, `pipeline` supplies batches, `step` and `updates` compute gradients, `optim` updates weights, `callbacks` advances validation state, `loggers` emits scalars. |
+| [train](../curator/backends/jax/train) | `engine` owns the loop, `pipeline` supplies batches, `step` and `updates` compute gradients, `optim` updates weights, `callbacks` validates settings and schedules the learning rate, `loggers` emits scalars. |
 
 For a new representation, add the implementation under `models/`, register
 its Curator selector in `registry.py`, then exercise initialization, gradients,
