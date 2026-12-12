@@ -218,7 +218,7 @@ def _disable_internal_neighborlists(model_obj) -> int:
     return disabled
 
 
-def _prepare_torchscript_model(model) -> None:
+def _prepare_torchscript_model(model, *, lammps: bool = False) -> None:
     readout = getattr(getattr(model, "representation", None), "readout", None)
     if hasattr(readout, "domain_modules"):
         domain_modules = list(readout.domain_modules.values())
@@ -231,6 +231,87 @@ def _prepare_torchscript_model(model) -> None:
                 domain_modules = list(module.domain_modules.values())
                 if len(domain_modules) == 1:
                     model.output_modules[i] = domain_modules[0]
+
+    _prepare_energy_outputs(model, lammps=lammps)
+
+
+def _prepare_energy_outputs(model, *, lammps: bool) -> None:
+    """Expose strain derivatives from the same edge gradient as the forces."""
+    from ..data import properties as p
+    from ..layer import GradientOutput, Strain
+    from ..model import NeuralNetworkPotential
+
+    if not isinstance(model, NeuralNetworkPotential):
+        if lammps:
+            raise ValueError("LAMMPS TorchScript requires a single Curator potential.")
+        return
+    gradients = [m for m in model.output_modules if isinstance(m, GradientOutput)]
+    gradient = gradients[0] if len(gradients) == 1 else None
+    if gradient is None or not gradient.grad_on_edge_diff or gradient.compute_edge_forces_only:
+        if lammps:
+            raise ValueError("LAMMPS TorchScript requires conservative edge gradients.")
+        return
+    if model.energy_derivative_scaling_version != 1:
+        if lammps:
+            raise ValueError("LAMMPS TorchScript requires energy derivative scaling version 1.")
+        log.warning("Legacy derivative scaling prevents automatic virial export.")
+        return
+
+    if lammps:
+        if any(hasattr(m, "domain_modules") for m in model.modules()):
+            raise ValueError("Select a single domain before exporting LAMMPS TorchScript.")
+        if p.energy not in model.model_outputs:
+            raise ValueError("LAMMPS TorchScript requires an energy output.")
+        # LAMMPS supplies image-corrected edge vectors, without a cell or positions.
+        # It computes pressure from the global virial with its own volume.
+        for i in reversed(range(len(model.input_modules))):
+            if isinstance(model.input_modules[i], Strain):
+                del model.input_modules[i]
+        gradient.model_outputs = [k for k in gradient.model_outputs if k != p.stress]
+        model.model_outputs = [k for k in model.model_outputs if k != p.stress]
+        if p.forces not in gradient.model_outputs:
+            gradient.model_outputs.append(p.forces)
+
+        # Descriptor models already write atomic_energy. AtomwiseNN can omit
+        # the local values unless requested before calibration and reduction.
+        readout = getattr(model.representation, "readout", None)
+        if hasattr(readout, "per_atom_flags"):
+            for i, key in enumerate(readout.model_outputs):
+                if key == p.energy:
+                    if readout.aggregation_modes[i] != "sum":
+                        raise ValueError("LAMMPS atomic energies must sum to the total energy.")
+                    readout.per_atom_flags[i] = True
+                    readout.per_atom_keys[i] = p.atomic_energy
+        if p.atomic_energy not in model.model_outputs:
+            model.model_outputs.append(p.atomic_energy)
+    elif (
+        p.energy not in model.model_outputs or p.forces not in model.model_outputs
+        or p.forces not in gradient.model_outputs or p.virial in model.model_outputs
+    ):
+        return
+
+    if p.virial not in gradient.model_outputs:
+        gradient.model_outputs.append(p.virial)
+    # Rebind the energy scale *after* selecting derivatives, including for
+    # checkpoints with the rescale module before the gradient module.
+    model.collect_outputs()
+
+
+def _compile_torchscript(model, uncertainty_spec, *, lammps: bool):
+    from e3nn.util.jit import script
+
+    from ..simulate.uncertainty._deploy import prepare_deploy_uncertainty
+
+    _prepare_torchscript_model(model, lammps=lammps)
+    prepare_deploy_uncertainty(model, uncertainty_spec, lammps_mliap=False)
+    return script(model.eval())
+
+
+def prepare_lammps_torchscript(model, *, uncertainty_spec=None):
+    """Prepare an eager model in place for a LAMMPS package and its graph probe."""
+    _disable_internal_neighborlists(model)
+    scripted = _compile_torchscript(model, uncertainty_spec, lammps=True)
+    return scripted, list(model.model_outputs)
 
 
 def deploy_cli() -> None:
@@ -286,7 +367,6 @@ def deploy(
     ensure_resolvers()
     ensure_torch_safe_globals()
     import torch
-    from e3nn.util.jit import script
 
     from ..config_utils import normalize_config_sequences, read_user_config
     from ..layer.utils import find_layer_by_name_recursive
@@ -358,15 +438,13 @@ def deploy(
             return model
         return None
 
-    _prepare_torchscript_model(model)
     if disabled_neighborlist_modules:
         log.info(
             "Disabled internal PairwiseDistance neighbor-list construction in %d module(s) before deploy.",
             disabled_neighborlist_modules,
         )
 
-    prepare_deploy_uncertainty(model, uncertainty_spec, lammps_mliap=False)
-    model_compiled = script(model)
+    model_compiled = _compile_torchscript(model, uncertainty_spec, lammps=False)
     metadata = {"cutoff": str(find_layer_by_name_recursive(model_compiled, "cutoff")).encode("ascii")}
     model_compiled.save(target_path, _extra_files=metadata)
     log.debug(f"Deploying compiled model at <{target_path}> from <{model_path}>")
