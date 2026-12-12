@@ -289,3 +289,21 @@ def test_combined_cycle_domains_sum_objectives_and_keep_validation_sizes():
     assert metrics["train_total_loss"].item() == pytest.approx(245.025 + 400 + 2 * 3 * (4/3)**2)
     expected = (metrics["val_total_loss/dataloader_idx_0"] + 2 * metrics["val_total_loss/dataloader_idx_1"]) / 3
     torch.testing.assert_close(metrics["val_total_loss"], expected)
+
+
+def test_partial_accumulation_snapshot_is_inference_only():
+    from types import SimpleNamespace
+    from omegaconf import OmegaConf
+    from curator.model.lit_module import LitNNP
+
+    task = LitNNP(model(), outputs(), torch.optim.Adam)
+    task.save_configuration(OmegaConf.create({"model": {}, "data": {}}))
+    task.trainer = SimpleNamespace(accumulate_grad_batches=2, is_last_batch=False,
+                                   state=SimpleNamespace(fn="fit"))
+    task.training_step(collate_atoms_data(samples()[:1]), 0)
+    state = {}
+    task.on_save_checkpoint(state)
+    assert state["pending_microbatches"] == 1
+    assert "model" in state
+    with pytest.raises(ValueError, match="optimizer-step boundary"):
+        task.on_load_checkpoint(state)
