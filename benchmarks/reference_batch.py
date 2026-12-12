@@ -12,6 +12,9 @@ from curator.native import neighbor_pairs
 
 
 def make_reference(trajectory, split, checkpoint, output):
+    split_path = output / "split.json"
+    if split_path.exists() and json.loads(split_path.read_text()) != split:
+        raise ValueError(f"Output directory already contains a different split at {split_path}")
     ids = split["train"] + split["validation"]
     with Trajectory(trajectory) as source:
         frames = [source[i] for i in ids]
@@ -57,6 +60,8 @@ def make_reference(trajectory, split, checkpoint, output):
         "calibration": {k: v.tolist() for k,v in state.items() if k.startswith("output_modules.")},
         "energy_derivative_scaling_version": saved["model"].energy_derivative_scaling_version,
     }
+    if not split_path.exists():
+        split_path.write_text(json.dumps(split, indent=2) + "\n")
     (output / "reference.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
