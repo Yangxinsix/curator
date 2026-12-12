@@ -58,6 +58,18 @@ size_t tensor_bytes(const torch::Tensor &tensor)
   return tensor.defined() ? tensor.numel() * tensor.element_size() : 0;
 }
 
+struct CalibratedEnergy {
+  const float *values;
+  const int64_t *types;
+  const float *shifts;
+  float scale;
+
+  KOKKOS_INLINE_FUNCTION float operator()(int i) const
+  {
+    return scale * values[i] + shifts[types[i]];
+  }
+};
+
 // CDESC has already checked shape, bounds, dtype and digest on the host.
 torch::Tensor model_tensor(const curator::cdesc::Fields &fields, uint32_t id,
                            const torch::Device &device)
@@ -771,7 +783,18 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
         }
       });
 
-  const auto reduce_global_virial = KOKKOS_LAMBDA(const int edge, EV_FLOAT &sum) {
+  const CalibratedEnergy energy{
+      (eflag_global || eflag_atom) ? atomic_energy.data_ptr<float>() : nullptr,
+      d_atom_types_.data(), d_species_shift_.data(), energy_scale_};
+  // Share one host result for energy and virial without narrowing the double
+  // energy accumulator in single-precision LAMMPS builds.
+  const bool fuse_energy = eflag_global && vflag_global && std::is_same_v<E_FLOAT, double>;
+  const int energy_count = fuse_energy ? nlocal : 0;
+  const int edge_count = num_edges_;
+  const auto reduce_ev = KOKKOS_LAMBDA(const int edge, EV_FLOAT &sum) {
+    // Index owned atoms and edges independently, including isolated atoms.
+    if (edge < energy_count) sum.evdwl += energy(edge);
+    if (edge >= edge_count) return;
     const double gx = gradient(edge, 0) * force_scale;
     const double gy = gradient(edge, 1) * force_scale;
     const double gz = gradient(edge, 2) * force_scale;
@@ -786,36 +809,26 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
     sum.v[5] -= dy * gz;
   };
   if (vflag_global) {
-    EV_FLOAT edge_virial;
+    EV_FLOAT ev;
     Kokkos::parallel_reduce(
-        "curator_desc:global_virial",
-        Kokkos::RangePolicy<DeviceType>(exec, 0, num_edges_),
-        reduce_global_virial, edge_virial);
-    for (int k = 0; k < 6; ++k) virial[k] += edge_virial.v[k];
+        fuse_energy ? "curator_desc:global_energy_virial" : "curator_desc:global_virial",
+        Kokkos::RangePolicy<DeviceType>(exec, 0, std::max(edge_count, energy_count)),
+        reduce_ev, ev);
+    if (fuse_energy) eng_vdwl += ev.evdwl;
+    for (int k = 0; k < 6; ++k) virial[k] += ev.v[k];
   } else if (benchmark_device_virial_) {
     Kokkos::parallel_reduce(
         "curator_desc:benchmark_device_virial",
-        Kokkos::RangePolicy<DeviceType>(exec, 0, num_edges_), reduce_global_virial,
+        Kokkos::RangePolicy<DeviceType>(exec, 0, num_edges_), reduce_ev,
         d_benchmark_virial_);
   }
 
-  if (eflag_global || eflag_atom) {
-    using UnmanagedEnergy =
-        Kokkos::View<float *, DeviceType, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    UnmanagedEnergy energy(atomic_energy.data_ptr<float>(), nlocal);
-    auto atom_types_view = d_atom_types_;
-    auto shifts = d_species_shift_;
-    const float scale = energy_scale_;
-    if (eflag_global) {
-      double local_energy = 0.0;
-      Kokkos::parallel_reduce(
-          "curator_desc:global_energy", Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
-          KOKKOS_LAMBDA(const int i, double &sum) {
-            sum += scale * energy(i) + shifts(atom_types_view(i));
-          },
-          local_energy);
-      eng_vdwl += local_energy;
-    }
+  if (eflag_global && !fuse_energy) {
+    double local_energy = 0.0;
+    Kokkos::parallel_reduce(
+        "curator_desc:global_energy", Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
+        KOKKOS_LAMBDA(const int i, double &sum) { sum += energy(i); }, local_energy);
+    eng_vdwl += local_energy;
   }
   if (eflag_atom) {
     if (k_eatom_.extent(0) < static_cast<size_t>(maxeatom)) {
@@ -824,17 +837,9 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
     }
     auto d_eatom = k_eatom_.template view<DeviceType>();
     Kokkos::deep_copy(exec, d_eatom, 0.0);
-    using UnmanagedEnergy = Kokkos::View<float *, DeviceType,
-                                         Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    UnmanagedEnergy energy(atomic_energy.data_ptr<float>(), nlocal);
-    auto atom_types_view = d_atom_types_;
-    auto shifts = d_species_shift_;
-    const float scale = energy_scale_;
     Kokkos::parallel_for(
         "curator_desc:atomic_energy", Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
-        KOKKOS_LAMBDA(const int i) {
-          d_eatom(i) = scale * energy(i) + shifts(atom_types_view(i));
-        });
+        KOKKOS_LAMBDA(const int i) { d_eatom(i) = energy(i); });
     k_eatom_.template modify<DeviceType>();
     k_eatom_.template sync<LMPHostType>();
   }
