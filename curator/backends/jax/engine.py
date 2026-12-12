@@ -1,9 +1,9 @@
 """Deterministic single-device PaiNN training, restart and independent evaluation."""
 
 import json
+import logging
 import math
 import shutil
-import subprocess
 from dataclasses import asdict
 from pathlib import Path
 
@@ -18,22 +18,12 @@ except ImportError:  # older JAX
     from jax.experimental import enable_x64
 
 from curator.core.index import file_fingerprint
-from curator.core.artifacts import ensure_dir, to_jsonable, write_json
+from curator.core.artifacts import ensure_dir, git_revision, to_jsonable, write_json
 from . import checkpoint
 from .data import capacities, collate, plan, read_frames, statistics
 from .metrics import evaluator, measure
 from .painn import PaiNN
 from .step import Calibration, make_step, optimizer, reduce_loss
-
-
-def _revision():
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent,
-            stderr=subprocess.DEVNULL, text=True,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
 
 
 def _settings(cfg):
@@ -44,12 +34,13 @@ def _settings(cfg):
         callbacks = callbacks.values()
     callbacks = {c["_target_"].split(".")[-1]: c for c in callbacks if c}
     ema = callbacks.get("ExponentialMovingAverage", {})
+    decay = ema.get("decay", 0.995 if "callbacks" not in trainer else 0.)
     stop = callbacks.get("EarlyStopping", {})
     scheduler = task.get("scheduler") or {}
     return {
         "optimizer": dict(betas=opt.get("betas", [0.9, 0.999]), eps=opt.get("eps", 1e-8),
                           weight_decay=opt.get("weight_decay", 0.)),
-        "step": dict(clip=trainer.get("gradient_clip_val", 10.), decay=ema.get("decay", .995),
+        "step": dict(clip=trainer.get("gradient_clip_val", 10.), decay=decay,
                      use_num_updates=ema.get("use_num_updates", True)),
         "lr": opt.get("lr", 5e-4),
         "patience": stop.get("patience", task.get("patience", 200)),
@@ -64,8 +55,8 @@ def _settings(cfg):
 def _schedule(progress, settings, value):
     """Advance validation-based callbacks only at completed epoch boundaries."""
     best = progress["best"]
-    if best is None or value < best - settings["min_delta"]:
-        progress["bad_epochs"] = 0
+    if progress["stop_best"] is None or value < progress["stop_best"] - settings["min_delta"]:
+        progress.update(bad_epochs=0, stop_best=value)
     else:
         progress["bad_epochs"] += 1
     if best is None or value < best:
@@ -80,6 +71,16 @@ def _schedule(progress, settings, value):
                 progress["lr"] = new_lr
             progress["lr_bad_epochs"] = 0
     return best is None or value < best
+
+
+def _count_usage(usage, batch):
+    """Track actual occupancy of every static training shape across restarts."""
+    masks = [batch[key] for key in ("graph_mask", "node_mask", "edge_mask")]
+    key = "x".join(str(len(mask)) for mask in masks)
+    counts = usage.setdefault(key, dict(steps=0, graphs=0, atoms=0, edges=0))
+    counts["steps"] += 1
+    for name, mask in zip(("graphs", "atoms", "edges"), masks):
+        counts[name] += int(mask.sum())
 
 
 def train(cfg):
@@ -127,12 +128,13 @@ def _train(cfg):
     )
     progress = dict(
         epoch=0, batch=0, step=0, lr=settings["lr"], best=None, bad_epochs=0,
-        lr_best=None, lr_bad_epochs=0, train_totals={},
+        lr_best=None, lr_bad_epochs=0, stop_best=None, train_totals={}, bucket_usage={},
     )
     root = ensure_dir(cfg.get("run_path", "."))
     directory = ensure_dir(root / "checkpoints")
     best, last = directory / "best.npz", directory / "last.npz"
     resume = options.get("resume")
+    prior = None
     if resume:
         path = checkpoint.resolve(resume, name="last")
         saved = checkpoint.metadata(path)
@@ -142,16 +144,12 @@ def _train(cfg):
         params, ema, state = checkpoint.restore(path, model, dtype, tx)
         progress = saved["progress"]
         prior = path.with_name("best.npz")
-        if progress["best"] is not None and prior.resolve() != best.resolve():
-            if not prior.exists():
-                raise ValueError("Resume requires the previous best.npz alongside last.npz")
-            shutil.copyfile(prior, best)
     else:
         params = model.initialize(seed, dtype)
         ema, state = params, tx.init(params)
 
     info = dict(
-        **identity, progress=progress, statistics=stats, backend="jax", commit=_revision(),
+        **identity, progress=progress, statistics=stats, backend="jax", commit=git_revision(),
         units={"energy": "eV", "forces": "eV/angstrom"}, jax_version=jax.__version__,
         optax_version=optax.__version__, device=str(jax.config.jax_default_device), fallback=None,
         best_model_path=str(best), last_model_path=str(last),
@@ -160,6 +158,13 @@ def _train(cfg):
     max_steps = trainer.get("max_steps", -1)
     if progress["epoch"] >= max_epochs or 0 <= max_steps <= progress["step"]:
         raise ValueError("Increase trainer.max_epochs or trainer.max_steps to run additional steps")
+    if prior is not None and progress["best"] is not None:
+        if not prior.is_file():
+            # The last checkpoint is sufficient to restore the full training state.
+            info["fallback"] = "Prior best.npz unavailable. Selecting best among resumed epochs."
+            progress["best"] = None
+        elif prior.resolve() != best.resolve():
+            shutil.copyfile(prior, best)
     OmegaConf.save(OmegaConf.create(cfg), root / "config.yaml")
     write_json(root / "split.json", splits)
     with (root / "train.log").open("a" if resume else "w", encoding="utf-8") as log:
@@ -173,6 +178,7 @@ def _train(cfg):
                            for key, w in zip(("energy", "forces"), weights)):
                     continue
                 batch = collate(selected, buckets, dtype)
+                _count_usage(progress["bucket_usage"], batch)
                 params, ema, state, loss, parts = step(
                     params, ema, state, batch, progress["lr"], progress["step"]
                 )
@@ -194,6 +200,10 @@ def _train(cfg):
                        val_total_loss=metrics["total_loss"], energy_count=totals["energy_count"],
                        forces_count=totals["forces_count"])
             print(json.dumps(row), file=log, flush=True)
+            logging.getLogger(__name__).info(
+                "JAX step %d, training loss %.6g, validation loss %.6g",
+                row["step"], row["train_total_loss"], row["val_total_loss"],
+            )
             is_best = progress["best"] is None
             if complete:
                 progress.update(epoch=progress["epoch"] + 1, batch=0, train_totals={})
