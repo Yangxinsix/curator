@@ -1,42 +1,99 @@
 # Local descriptor training
 
-Choose `model/representation=mtp` or `model/representation=nep` with the Torch training command. Both presets infer species and the mean number of neighbors from training data. The default device-independent implementation is `model.representation.inference_backend=reference`. This setting affects training and inference. It leaves the state dictionary unchanged.
-
-Run from `example/train` with the package installed.
+Run either Torch preset from `example/train` with Curator installed. The example
+uses one CPU epoch and two graphs per batch. Both presets infer species and
+mean neighbor count from the training data.
 
 ```sh
 curator-train cfg=config.yaml model/representation=mtp data.split_file=../../benchmarks/lifepo4_split.json run_path=../../runs/mtp
 curator-train cfg=config.yaml model/representation=nep data.split_file=../../benchmarks/lifepo4_split.json run_path=../../runs/nep
 ```
 
-The two models use a single energy readout. MTP has a linear, species-dependent readout of scalar contractions with rank at most two and correlation order at most three. NEP uses radial and angular Chebyshev descriptors with a shared or species-specific nonlinear network. Their `node_feat` values contain MTP invariants and NEP hidden activations, respectively.
+| Representation | Atomic energy and `node_feat` | Native CUDA limits |
+|---|---|---|
+| [MTP](../curator/model/mtp.py) | Group neighbors by species, form Cartesian moments of rank 0–2 and contract up to three moments into scalars. A species-specific linear readout maps these features to energy. | Bessel basis, 1–32 radial channels per element, cosine or polynomial cutoff. Torch reference also supports sine and Gaussian bases. |
+| [NEP](../curator/model/nep.py) | Learned pair coefficients weight Chebyshev expansions. Combine radial terms with angular density invariants, optionally `q_222` and `q_1111`. A shared or typewise network exposes its single tanh hidden layer as features. | `l_max` 1–4 (≥ 2 for `q_222`), both `basis_size_*` values 0–15, up to 128 hidden neurons. Neighbor normalization and `q_222` coefficients must be fixed. The descriptor must fit device shared memory. |
 
-## Support and fallback
+## Select an implementation
 
-| Path | Inputs | Derivatives and deployment |
-| --- | --- | --- |
-| MTP reference | Torch floating-point tensors, Bessel, sine or Gaussian radial basis | Autograd, energy and force learning, TorchScript |
-| MTP native | CUDA FP32, Bessel, 1 to 32 radial channels per element, cosine or polynomial cutoff, int64 topology | Analytic energy and mixed force, virial and feature losses. Differentiable backward requests replay the Torch formula. TorchScript exports the reference implementation. |
-| NEP reference | Torch floating-point tensors and integer species | Autograd, energy and force learning, TorchScript. The legacy CUDA variant is excluded pending a verified mixed backward. |
+`model.representation.inference_backend` controls **both training and inference**
+in eager Torch. Keep the checkpoint with its representation and configuration.
+Changing only the backend preserves the state dictionary.
 
-The native MTP extension builds lazily with the PyTorch extension loader, a compatible CUDA compiler and Ninja. `auto` logs why the reference is selected if a device, dtype, basis or compiler is unsupported. `native` fails explicitly when unavailable. Execution errors propagate. NEP warns on `auto` and rejects `native`. Set `reference` to disable extension loading. Use a shared global energy scale with precomputed derivatives. Per-species energy scales require reference evaluation and calibration before differentiation.
+| Setting | Behavior |
+|---|---|
+| `reference` (default) | Torch operations and autograd on CPU or GPU. Skips CUDA extension loading. TorchScript always exports this path. |
+| `native` | Requires CUDA FP32 parameters and geometry, int64 atom types and indices, and the limits above. Fails explicitly if unavailable. |
+| `auto` | Tries native execution. Reports unsupported configurations or extension load failures and uses the reference. Kernel errors propagate. |
 
-MTP and NEP were extracted from `4d7e364`. The CUDA MTP training derivative and host probe are new. The interface takes directed center-neighbor indices of shape `[E, 2]`, Cartesian edge differences `[E, 3]` in Å, atom types or atomic numbers `[N]`, counts `[G]`, and a graph index per atom for batches. A supplied center CSR pointer is checked before reuse. Unsorted input gradients return in the caller’s order. ML-IAP uses local centers and species for all local and ghost neighbors. Output energies refer to local centers only. Padded nodes, edges and their feature rows contribute zero.
+On a suitable CUDA host append `device=cuda trainer.accelerator=gpu model.representation.inference_backend=native`.
+The [loader](../curator/native/extension.py) needs a compatible CUDA compiler
+and Ninja. It caches builds and failures per process and ABI version.
+[The JAX backend](jax.md) uses pure JAX for `reference` and `auto` and rejects `native`.
 
-The force-loss direction on a directed edge is the upstream force gradient on its center minus the one on its neighbor, plus any upstream edge-gradient term. The CUDA evaluator propagates one directional derivative through moments and their scalar contractions. It accumulates energy and force terms by species into the coefficient gradients. The atomic bias depends only on the energy term. Geometry derivatives retain the edge Hessian-vector product when required. A pure energy call with no geometry gradients skips the force kernel and adjoint allocations.
+## Follow an edge through training
 
-## Reproduce the checks
+1. Each row of `_edge_index` (shape `[E, 2]`) gives a directed pair `(i, j)`.
+   Its vector `r = positions[j] - positions[i] + shift @ cell` is in Å. Native adapters
+   [group rows by center](../curator/model/descriptor/native.py), validate any
+   supplied CSR pointer and restore gradients to input order. Ghost neighbors
+   supply species. Only local centers contribute to the graph energy.
+   [Masks](../curator/model/descriptor/outputs.py) exclude padded edges and zero dummy atomic energies and features.
+2. The native forward pass supplies `g = dE/dr` when geometry derivatives are
+   needed. Energy-only models can skip the force calculation.
+   [GradientOutput](../curator/layer/_grad_output.py) uses the convention
+   `F[i] += g`, `F[j] -= g`, `virial -= outer(r, g)` and `stress = -virial / volume`
+   for positive volumes. Apply a shared energy scale once. Species shifts are
+   allowed. For species-specific scales use reference calibration before differentiation.
+3. For a loss `L`, the direction on each edge is `dL/dF[i] - dL/dF[j] + dL/dg`.
+   The last term accounts for direct dependence on `g`, including virial and
+   stress losses. [Dual numbers](../curator/native/dual.h) carry the direction
+   through MTP moments or NEP densities and readout.
+   The backward pass uses this direction to contract the mixed energy
+   derivative with respect to parameters and geometry. It can also compute
+   a geometry Hessian-vector product without forming a dense Hessian.
+   Energy and feature gradients enter separately. A force-only loss leaves
+   additive offsets unused.
+4. When the backward pass itself must be differentiable (`create_graph=True`),
+   [MTP](../curator/model/mtp_backend.py) and [NEP](../curator/model/nep_backend.py)
+   replay their Torch formulas with the original inputs, even in `native` mode.
 
-Run from the repository root. The host test builds `test/model/mtp_math_probe.cpp` with an ordinary C++17 compiler and checks the same `mtp_math.h` used by the CUDA kernels. It covers both cutoffs, ghost neighbors, shuffled edges, force-only updates, joint gradients and higher-order fallback. Device execution still needs the optional CUDA tests. Run those on an idle CUDA test host with `CURATOR_TEST_CUDA=1` after checking its resource limits.
+## Check correctness and measure training
+
+From the repository root, run the tests and CPU benchmarks separately. C++17
+host probes exercise the same per-center headers as CUDA. To check device
+execution, opt in with `CURATOR_TEST_CUDA=1` on an idle, resource-limited GPU host.
 
 ```sh
-python -m pytest -q test/model/test_mtp*.py test/model/test_nep.py test/model/test_descriptor_padding.py test/mliap/test_descriptor_mliap.py test/model/test_native_precomputed_scaling.py
+python -m pytest -q test/model/test_mtp*.py test/model/test_nep*.py test/model/test_descriptor_padding.py test/model/test_native_precomputed_scaling.py test/model/test_descriptor_runtime.py test/mliap/test_descriptor_mliap.py
 python -m benchmarks.descriptor_training mtp --output mtp-streamed.json
 python -m benchmarks.descriptor_training mtp --fixed --output mtp-fixed.json
 python -m benchmarks.descriptor_training nep --output nep-streamed.json
 python -m benchmarks.descriptor_training nep --fixed --output nep-fixed.json
 ```
 
-The CPU benchmark uses the 16/4 LiFePO₄ split with complete labels, two graphs per batch, cutoff 5 Å and one Torch thread. Both modes use the same fixed validation batches. The streamed training mode reads, builds and collates every step. The fixed mode reuses the training batches. Measurements start after one warmup epoch, which also updates weights. The benchmark fixes AdamW at 0.0005 with zero weight decay, clips global gradients to 10, and uses normalized energy-per-atom MSE plus 100 times force-component MSE. Validation errors are restored to physical units. The JSON records stage medians, step P95, epoch throughput, parameter change, data hash and validation history. Use separate invocations to isolate startup costs. Comparisons measure this small CPU workload and do not establish a GPU speedup.
+The [CPU benchmark](../benchmarks/descriptor_training.py) uses a 16/4 LiFePO₄
+split, two graphs per batch, a 5 Å cutoff and one Torch thread. Streamed mode
+reads and builds graphs each step. `--fixed` reuses training batches. Both reuse
+validation batches. The warmup epoch updates weights. AdamW uses learning rate
+0.0005, zero weight decay and gradient clipping at 10. The loss combines
+normalized energy-per-atom MSE with 100 times force-component MSE. JSON includes
+stage medians, step P95, throughput, parameter change, data hash and validation
+errors in physical units.
 
-To back out, choose the original representation preset and train with its matching checkpoint. Keep MTP and NEP checkpoints with their own configuration. The two descriptor models do not share weights.
+## Replay CUDA inference
+
+Use a trusted FP32 `NeuralNetworkPotential` and fixed-cell ASE frames, or an
+atomic LAMMPS `.data` file in metal units with `--specorder` in type-ID order.
+
+```sh
+python -m scripts.benchmarks.descriptor_runtime model.pth frames.traj --frames 4 --warmup 10 --steps 100 --output replay.json
+```
+
+[Replay](../scripts/benchmarks/descriptor_runtime.py) compares the [LAMMPS CDESC](../interface/README.md)
+edge kernels with Torch reference serially on one GPU. It updates geometry
+on a fixed neighbor list, compacts active edges for nonzero skin, applies FP32
+calibration and reduces in FP64. `ef` computes energy and forces, `virial` adds
+the device virial, and `pressure` reads configurational pressure every step.
+CUDA event medians and P95 include launch gaps. The run excludes neighbor rebuilds, integration
+and MPI. See the [code map](code-layout.md#how-to-trace-an-operator) for implementation paths.

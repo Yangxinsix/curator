@@ -13,7 +13,7 @@ resolved configuration before importing the numerical runtime.
 |---|---|---|
 | Commands and defaults | [commands](../curator/commands), [configs](../curator/configs) | Add a CLI option or a Hydra preset. Keep reusable numerical work out of command handlers. |
 | Shared data rules | [core](../curator/core) | Split IDs, job partitions, batch capacities, index and topology caches, statistics, artifact serialization. Keep these importable without Torch, Lightning or JAX. |
-| Native kernels | [native](../curator/native) | CPU neighbors and MTP C++/CUDA kernels. Python wrappers select the implementation. |
+| Native kernels | [native](../curator/native) | CPU neighbor search, MTP and NEP CUDA kernels, optional PaiNN message fusion. |
 | Torch input pipeline | [data](../curator/data) | Database access, readers, graph transforms, collation, sampling, padding and data modules. |
 | Torch model layers | [layer](../curator/layer) | Geometry and readouts at package level, message passing in `interaction/`, electrostatics and repulsion in `physics/`, features in `feature/` and backend-specific layers in `wrappers/`. |
 | Torch potentials | [model](../curator/model) | Representations, domain mapping in `multi_domain.py`, checkpoint upgrades and historical class names in `compat.py`. |
@@ -28,6 +28,34 @@ Tests follow their subsystem under `test/{commands,data,model,train,backends/jax
 Common fixtures stay in [test/conftest.py](../test/conftest.py). Run
 `python -m pytest -q test/backends/jax` for the optional backend or
 `python -m pytest -q test` for the whole checkout.
+
+## How to trace an operator
+
+`training_backend` selects Torch (default) or [JAX](jax.md). Neighbor search
+chooses integer pairs and periodic images. The model recomputes the Cartesian
+vector `positions[j] - positions[i] + shift @ cell` for each center `i` and
+neighbor `j`. Gradients flow through geometry with the topology held fixed.
+
+| Operation | Start here | Implementation and boundary |
+|---|---|---|
+| CPU topology | [native_edges](../curator/core/topology.py) | `curator.native.neighbor_pairs` calls [neighbors](../curator/native/neighbors/neighbors.cpp) through the installed `_neighbors` extension. Expand half pairs to directed edges, negate reverse shifts and sort by center. |
+| MTP | [Torch formula](../curator/model/mtp.py) → [adapter](../curator/model/mtp_backend.py) → [CUDA](../curator/native/mtp) | [Basis enumeration](../curator/core/mtp_basis.py) defines contractions of Cartesian moments. Torch and JAX share the enumeration. |
+| NEP | [Torch formula](../curator/model/nep.py) → [adapter](../curator/model/nep_backend.py) → [CUDA](../curator/native/nep) | Pair-dependent radial expansions and spherical harmonic densities feed an atomic network. |
+| PaiNN message sum | [interaction](../curator/layer/interaction/painn_message.py) → [eligibility](../curator/native/painn) → [Triton](../curator/native/painn/_triton.py) | `CURATOR_PAINN_FUSED=1` opts into eager inference on eligible CUDA FP32 inputs (compute capability ≥ 8, 1–256 features). Triton handles the sum and first derivatives. Higher derivatives use a Torch pullback. Training, scripting and unsupported inputs use Torch. |
+| JAX geometry and pooling | [geometry](../curator/backends/jax/ops/geometry.py) → [reductions](../curator/backends/jax/ops/reductions.py) | `edge_vectors` uses the current cell under strain. `edge_directions` masks padding before computing norms. Models mask messages and atomic outputs before `sum_per_graph`. `energy_and_forces` differentiates summed energies with respect to positions. [Observables](../curator/backends/jax/tasks/observables.py) also differentiate strain. |
+
+For MTP and NEP, read the adapter for backend selection, [row grouping](../curator/model/descriptor/native.py)
+and autograd. The [extension loader](../curator/native/extension.py) builds
+each model's `.cpp` bindings and `_cuda.cu` launches on demand. The `_math.h`
+headers hold per-center formulas that also run in C++ host tests. Both use
+[dual.h](../curator/native/dual.h) for directional derivatives.
+
+Trace `evaluate` for [training and its gradient conventions](descriptor_training.md).
+Trace `evaluate_edges` for atomic energies and edge gradients in the CUDA
+benchmark. The [CDESC exporter](../curator/model/descriptor/cdesc.py) packages
+weights and calibration for [LAMMPS](../interface/README.md), which calls the
+`_cuda.h` interfaces directly and accumulates forces. The separate
+[ML-IAP bridge](../curator/simulate/lammps_mliap_interface.py) calls Python models.
 
 ## Training management
 
@@ -66,6 +94,7 @@ Numerical kernels and device state stay in each engine.
 |---|---|
 | [Top level](../curator/backends/jax) | `runner.py` validates and dispatches, `registry.py` maps representation selectors, `checkpoint.py` saves and restores NPZ state, `interop.py` handles PaiNN conversion. |
 | [data](../curator/backends/jax/data) | `sources` and `cache` read datasets and cached topology, `frames` and `labels` build host graphs, `datasets` creates training domains, `batching` packs static shapes. |
+| [ops](../curator/backends/jax/ops) | Differentiable edge geometry, graph reductions and force evaluation shared by representations. |
 | [models](../curator/backends/jax/models) | `factory` builds, loads and transfers models. Each representation has its own module alongside shared `equivariant` and `descriptors` functions. `finetune` handles freezing and LoRA. |
 | [tasks](../curator/backends/jax/tasks) | `observables` differentiates energy, `calibration` restores units, `objectives` handles masks and reductions, `metrics` reports physical errors, `torchmetrics` adds optional CPU metrics, `distill` supplies teachers. |
 | [train](../curator/backends/jax/train) | `engine` owns the loop, `pipeline` supplies batches, `step` and `updates` compute gradients, `optim` updates weights, `callbacks` validates settings and schedules the learning rate, `loggers` emits scalars. |
