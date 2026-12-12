@@ -28,3 +28,14 @@ from .filter import (
     ForceFilter,
     UncertaintyFilter,
 )
+from .residual import ProjectionResidual, evaluate_subset, evaluate_feature_subset
+from .adaptive import select_until, evaluate_budget_grid
+from .direct import DirectSelector
+from .streams import (
+    iter_lcmd,
+    iter_maxdist,
+    iter_maxdet,
+    iter_rpcholesky,
+    iter_rbrp,
+    iter_random,
+)
