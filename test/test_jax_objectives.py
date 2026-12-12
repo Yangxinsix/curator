@@ -72,6 +72,14 @@ def test_configuration():
         obj.from_config({"task": {"loss_weights": {"energy": float("nan")}}})
     with pytest.raises(ValueError, match="Unsupported"):
         obj.from_config({"task": {"outputs": ["bad"]}})
+    with pytest.raises(ValueError, match="node property"):
+        obj.Target("stress", per_species_metrics=True)
+    with pytest.raises(ValueError, match="graph property"):
+        obj.Target("forces", per_atom_metrics=True)
+    samples, _ = obj.from_config({"task": {"outputs": [
+        "energy_hessian_sampled", "energy_hessian_sampled_distill",
+    ]}})
+    assert [t.label for t in samples] == ["energy_hessian", "teacher_energy_hessian"]
 
 
 def test_hydra_metrics_do_not_change_loss_or_legacy_defaults():

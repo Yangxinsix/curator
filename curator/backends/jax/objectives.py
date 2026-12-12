@@ -28,7 +28,13 @@ class Target:
 
     def __post_init__(self):
         object.__setattr__(self, "prediction", self.prediction or self.name)
-        object.__setattr__(self, "label", self.label or self.prediction)
+        label = self.label or self.prediction
+        if self.prediction == "energy_hessian_sampled" and label in (
+            "energy_hessian_sampled", "teacher_energy_hessian_sampled",
+        ):
+            # Frames store the whole matrix. Rows are chosen once for each batch.
+            label = label.removesuffix("_sampled")
+        object.__setattr__(self, "label", label)
         if self.prediction == "residual_forces":
             object.__setattr__(self, "is_penalty", True)
         if self.domain_loss not in (None, "auto", "physical", "relative"):
@@ -39,8 +45,11 @@ class Target:
             raise ValueError(f"Invalid task.outputs.loss_fn for {self.name!r}: {self.loss}, delta={self.delta}")
         if self.reduction not in ("mean", "per_structure", "per_species"):
             raise ValueError(f"Unsupported task.outputs reduction {self.reduction!r}")
-        if self.reduction == "per_species" and self.prediction not in ("forces", "atomic_energy", "atomic_charge"):
-            raise ValueError("Species-balanced losses require a node property")
+        node_property = self.prediction in ("forces", "atomic_energy", "atomic_charge", "residual_forces")
+        if (self.reduction == "per_species" or self.per_species_metrics) and not node_property:
+            raise ValueError("Per-species losses and metrics require a node property")
+        if self.per_atom_metrics and self.prediction not in ("energy", "stress", "virial"):
+            raise ValueError("Per-atom metrics require a graph property")
         if self.loss.startswith("vector_") and self.prediction not in (
             "forces", "energy_hessian_sampled", "energy_hessian_projected",
         ):
