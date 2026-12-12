@@ -377,7 +377,12 @@ def collect_train_result(out: str) -> Dict[str, Any]:
             return _ensure_model_artifact(manifest)
         return manifest
 
-    return _collect_model_outputs(run_dir)
+    result = _collect_model_outputs(run_dir)
+    # A checkpoint can appear before validation, cancellation or a timeout.
+    # Only the worker may mark a running MCP job complete.
+    if (run_dir / "training_job.json").exists() and result.get("status") != "completed":
+        result["ok"] = False
+    return result
 
 
 def _collect_model_outputs(run_dir: Path) -> Dict[str, Any]:

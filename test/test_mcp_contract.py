@@ -194,3 +194,16 @@ def test_declared_runners_import_lazily_and_deploy_accepts_device():
     assert all(callable(getattr(runners, name)) for name in runners.__all__)
     assert _parse_args(["source.ckpt", "--device", "cpu"]).device == "cpu"
     assert _parse_args(["source.ckpt"]).device is None
+
+
+@pytest.mark.parametrize("status", ["running", "timeout", "cancel_requested"])
+def test_unfinished_job_cannot_report_success_from_partial_checkpoint(tmp_path, status):
+    (tmp_path / "training_job.json").write_text(json.dumps({"status": status}))
+    models = tmp_path / "model_path"
+    models.mkdir()
+    partial = models / "last.ckpt"
+    partial.touch()
+    result = train.collect_train_result(str(tmp_path))
+    assert result["status"] == status
+    assert result["best_checkpoint"] == str(partial)
+    assert not result["ok"]
