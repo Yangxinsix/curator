@@ -289,3 +289,42 @@ def test_cuda_mtp_irregular_rows_and_edge_only(cutoff_fn, monkeypatch, cuda_guar
             torch.testing.assert_close(evaluate(fn), targets, atol=1e-5, rtol=1e-4)
     finally:
         torch.set_deterministic_debug_mode(previous)
+
+
+@pytest.mark.skipif(not CUDA_NATIVE, reason="set CURATOR_TEST_CUDA=1 on a CUDA host with nvcc")
+@pytest.mark.parametrize("active,capacity", [(0, 1), (2, 139)])
+def test_cuda_mtp_inactive_csr_tail(active, capacity, monkeypatch, cuda_guard):
+    torch.manual_seed(91)
+    model = _model("native").representation.requires_grad_(False).cuda()
+    backend = _NativeMTPBackend()
+    extension = backend._load_extension()
+    basis = model.embeddings["radial"].basis
+    ptr = torch.tensor([0, active], device="cuda")
+    types = torch.tensor([0, 1], device="cuda")
+    centers = torch.full((capacity,), 999999, device="cuda", dtype=torch.long)
+    neighbors = centers.clone()
+    diff = torch.full((capacity, 3), float("nan"), device="cuda")
+    centers[:active], neighbors[:active] = 0, 1
+    diff[:active] = torch.randn(active, 3, device="cuda")
+    args = (types, basis.bessel_weights, model.linear_coefficients, model.atomic_bias,
+            *backend._packed(model), 1, model.cutoff, basis.prefactor, model.cutoff_power,
+            model.avg_num_neighbors.item(), model.n_max, model.cutoff_fn_name == "cosine")
+
+    # Both geometry and the upstream edge derivative have a poisoned tail.
+    def run(fn, length, backward):
+        upstream = (diff.new_ones(1), diff[:length], diff.new_ones(2, 3),
+                    diff.new_empty(0)) if backward else ()
+        result = fn(ptr, centers[:length], neighbors[:length], diff[:length], *args, upstream, True)
+        return [x.cpu() for x in result]
+
+    for serial in ("1", "0"):
+        monkeypatch.setenv("CURATOR_MTP_SERIAL", serial)
+        for fn, backward in ((extension.evaluate_edges, False), (extension.evaluate, False),
+                             (extension.evaluate, True)):
+            expected = run(fn, active, backward)
+            padded = run(fn, capacity, backward)
+            index = 0 if backward else 1
+            assert padded[index].shape == (capacity, 3)
+            assert torch.count_nonzero(padded[index][active:]) == 0
+            padded[index] = padded[index][:active]
+            torch.testing.assert_close(padded, expected, atol=1e-5, rtol=1e-4)

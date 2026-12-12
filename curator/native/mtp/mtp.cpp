@@ -153,9 +153,11 @@ std::vector<torch::Tensor> mtp_energy_backward(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("evaluate_edges", &mtp_forward<true>,
-             "MTP atomic energies and edge gradients for external scatter");
+             "MTP atomic energies and edge gradients for external scatter. "
+             "Slots at or beyond row_ptr[num_local] have zero gradients.");
   module.def("evaluate", &mtp_forward<false>,
-             "Linear MTP evaluation and mixed force backward");
+             "Linear MTP evaluation and mixed force backward. "
+             "Slots at or beyond row_ptr[num_local] have zero gradients.");
   module.def("energy_backward", &mtp_energy_backward,
              "Analytic linear MTP energy-loss parameter backward");
 }

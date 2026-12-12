@@ -117,15 +117,26 @@ __device__ void force_edge(
   }
 }
 
+// Pybind exposes the entire output tensor. The native LAMMPS target only
+// reads the compacted prefix and can skip all stores to inactive slots.
+#if defined(CURATOR_HAS_KOKKOS) && !defined(TORCH_EXTENSION_NAME)
+constexpr bool kWritePadding = false;
+#else
+constexpr bool kWritePadding = true;
+#endif
+
 template <typename T>
 __global__ void force_kernel(
     Graph graph, Basis basis, Upstream grad, const T* adjoints,
     float* edge_gradient, float* forces) {
   const int edge = blockIdx.x * blockDim.x + threadIdx.x;
   if (edge >= graph.num_edges) return;
-  // Compact CDESC buffers can be larger than the active CSR prefix.
-  if constexpr (!std::is_same_v<T, Dual>) {
-    if (edge >= graph.row_ptr[graph.num_atoms]) return;
+  // Inactive center and neighbor IDs may be invalid, including in Dual mode.
+  if (edge >= graph.row_ptr[graph.num_atoms]) {
+    if constexpr (kWritePadding) {
+      for (int i = 0; i < 3; ++i) edge_gradient[3 * edge + i] = 0.f;
+    }
+    return;
   }
   const auto offset = graph.centers[edge] * graph.channels * kMomentSize;
   force_edge(graph, basis, grad, edge, adjoints + offset, edge_gradient, forces);
@@ -175,6 +186,12 @@ __global__ void row_kernel(
   if constexpr (NeedEdge) {
     for (int edge = first + tid; edge < last; edge += kRowThreads) {
       force_edge(graph, basis, {}, edge, adjoints, edge_gradient, forces);
+    }
+    // The final block already knows the device-side CSR sentinel.
+    if (kWritePadding && atom == graph.num_atoms - 1) {
+      for (int64_t i = 3LL * last + tid; i < 3LL * graph.num_edges; i += kRowThreads) {
+        edge_gradient[i] = 0.f;
+      }
     }
   }
 }
