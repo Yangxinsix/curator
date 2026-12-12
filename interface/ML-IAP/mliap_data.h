@@ -76,7 +76,7 @@ class MLIAPData : protected Pointers {
   int *jatoms;                   // index of each neighbor
   int *jelems;                   // element of each neighbor
   int *elems;                    // element of each atom in or not in the neighborlist
-  int **lmp_firstneigh;          // copy of list->firstneigh for external evaluators
+  int **lmp_firstneigh;          // rows in ilist order, each with numneighs[ii] entries
   double **rij;                  // distance vector of each neighbor
   double ***graddesc;            // descriptor gradient w.r.t. each neighbor
   int eflag;                     // indicates if energy is needed
@@ -90,6 +90,7 @@ class MLIAPData : protected Pointers {
   int nmax;
   class NeighList *list;    // LAMMPS neighbor list
   int *map;                 // map LAMMPS types to [0,nelements)
+  int *lmp_neighbors = nullptr;    // packed neighbors including LAMMPS special bits
 };
 
 }    // namespace LAMMPS_NS

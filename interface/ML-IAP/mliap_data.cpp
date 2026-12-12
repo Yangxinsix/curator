@@ -32,8 +32,8 @@ MLIAPData::MLIAPData(LAMMPS *lmp, int gradgradflag_in, int *map_in, class MLIAPM
     Pointers(lmp),
     f(nullptr), gradforce(nullptr), betas(nullptr), descriptors(nullptr), eatoms(nullptr),
     gamma(nullptr), gamma_row_index(nullptr), gamma_col_index(nullptr), egradient(nullptr),
-    numneighs(nullptr), iatoms(nullptr), ielems(nullptr), itypes(nullptr), pair_i(nullptr),
-    tags(nullptr), jatoms(nullptr), jelems(nullptr), elems(nullptr), lmp_firstneigh(nullptr), rij(nullptr),
+    numneighs(nullptr), iatoms(nullptr), ielems(nullptr), itypes(nullptr), tags(nullptr),
+    pair_i(nullptr), jatoms(nullptr), jelems(nullptr), elems(nullptr), lmp_firstneigh(nullptr), rij(nullptr),
     graddesc(nullptr), model(nullptr), descriptor(nullptr), list(nullptr)
 {
   gradgradflag = gradgradflag_in;
@@ -88,7 +88,8 @@ MLIAPData::~MLIAPData()
   memory->destroy(itypes);
   memory->destroy(numneighs);
   memory->destroy(jatoms);
-  memory->destroy(lmp_firstneigh);
+  memory->sfree(lmp_firstneigh);
+  memory->destroy(lmp_neighbors);
   memory->destroy(jelems);
   memory->destroy(elems);
   memory->destroy(rij);
@@ -165,6 +166,8 @@ void MLIAPData::generate_neighdata(NeighList *list_in, int eflag_in, int vflag_i
   npairs = 0;
   int ij = 0;
   for (int ii = 0; ii < natomneigh; ii++) {
+    // Row lengths can change even if neither allocation grew.
+    lmp_firstneigh[ii] = lmp_neighbors ? lmp_neighbors + ij : nullptr;
     const int i = ilist[ii];
 
     const double xtmp = x[i][0];
@@ -194,7 +197,7 @@ void MLIAPData::generate_neighdata(NeighList *list_in, int eflag_in, int vflag_i
         rij[ij][0] = delx;
         rij[ij][1] = dely;
         rij[ij][2] = delz;
-        lmp_firstneigh[ii][ninside] = firstneigh[i][jj];
+        lmp_neighbors[ij] = jlist[jj];
         ij++;
         ninside++;
       }
@@ -230,7 +233,9 @@ void MLIAPData::grow_neigharrays()
     memory->grow(ielems, natomneigh, "MLIAPData:ielems");
     memory->grow(itypes, natomneigh, "MLIAPData:itypes");
     memory->grow(numneighs, natomneigh, "MLIAPData:numneighs");
-    memory->grow(lmp_firstneigh, natomneigh, nneigh_max, "MLIAPData:lmp_firstneigh");
+    // Row and pair capacities grow independently as atoms migrate between ranks.
+    lmp_firstneigh = static_cast<int **>(memory->srealloc(
+        lmp_firstneigh, sizeof(int *) * natomneigh, "MLIAPData:lmp_firstneigh"));
     natomneigh_max = natomneigh;
   }
 
@@ -267,13 +272,14 @@ void MLIAPData::grow_neigharrays()
       const int jelem = map[jtype];
       if (rsq < descriptor->cutsq[ielem][jelem]) ninside++;
     }
+    if (ninside > MAXSMALLINT - nneigh) error->one(FLERR, "Too many neighbor pairs for MLIAP");
     nneigh += ninside;
   }
 
   if (nneigh_max < nneigh) {
     memory->grow(pair_i, nneigh, "MLIAPData:pair_i");
     memory->grow(jatoms, nneigh, "MLIAPData:jatoms");
-    memory->grow(lmp_firstneigh, natomneigh, nneigh, "MLIAPData:lmp_firstneigh");
+    memory->grow(lmp_neighbors, nneigh, "MLIAPData:lmp_neighbors");
     memory->grow(jelems, nneigh, "MLIAPData:jelems");
     memory->grow(rij, nneigh, 3, "MLIAPData:rij");
     if (gradgradflag == 0) memory->grow(graddesc, nneigh, ndescriptors, 3, "MLIAPData:graddesc");
@@ -307,7 +313,8 @@ double MLIAPData::memory_usage()
   bytes += (double) nneigh_max * sizeof(int);                     // pair_i
   bytes += (double) nneigh_max * sizeof(int);                     // jatoms
   bytes += (double) nneigh_max * sizeof(int);                     // jelems
-  bytes += (double) nneigh_max * natomneigh_max * sizeof(int);    // lmp_firstneigh
+  if (lmp_firstneigh) bytes += (double) natomneigh_max * sizeof(int *);
+  if (lmp_neighbors) bytes += (double) nneigh_max * sizeof(int);
   bytes += (double) nneigh_max * 3 * sizeof(double);              // rij"
 
   if (gradgradflag == 0)
