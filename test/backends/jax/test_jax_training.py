@@ -105,3 +105,19 @@ def test_checkpoint_resume_and_evaluation(tmp_path):
     write(dataset, list(reversed(frames)))
     with pytest.raises(ValueError, match="dataset_sha256"):
         run("changed", 20, partial["last_model_path"])
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_early_v2_resume_only_defaults_inactive_sampling(multi):
+    pytest.importorskip("jax")
+    from curator.backends.jax import checkpoint
+
+    def sampler(**kwargs):
+        spec = dict(batch_size=2, shuffle_seed=4, **kwargs)
+        return {"replay": spec, "target": spec} if multi else spec
+
+    saved = dict(format=checkpoint.FORMAT, progress={}, sampler=sampler())
+    checkpoint.verify_resume(saved, {"sampler": sampler(sampling=None)})
+    assert saved["sampler"] == sampler()
+    with pytest.raises(ValueError, match="sampler changed"):
+        checkpoint.verify_resume(saved, {"sampler": sampler(sampling={"count": 2})})

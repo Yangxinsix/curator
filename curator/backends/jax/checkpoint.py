@@ -84,6 +84,14 @@ def verify_resume(saved, identity):
             "sampler": dict(saved["sampler"], bucket_width=None, bucket_by_pbc=False,
                             weight=1., distillation=None, sampling=None),
         }
+    # Early v2 archives predate the optional Hessian row sampler. An omitted
+    # field means no sampler and must never match an active sampling policy.
+    sampler = saved["sampler"]
+    if isinstance(sampler.get("batch_size"), int):
+        sampler = {"sampling": None, **sampler}
+    else:
+        sampler = {name: {"sampling": None, **spec} for name, spec in sampler.items()}
+    saved = {**saved, "sampler": sampler}
     for key, value in to_jsonable(identity).items():
         if saved.get(key) != value:
             raise ValueError(f"Cannot resume JAX checkpoint: {key} changed")
