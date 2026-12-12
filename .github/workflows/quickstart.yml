@@ -85,4 +85,7 @@ jobs:
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e '.[jax]' pytest
       - name: Check CPU numerical parity and resume
-        run: python -m pytest -q test/backends/jax
+        run: |
+          python -m benchmarks.jax_parity --help
+          python -m benchmarks.jax_steps --help
+          python -m pytest -q test/backends/jax
