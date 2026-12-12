@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import importlib
 import importlib.machinery
+from importlib.resources import files
+import sys
 
 import numpy as np
 
 from curator.native import neighbor_pairs
 
+
+# This smoke environment has only NumPy. Both optional backends must be
+# discoverable without importing a training framework or plugin runtime.
+for package in ("curator.core", "curator.backends.jax", "curator_mcp"):
+    importlib.import_module(package)
+assert not {"torch", "jax", "lightning", "mcp"}.intersection(sys.modules)
+for resource in ("configs/train.yaml", "configs/evaluate.yaml", "native/mtp_math.h",
+                 "native/mtp_cuda.cu", "native/mtp.cpp", "_revision.txt"):
+    assert files("curator").joinpath(resource).is_file(), resource
 
 native_module = importlib.import_module("curator.native._neighbors")
 module_path = str(native_module.__file__)

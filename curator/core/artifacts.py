@@ -159,4 +159,6 @@ def git_revision() -> str | None:
             ).strip()
         except (OSError, subprocess.SubprocessError):
             pass
-    return os.environ.get("CURATOR_GIT_COMMIT")
+    packaged = Path(__file__).resolve().parents[1] / "_revision.txt"
+    revision = packaged.read_text(encoding="utf-8").strip() if packaged.is_file() else None
+    return revision or os.environ.get("CURATOR_GIT_COMMIT")
