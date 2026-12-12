@@ -180,10 +180,6 @@ class GeneralActiveLearning:
             enable_store=True,
             store_path=pool_store,
         )
-        pool_features = pool_stats.get_features(
-            normalize=normalize_features,
-            save=False,
-        )
 
         train_stats = None
         train_features: Optional[Dict[str, torch.Tensor]] = None
@@ -201,10 +197,15 @@ class GeneralActiveLearning:
                 enable_store=True,
                 store_path=train_store,
             )
-            train_features = train_stats.get_features(
-                normalize=normalize_features,
-                save=False,
-            )
+
+        if compute_features_only and pool_store is not None and not normalize_features:
+            pool_stats.compute_to_store()
+            if train_stats is not None:
+                train_stats.compute_to_store()
+        else:
+            pool_features = pool_stats.get_features(normalize=normalize_features, save=False)
+            if train_stats is not None:
+                train_features = train_stats.get_features(normalize=normalize_features, save=False)
 
         if compute_features_only:
             if save_selected_features:
@@ -378,24 +379,16 @@ class GeneralActiveLearning:
                 raise ValueError(f"Features for kernel '{kernel}' are not available.")
             pool_feats = pool_features[kernel]
             n_train = 0
-            num_atoms = None
+            num_atoms = self._local_row_counts(pool_set) if spec.local else None
             feats = [pool_feats]
             if train_stats is not None and train_features is not None and train_set is not None:
                 if kernel not in train_features:
                     raise ValueError(f"Features for kernel '{kernel}' are not available.")
                 train_feats = train_features[kernel]
                 feats.append(train_feats)
+                n_train = train_feats.shape[1]
                 if spec.local:
-                    n_train = int(self._num_atoms(train_set).sum().item())
-                else:
-                    n_train = len(train_set)
-            if spec.local:
-                if train_stats is not None and train_set is not None:
-                    num_atoms = torch.cat(
-                        [self._num_atoms(pool_set), self._num_atoms(train_set)]
-                    )
-                else:
-                    num_atoms = self._num_atoms(pool_set)
+                    num_atoms = torch.cat([num_atoms, self._local_row_counts(train_set)])
             return FeatureKernelMatrix(torch.cat(feats, dim=1)), num_atoms, n_train
 
         if kernel == "qbc-energy":
@@ -576,8 +569,9 @@ class GeneralActiveLearning:
                 return mapped
         return list(filtered.indices)
 
-    @staticmethod
-    def _num_atoms(dataset: torch.utils.data.Dataset) -> torch.Tensor:
+    def _local_row_counts(self, dataset: torch.utils.data.Dataset) -> torch.Tensor:
+        if self._calculators[0].extractor.edge_readout:
+            return torch.tensor([len(row[properties.edge_idx]) for row in dataset], dtype=torch.long)
         counts: List[int] = []
         for i in range(len(dataset)):
             sample = dataset[i]

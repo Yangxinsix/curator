@@ -94,6 +94,16 @@ class H5Feature:
                 return 0
             return int(group["counts"][model_idx])
 
+    def next_image_index(self, kernel: KernelName, model_idx: int) -> int:
+        count = self.count(kernel, model_idx)
+        if not count:
+            return 0
+        with h5py.File(self.path, "r") as handle:
+            group = handle[f"features/{kernel}"]
+            if "image_idx" not in group:
+                raise ValueError("Cannot resume a store without structure indices.")
+            return int(group["image_idx"][model_idx, count - 1]) + 1
+
     def append(
         self,
         kernel: KernelName,

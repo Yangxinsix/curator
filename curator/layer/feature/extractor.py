@@ -39,6 +39,7 @@ class FeatureExtractor(nn.Module):
         self.hooks = []
         self.model_outputs = model_outputs if model_outputs is not None else ["feature", "gradient"]
         self.target_layer = target_layer
+        self.edge_readout = target_layer == "edge_readout"
         self.target_domain = target_domain
         self.num_layers = num_layers
         self.invariants_only = invariants_only
@@ -121,9 +122,14 @@ class FeatureExtractor(nn.Module):
                 "Multiple domains detected in readout; FeatureExtractor defaults to the first discovered domain. "
                 "Set target_domain to select explicitly."
             )
+            search_root = next(iter(domain_modules.values()))
 
         layer = self._resolve_target_layer(search_root)
-        assert layer is not None, f"Target layer {self.target_layer} is not found!"
+        if layer is None and self.target_layer == "readout" and search_root is not self.repr_callback:
+            layer = search_root
+        if layer is None:
+            raise ValueError(f"Target layer {self.target_layer} is not found.")
+        self.edge_readout = self.target_layer == "edge_readout" or layer is getattr(search_root, "edge_readout", None)
         if self.num_layers is not None:
             if not self._has_segmented_input(layer):
                 raise ValueError("num_layers requires a target layer with segmented inputs.")
@@ -132,7 +138,12 @@ class FeatureExtractor(nn.Module):
 
         layer = self._default_target(layer)
         self._module_names = {id(module): name for name, module in layer.named_modules()}
-        linear_modules = [m for m in layer.modules() if isinstance(m, self._linear_types)]
+        # torch.package restores NequIP classes in a separate namespace.
+        # This enables input hooks only. Joint gradients still need a known layout.
+        linear_modules = [
+            m for m in layer.modules()
+            if isinstance(m, self._linear_types) or type(m).__name__ == "ScalarLinearLayer"
+        ]
         if not linear_modules:
             logger.warning("No linear-like submodules found under target layer %s", self.target_layer)
         for child in linear_modules:

@@ -91,6 +91,12 @@ class FeatureStatistics:
             torch.save(features, self.save_path)
         return features
 
+    def compute_to_store(self) -> None:
+        """Append raw features without loading the completed HDF5 arrays."""
+        if self.store is None:
+            raise RuntimeError("compute_to_store requires an H5Feature store.")
+        self._compute_store(*self._resolve_calculators())
+
     def get_ens_stats(self, dataset: Optional[torch.utils.data.Dataset] = None) -> Dict[str, torch.Tensor]:
         if dataset is not None:
             self.dataset = dataset
@@ -249,7 +255,15 @@ class FeatureStatistics:
         for calculator in calculators:
             model_identities = []
             for kernel in calculator.kernels:
-                identity = {"spec": asdict(kernel.spec)}
+                extractor = calculator.extractor
+                identity = {
+                    "spec": asdict(kernel.spec),
+                    "target_layer": extractor.target_layer,
+                    "edge_readout": extractor.edge_readout,
+                    "target_domain": extractor.target_domain,
+                    "num_layers": extractor.num_layers,
+                    "invariants_only": extractor.invariants_only,
+                }
                 if kernel.spec.mapping == "nystrom":
                     identity.update(
                         nystrom_fingerprint=kernel.kme.state.fingerprint,
@@ -258,17 +272,14 @@ class FeatureStatistics:
                 model_identities.append(identity)
             identities.append(model_identities)
         self.store.ensure(kernel_names, dataset_size=size, feature_identities=identities)
-        offsets: List[int] = [0] * len(self.models)
-        image_idx = self.store.load_image_idx(kernel_names[0])
-        if image_idx is not None:
-            for i in range(len(self.models)):
-                count = self.store.count(kernel_names[0], i)
-                if count > 0:
-                    offsets[i] = int(image_idx[i, count - 1].item()) + 1
 
         for model_idx, (model, calculator) in enumerate(zip(self.models, calculators)):
             model_dtype = next(model.parameters()).dtype
-            offset = offsets[model_idx]
+            # Each kernel may have a different last complete batch after interruption.
+            offsets = {name: self.store.next_image_index(name, model_idx) for name in kernel_names}
+            offset = min(offsets.values())
+            if size is not None and offset == size:
+                continue
             global_index = 0
             desc = f"model={model.__class__.__name__} kernels={len(kernel_names)} size={size if size is not None else '?'} bs={self.batch_size}"
             log_ctx = logging_redirect_tqdm() if logging_redirect_tqdm is not None else contextlib.nullcontext()
@@ -285,23 +296,17 @@ class FeatureStatistics:
                         continue
                     computed = calculator.compute(batch, predict=True)
                     results = self._as_dict(computed, kernel_names)
-                    local_idx = batch[properties.image_idx] + batch_start
-                    global_idx = torch.arange(n_structures, device=local_idx.device) + batch_start
-                    if batch_start < offset:
-                        local_mask = local_idx >= offset
-                        global_cut = offset - batch_start
                     for kernel in kernel_names:
+                        if batch_end <= offsets[kernel]:
+                            continue
                         feats = results[kernel]
                         if kernel.startswith("local_"):
-                            idx = local_idx
-                            if batch_start < offset:
-                                feats = feats[local_mask]
-                                idx = idx[local_mask]
+                            idx = calculator.image_indices(batch, len(feats)) + batch_start
                         else:
-                            idx = global_idx
-                            if batch_start < offset:
-                                feats = feats[global_cut:]
-                                idx = idx[global_cut:]
+                            idx = torch.arange(batch_start, batch_end, device=feats.device)
+                        if batch_start < offsets[kernel]:
+                            keep = idx >= offsets[kernel]
+                            feats, idx = feats[keep], idx[keep]
                         self.store.append(kernel, model_idx, feats, idx)
                     global_index = batch_end
 
