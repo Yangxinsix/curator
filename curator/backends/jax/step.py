@@ -1,0 +1,92 @@
+"""Pure joint energy/force objective and shape-specialized optimizer steps."""
+
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+import optax
+
+
+@dataclass(frozen=True)
+class Calibration:
+    shift: float = 0.0  # per atom, eV
+    scale: float = 1.0  # same multiplier for energy and its derivatives
+    version: int = 1
+
+    @classmethod
+    def from_torch(cls, state, *, prefix="output_modules.1."):
+        """Convert a v1 single global rescaling layer with per-atom offset."""
+        for field in ("atomic_scales", "atomic_shifts"):
+            if bool(state[prefix + field + ".0.enabled"].item()):
+                raise ValueError("JAX does not support per-species rescaling")
+        return cls(shift=float(state[prefix + "shifts.0.shift"].item()),
+                   scale=float(state[prefix + "scales.0.scale"].item()))
+
+    def physical(self, predictions, batch):
+        energy, forces = predictions
+        return energy * self.scale + batch["n_atoms"] * self.shift, forces * self.scale
+
+
+def errors(predictions, batch, calibration):
+    """Weighted sums and unweighted valid counts, for any grouping of frames."""
+    energy, forces = predictions
+    n = batch["n_atoms"]
+    ref = batch["targets"]
+    masks = batch["masks"]
+    index = batch["_image_index"]
+    valid_e = batch["graph_mask"] & masks["energy"]
+    valid_f = batch["node_mask"] & (batch["graph_mask"] & masks["forces"])[index]
+    weight = batch["weight"]
+    true_e = (ref["energy"] - n * calibration.shift) / calibration.scale
+    true_f = ref["forces"] / calibration.scale
+    e = jnp.where(valid_e, energy - true_e, 0.0) / jnp.maximum(n, 1)
+    f = jnp.where(valid_f[:, None], forces - true_f, 0.0)
+    return {
+        "energy_sum": jnp.sum(e * e * weight),
+        "forces_sum": jnp.sum(f * f * weight[index, None]),
+        "energy_count": jnp.sum(valid_e),
+        "forces_count": jnp.sum(valid_f) * 3,
+    }
+
+
+def reduce_loss(totals, weights):
+    return sum(
+        w * totals[key + "_sum"] / jnp.maximum(totals[key + "_count"], 1)
+        for key, w in zip(("energy", "forces"), weights)
+    )
+
+
+def objective(model, params, batch, calibration, weights):
+    totals = errors(model.predict(params, batch), batch, calibration)
+    return reduce_loss(totals, weights), totals
+
+
+def optimizer(*, betas=(0.9, 0.999), eps=1.0e-8, weight_decay=0.0):
+    # Apply the scheduler's current learning rate after Adam normalization.
+    return optax.chain(
+        optax.scale_by_adam(b1=betas[0], b2=betas[1], eps=eps),
+        optax.add_decayed_weights(weight_decay),
+    )
+
+
+def make_step(model, calibration, weights, tx, *, clip=10.0, decay=0.995, use_num_updates=True):
+    """Compile the loss, force mixed derivative, AdamW and EMA as one step."""
+    def loss(params, batch):
+        return objective(model, params, batch, calibration, weights)
+
+    @jax.jit
+    def update(params, ema, state, batch, lr, step):
+        (value, totals), grads = jax.value_and_grad(loss, has_aux=True)(params, batch)
+        if clip:
+            ratio = jnp.minimum(1.0, clip / (optax.tree.norm(grads) + 1.0e-6))
+            grads = jax.tree.map(lambda x: ratio * x, grads)
+        updates, state = tx.update(grads, state, params)
+        params = jax.tree.map(lambda p, u: p - lr * u, params, updates)
+        alpha = decay
+        if use_num_updates:
+            # torch_ema increments the update count before evaluating decay.
+            alpha = jnp.minimum(alpha, (step + 2.0) / (step + 11.0))
+        ema = jax.tree.map(lambda old, new: old - (1 - alpha) * (old - new), ema, params)
+        return params, ema, state, value, totals
+
+    return update
