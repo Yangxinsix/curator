@@ -1,3 +1,4 @@
+import math
 import operator
 import os
 
@@ -65,7 +66,10 @@ class AseDataset(torch.utils.data.Dataset):
             return atoms_data
         meta = dict(self.meta or {})
         meta.setdefault("index", idx)
-        return atoms_data_from_dict(atoms_data, task=self.task, weight=self.weight, meta=meta)
+        weight = float(atoms.info.get("weight", 1.0))
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError(f"Frame {idx} weight must be finite and nonnegative")
+        return atoms_data_from_dict(atoms_data, task=self.task, weight=self.weight * weight, meta=meta)
 
     def __del__(self) -> None:
         try:
@@ -210,10 +214,6 @@ class NumpyDataset(torch.utils.data.Dataset):
             atoms_dict[properties.cell] = torch.from_numpy(cell_data).type(self.default_dtype)
         atoms_dict[properties.pbc] = torch.tensor([self.get_pbc(idx)], dtype=torch.bool)
         
-        # transform
-        for t in self.transforms:
-            atoms_dict = t(atoms_dict)
-        
         try:
             atoms_dict[properties.energy] = torch.as_tensor(self.npdata["E"][idx]).type(self.default_dtype).view(-1)
         except (AttributeError, RuntimeError, KeyError):
@@ -225,10 +225,15 @@ class NumpyDataset(torch.utils.data.Dataset):
             pass
         
         try: 
-            atoms_dict[properties.stress] = torch.as_tensor(self.npdata["stress"][idx]).type(self.default_dtype)
-        except (AttributeError, RuntimeError, KeyError):
+            stress = torch.as_tensor(self.npdata["stress"][idx], dtype=self.default_dtype).reshape(-1)
+            if stress.numel() == 9:
+                stress = stress[[0, 4, 8, 5, 2, 1]]
+            atoms_dict[properties.stress] = stress.reshape(1, 6)
+        except KeyError:
             pass
-        
+
+        for transform in self.transforms:
+            atoms_dict = transform(atoms_dict)
         if not self.return_atoms_data:
             return atoms_dict
         meta = dict(self.meta or {})
