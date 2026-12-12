@@ -34,18 +34,21 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
 
  private:
   enum class ModelKind { NEP, MTP };
+  enum class NeighborMode { Exact, Full, Auto };
+  enum class GeometryPath { Exact, Full, ZeroSkin };
 
   void allocate();
   void load_model(const std::string &);
   void report_memory_once();
-  bool use_zero_skin_fast_path() const;
+  GeometryPath choose_geometry_path() const;
+  NeighborMode neighbor_mode_ = NeighborMode::Exact;
+  GeometryPath geometry_path_ = GeometryPath::Exact;
   ModelKind model_kind_ = ModelKind::NEP;
   bool model_loaded_ = false;
   bool memory_reported_ = false;
   bool report_memory_ = false;
   bool report_neighbor_stats_ = false;
   bool profile_stages_ = false;
-  bool last_geometry_fast_path_ = false;
   // For profiling only. A real global pressure request always populates Pair::virial.
   bool benchmark_device_virial_ = false;
   struct Parameters;
@@ -96,6 +99,7 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   int max_exact_edges_ = 0;
   uint64_t global_rebuilds_ = 0;
   uint64_t exact_compactions_ = 0;
+  uint64_t full_skin_steps_ = 0;
   uint64_t skin_zero_fast_path_steps_ = 0;
   int cached_nlocal_ = -1;
   int cached_nall_ = -1;
@@ -109,9 +113,11 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   uint64_t profile_steps_ = 0;
   uint64_t profile_rebuild_steps_ = 0;
   uint64_t profile_fast_steps_ = 0;
+  uint64_t profile_full_steps_ = 0;
   uint64_t profile_compact_steps_ = 0;
   double profile_topology_ms_ = 0.0;
   double profile_fast_geometry_ms_ = 0.0;
+  double profile_full_geometry_ms_ = 0.0;
   double profile_compact_geometry_ms_ = 0.0;
   double profile_model_ms_ = 0.0;
   double profile_output_ms_ = 0.0;
