@@ -16,6 +16,8 @@ import numpy as np
 
 from curator.simulate.lammps_package import read_manifest
 
+GEOMETRY_INTERVAL = 500
+
 
 def _quoted(path):
     value = str(Path(path).resolve(strict=True))
@@ -50,7 +52,9 @@ def nve_input(data, model, species, *, control=False, mode="production", warmup=
                   "dump output all custom 200 atoms.dump id type x y z fx fy fz",
                   "dump_modify output sort id"]
     elif mode == "drift":
-        lines += ["thermo_style custom step temp pe ke etotal press", "thermo 10"]
+        lines += ["thermo_style custom step temp pe ke etotal press", "thermo 10",
+                  f"dump geometry all custom {GEOMETRY_INTERVAL} geometry.dump id type x y z",
+                  "dump_modify geometry sort id format float %.16g"]
     elif mode == "pressure":
         lines += ["compute q all pressure NULL pair",
                   "thermo_style custom step pe " + " ".join(f"c_q[{i}]" for i in range(1, 7)), "thermo 1"]
@@ -63,6 +67,8 @@ def nve_input(data, model, species, *, control=False, mode="production", warmup=
 
 def summarize(log, *, steps, windows, timestep):
     """Report distribution of window averages. LAMMPS timers can overlap."""
+    if steps <= 0 or windows <= 0 or not math.isfinite(timestep) or timestep <= 0:
+        raise ValueError("Invalid LAMMPS timing settings")
     text = Path(log).read_text()
     matches = list(re.finditer(
         r"^Loop time of (\S+) on \d+ procs for (\d+) steps with (\d+) atoms", text, re.M
@@ -94,23 +100,50 @@ def summarize(log, *, steps, windows, timestep):
         elif line.startswith("Loop time"):
             active = False
         elif active and len(fields) == 6 and fields[0].isdigit():
-            trajectory[int(fields[0])] = float(fields[4]) / atoms
-    if len(trajectory) > 1:
+            trajectory[int(fields[0])] = (float(fields[4]) / atoms, float(fields[1]))
+    if trajectory:
+        if min(trajectory) != 0 or max(trajectory) != report["warmup_steps"] + steps * windows:
+            raise ValueError("Incomplete NVE thermo output")
         times = np.asarray(list(trajectory)) * timestep
-        energy = np.asarray(list(trajectory.values()))
-        if not np.all(np.isfinite(energy)):
-            raise ValueError("Non-finite total energy")
+        energy, temperature = np.asarray(list(trajectory.values())).T
+        if not np.all(np.isfinite(energy)) or not np.all(np.isfinite(temperature)):
+            raise ValueError("Non-finite total energy or temperature")
         report["nve"] = dict(samples=len(times), ps=float(times[-1] - times[0]),
+                             temperature_K=dict(initial=float(temperature[0]), final=float(temperature[-1]),
+                                                min=float(temperature.min()), max=float(temperature.max())),
                              max_delta_eV_per_atom=float(np.max(abs(energy - energy[0]))),
                              endpoint_delta_eV_per_atom=float(energy[-1] - energy[0]),
                              slope_eV_per_atom_ps=float(np.polyfit(times, energy, 1)[0]))
     return report
 
 
-def prepare(args):
+def summarize_contacts(path, *, atoms, cutoff, last_step):
+    """Check all sampled periodic contacts, including coincident distinct atoms."""
+    from ase.io import iread
+    from ase.neighborlist import neighbor_list
+
+    closest = step = None
+    samples = 0
+    for frame in iread(path, format="lammps-dump-text"):
+        current = frame.info["timestep"]
+        if len(frame) != atoms or current != GEOMETRY_INTERVAL * samples or current > last_step:
+            raise ValueError("Unexpected atom count or timestep in geometry.dump")
+        if not np.isfinite(frame.positions).all():
+            raise ValueError("Non-finite positions in geometry.dump")
+        distances = neighbor_list("d", frame, cutoff)
+        if distances.size and (closest is None or distances.min() < closest):
+            closest, step = float(distances.min()), int(current)
+        samples += 1
+    if samples != last_step // GEOMETRY_INTERVAL + 1:
+        raise ValueError("Incomplete geometry.dump")
+    return dict(samples=samples, search_radius_A=cutoff, minimum_distance_A=closest, step=step)
+
+
+def prepare(args, *, metadata=None):
     from curator.simulate.lammps_package import manifest_path, validate_capabilities
 
-    metadata = read_manifest(args.package)
+    if metadata is None:
+        metadata = read_manifest(args.package)
     validate_capabilities(metadata, required_outputs=("energy", "forces", "virial"))
     model = manifest_path(args.package)
     species = metadata["species"]
@@ -159,13 +192,23 @@ def main():
         directory.mkdir(exist_ok=True, parents=True)
         if any(directory.iterdir()):
             parser.error("Use an empty output directory")
-        script = prepare(args)
+        metadata = read_manifest(args.package)
+        script = prepare(args, metadata=metadata)
         (directory / "bench.in").write_text(script)
-        (directory / "settings.json").write_text(json.dumps(vars(args), default=str, indent=2) + "\n")
+        settings = dict(vars(args), cutoff=metadata["cutoff"])
+        (directory / "settings.json").write_text(json.dumps(settings, default=str, indent=2) + "\n")
     else:
         settings = json.loads((directory / "settings.json").read_text())
         result = summarize(directory / "log.lammps", steps=settings["steps"],
                            windows=settings["windows"], timestep=settings["timestep"])
+        if result["warmup_steps"] != settings["warmup"]:
+            raise ValueError("Unexpected warmup length")
+        if settings["mode"] in {"production", "drift"} and "nve" not in result:
+            raise ValueError("Missing NVE thermo output")
+        if settings["mode"] == "drift" and "cutoff" in settings:
+            last = settings["warmup"] + settings["windows"] * settings["steps"]
+            result["contacts"] = summarize_contacts(directory / "geometry.dump", atoms=result["atoms"],
+                                                     cutoff=settings["cutoff"], last_step=last)
         print(json.dumps(result, allow_nan=False, indent=2))
 
 

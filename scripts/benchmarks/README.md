@@ -95,7 +95,7 @@ identical. Each run integrates NVE with the same velocity seed.
 | `production` | Thermodynamics with pressure every 100 steps and sorted atom dumps every 200 |
 | `ef` | Potential energy every step |
 | `pressure` | Potential energy and six pair-pressure components every step |
-| `drift` | Thermodynamics with total energy and pressure every 10 steps |
+| `drift` | Thermodynamics every 10 steps and a sorted geometry snapshot every 500 steps |
 
 Window boundaries can add thermo records. `summarize` reads `settings.json`
 and `log.lammps`. It discards the warmup loop for timing, divides each remaining
@@ -103,7 +103,16 @@ loop time by its step count and reports the median and P95 of **window averages*
 in ms/step. LAMMPS timer sections can overlap. In `production` and `drift`,
 the `nve` statistics use distinct logged steps from step zero, including
 warmup. They report sampled total energy changes in eV/atom and a fitted
-slope in eV/atom/ps.
+slope in eV/atom/ps. Check the initial, final and extreme temperatures in
+`nve.temperature_K`. A model can conserve energy and still allow atoms
+to collapse onto each other.
+
+For `drift`, keep `geometry.dump` in the run directory. The summary gives
+the smallest sampled periodic distance within the model cutoff and its
+step under `contacts`. A null distance means that no pair was found
+inside that radius. Sampling can miss a transient between dumps. Check
+the trajectory and the expected distances for your material separately
+before using any benchmark potential for science.
 
 ## Optional native LAMMPS diagnostics
 

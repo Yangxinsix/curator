@@ -271,7 +271,65 @@ def test_lammps_summary_excludes_warmup_and_accounts_for_time_and_atoms(tmp_path
     assert result["median_ms"] == 2.5 and result["p95_ms"] == pytest.approx(2.95)
     assert result["section_medians_ms"]["Pair"] == 1.
     assert result["nve"]["samples"] == 4
+    assert result["nve"]["temperature_K"] == dict(initial=10., final=10., min=10., max=10.)
     assert result["nve"]["max_delta_eV_per_atom"] == pytest.approx(2.1)
     assert result["nve"]["slope_eV_per_atom_ps"] == pytest.approx(10.)
     with pytest.raises(ValueError, match="Incomplete"):
         summarize(path, windows=3, steps=100, timestep=.001)
+    path.write_text("\n".join(lines).replace("210 10 ", "210 nan "))
+    with pytest.raises(ValueError, match="Non-finite"):
+        summarize(path, windows=2, steps=100, timestep=.001)
+
+
+def test_lammps_summary_checks_requested_protocol(tmp_path, monkeypatch):
+    from scripts.benchmarks.lammps_runtime import main
+
+    (tmp_path / "log.lammps").write_text(
+        "Loop time of 1 on 1 procs for 20 steps with 2 atoms\n"
+        "Loop time of 2 on 1 procs for 100 steps with 2 atoms\n")
+    monkeypatch.setattr(sys, "argv", ["lammps_runtime", str(tmp_path), "summarize"])
+    settings = dict(steps=100, windows=1, warmup=10, mode="drift", timestep=.001)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ValueError, match="warmup"):
+        main()
+    path.write_text(json.dumps(dict(settings, warmup=20)))
+    with pytest.raises(ValueError, match="thermo"):
+        main()
+
+
+def test_drift_summaries_detect_close_periodic_and_coincident_atoms(tmp_path):
+    from scripts.benchmarks.lammps_runtime import nve_input, summarize_contacts
+
+    for name in ("model.json", "data"):
+        (tmp_path / name).touch()
+    inputs = tmp_path / "data", tmp_path / "model.json", ["Li"]
+    assert "geometry.dump" in nve_input(*inputs, mode="drift")
+    assert "geometry.dump" not in nve_input(*inputs, mode="production")
+
+    def frame(step, x):
+        return f"""ITEM: TIMESTEP
+{step}
+ITEM: NUMBER OF ATOMS
+2
+ITEM: BOX BOUNDS pp pp pp
+0 10
+0 10
+0 10
+ITEM: ATOMS id type x y z
+1 1 0.01 0 0
+2 1 {x} 0 0
+"""
+
+    path = tmp_path / "geometry.dump"
+    path.write_text(frame(0, 4.))
+    distant = summarize_contacts(path, atoms=2, cutoff=2., last_step=499)
+    assert distant["minimum_distance_A"] is distant["step"] is None
+    with pytest.raises(ValueError, match="Incomplete"):
+        summarize_contacts(path, atoms=2, cutoff=2., last_step=500)
+    path.write_text(frame(0, 4.) + frame(500, 9.99))
+    close = summarize_contacts(path, atoms=2, cutoff=2., last_step=599)
+    assert close["minimum_distance_A"] == pytest.approx(.02)
+    assert close["step"] == 500 and close["samples"] == 2
+    path.write_text(frame(0, .01))
+    assert summarize_contacts(path, atoms=2, cutoff=2., last_step=1)["minimum_distance_A"] == 0.
