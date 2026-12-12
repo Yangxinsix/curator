@@ -7,6 +7,9 @@ from ._neighborlist import NeighborListTransform, NativeNeighborList
 from .dataset import collate_atomsdata, AseDataset
 from .atoms_data import AtomsData
 from ._indexed_dataset import fetch_many, index_dataset, scan
+from .sampler import BucketBatchSampler, ReplicaAwareDataset, structure_sizes
+from .padding import PaddedCollate
+from .collate_atoms_data import move_atoms_batch
 from curator.core.index import file_fingerprint
 from curator.core.splits import resolve_split
 from curator.core.statistics import DataContext
@@ -97,6 +100,14 @@ class AtomsDataModule(pl.LightningDataModule):
         cache_dir: Optional[str] = None,
         cache_topology: bool = False,
         max_neighbors: Optional[int] = None,
+        bucket_width: Optional[int] = None,
+        bucket_by_pbc: bool = False,
+        bucket_seed: int = 0,
+        max_atoms_per_batch: Optional[int] = None,
+        max_edges_per_batch: Optional[int] = None,
+        micro_padding: Optional[Dict] = None,
+        prefetch_factor: Optional[int] = None,
+        persistent_workers: bool = False,
     ) -> None:
         super().__init__()
 
@@ -168,7 +179,25 @@ class AtomsDataModule(pl.LightningDataModule):
         except Exception:
             cuda_available = False
         self._pin_memory = pin_memory and cuda_available
+        self._prefetch_factor = prefetch_factor
+        self._persistent_workers = persistent_workers
+        self.bucket_width = bucket_width
+        self.bucket_by_pbc = bucket_by_pbc
+        self.bucket_seed = bucket_seed
+        self.max_atoms_per_batch = max_atoms_per_batch
+        self.max_edges_per_batch = max_edges_per_batch
         self._collate_fn = collate_fn
+        self._buckets = None
+        if micro_padding is not None:
+            options = dict(micro_padding)
+            options.setdefault("cutoff", self.cutoff if self.cutoff is not None else 5.0)
+            self._buckets = options.get("buckets")
+            self._collate_fn = PaddedCollate(collate_fn, **options)
+        self.uses_bucket_sampler = (
+            bucket_width is not None or bucket_by_pbc or max_atoms_per_batch is not None
+            or max_edges_per_batch is not None or self._buckets is not None
+        )
+        self._pending_sampler_state = None
         
         # dataset and dataloaders
         self.dataset = None
@@ -285,40 +314,73 @@ class AtomsDataModule(pl.LightningDataModule):
     def test_dataset(self) -> torch.utils.data.Dataset:
         return self._test_dataset
     
-    def train_dataloader(self) -> torch.utils.data.DataLoader:
-        if self._train_dataloader is None and self._train_dataset is not None:
-            self._train_dataloader = torch.utils.data.DataLoader(
-                self.train_dataset,
-                batch_size=self.batch_size,
-                collate_fn=self._collate_fn,
-                num_workers=self._num_workers,
-                shuffle=self.shuffle,
-                pin_memory=self._pin_memory,
-            )
+    def _loader(self, dataset, batch_size, shuffle=False):
+        options = dict(collate_fn=self._collate_fn, pin_memory=self._pin_memory,
+                       num_workers=self._num_workers)
+        if self._num_workers:
+            options.update(persistent_workers=self._persistent_workers)
+            if self._prefetch_factor is not None:
+                options.update(prefetch_factor=self._prefetch_factor)
+        if not self.uses_bucket_sampler:
+            return torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, **options)
+
+        need_edges = self.max_edges_per_batch is not None or self._buckets is not None
+        sizes, pbc, *edges = structure_sizes(dataset, self.bucket_by_pbc, include_edges=need_edges)
+        sampler = BucketBatchSampler(
+            sizes, batch_size, pbc=pbc, n_edges=edges[0] if need_edges else None,
+            bucket_width=16 if self.bucket_width is None else self.bucket_width,
+            max_atoms_per_batch=self.max_atoms_per_batch, max_edges_per_batch=self.max_edges_per_batch,
+            shuffle=shuffle, seed=self.bucket_seed, buckets=self._buckets,
+        )
+        return torch.utils.data.DataLoader(ReplicaAwareDataset(dataset), batch_sampler=sampler, **options)
+
+    def train_dataloader(self):
+        if self._train_dataloader is None and self.train_dataset is not None:
+            self._train_dataloader = self._loader(self.train_dataset, self.batch_size, self.shuffle)
+        if self._train_dataloader is not None and self.uses_bucket_sampler:
+            sampler = self._train_dataloader.batch_sampler
+            if self._pending_sampler_state is not None:
+                sampler.load_state_dict(self._pending_sampler_state)
+                self._pending_sampler_state = None
+            # Lightning queries length before setting epoch. Repack first so
+            # that shuffling variable-size frames cannot drop a longer tail.
+            if self.trainer is not None:
+                sampler.set_epoch(self.trainer.current_epoch)
         return self._train_dataloader
-    
-    def val_dataloader(self) -> torch.utils.data.DataLoader:
-        if self._val_dataloader is None and self._val_dataset is not None:
-            self._val_dataloader = torch.utils.data.DataLoader(
-                self.val_dataset,
-                batch_size=self.val_batch_size,
-                collate_fn=self._collate_fn,
-                num_workers=self._num_workers,
-                pin_memory=self._pin_memory,
-            )
+
+    def val_dataloader(self):
+        if self._val_dataloader is None and self.val_dataset is not None:
+            self._val_dataloader = self._loader(self.val_dataset, self.val_batch_size)
         return self._val_dataloader
-    
-    def test_dataloader(self) -> torch.utils.data.DataLoader:
-        if self._test_dataloader is None and self._test_dataset is not None:
-            self._test_dataloader = torch.utils.data.DataLoader(
-                self.test_dataset,
-                batch_size=self.test_batch_size,
-                collate_fn=self._collate_fn,
-                num_workers=self._num_workers,
-                pin_memory=self._pin_memory,
-            )
+
+    def test_dataloader(self):
+        if self._test_dataloader is None and self.test_dataset is not None:
+            self._test_dataloader = self._loader(self.test_dataset, self.test_batch_size)
         return self._test_dataloader
-    
+
+    def mark_consumed(self, *, cycle=False):
+        if self.uses_bucket_sampler and self._train_dataloader is not None:
+            sampler = self._train_dataloader.batch_sampler
+            sampler.mark_consumed()
+            if cycle and not len(sampler):
+                sampler.restart_cycle()
+
+    def state_dict(self):
+        if not self.uses_bucket_sampler or self._train_dataloader is None:
+            return {}
+        return dict(train_idx=self.train_idx, sampler=self._train_dataloader.batch_sampler.state_dict())
+
+    def load_state_dict(self, state_dict):
+        if "sampler" in state_dict:
+            if not self.uses_bucket_sampler:
+                raise ValueError("Cannot resume a bucketed checkpoint without a bucket sampler")
+            if self.train_idx != state_dict["train_idx"]:
+                raise ValueError("Training split differs from the checkpoint")
+            self._pending_sampler_state = state_dict["sampler"]
+
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        return move_atoms_batch(batch, device)
+
     def _statistics(self):
         if self._stats is None:
             if self.train_dataset is None:
@@ -603,6 +665,12 @@ class MultiDomainDataModule(pl.LightningDataModule):
     ) -> None:
         super().__init__()
         self.domain_modules = domain_modules
+        self.uses_bucket_sampler = any(dm.uses_bucket_sampler for dm in domain_modules.values())
+        if self.uses_bucket_sampler:
+            # Lightning sharding is disabled for the entire trainer. Consequently
+            # each domain must shard its batches, even one without a budget.
+            for dm in domain_modules.values():
+                dm.uses_bucket_sampler = True
         self.domain_weights = domain_weights or {}
         self.domain_to_id = {name: i for i, name in enumerate(self.domain_modules.keys())}
         self.id_to_domain = {i: name for name, i in self.domain_to_id.items()}
@@ -612,14 +680,13 @@ class MultiDomainDataModule(pl.LightningDataModule):
         self._train_pin_memory = train_pin_memory
 
         self._train_dataset = None
-        self._val_loaders = None
-        self._test_loaders = None
         self._setup_logged = False
 
     def setup(self, stage: Optional[str] = None) -> None:
         for name, dm in self.domain_modules.items():
             if not self._setup_logged:
                 logger.debug(f"Building data module for: {name}")
+            dm.trainer = self.trainer
             dm.domain_name = name
             dm.setup(stage)
             if isinstance(dm.train_dataset, _DomainTaggedDataset):
@@ -638,8 +705,6 @@ class MultiDomainDataModule(pl.LightningDataModule):
 
         train_datasets = [dm.train_dataset for dm in self.domain_modules.values() if dm.train_dataset is not None]
         self._train_dataset = ConcatDataset(train_datasets) if len(train_datasets) > 0 else None
-        self._val_loaders = [dl for dm in self.domain_modules.values() if (dl := dm.val_dataloader()) is not None]
-        self._test_loaders = [dl for dm in self.domain_modules.values() if (dl := dm.test_dataloader()) is not None]
         self._setup_logged = True
 
     def log_summary(self) -> str:
@@ -666,10 +731,30 @@ class MultiDomainDataModule(pl.LightningDataModule):
         return CombinedLoader(loaders, mode="max_size_cycle")
 
     def val_dataloader(self):
-        return self._val_loaders
+        return [dl for dm in self.domain_modules.values() if (dl := dm.val_dataloader()) is not None]
 
     def test_dataloader(self):
-        return self._test_loaders
+        return [dl for dm in self.domain_modules.values() if (dl := dm.test_dataloader()) is not None]
+
+    def mark_consumed(self):
+        for dm in self.domain_modules.values():
+            dm.mark_consumed(cycle=True)
+
+    def state_dict(self):
+        if not self.uses_bucket_sampler:
+            return {}
+        return {name: dm.state_dict() for name, dm in self.domain_modules.items()}
+
+    def load_state_dict(self, state_dict):
+        if state_dict and set(state_dict) != set(self.domain_modules):
+            raise ValueError("Training domains differ from the checkpoint")
+        for name, state in state_dict.items():
+            self.domain_modules[name].load_state_dict(state)
+
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        if properties.n_atoms in batch:
+            return move_atoms_batch(batch, device)
+        return {name: move_atoms_batch(value, device) for name, value in batch.items()}
 
     def __repr__(self):
         domain_info = ", ".join(self.domain_modules.keys())
