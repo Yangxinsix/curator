@@ -9,7 +9,7 @@ from ._neighborlist import NeighborListTransform, NativeNeighborList
 from .dataset import collate_atomsdata, AseDataset
 from .atoms_data import AtomsData
 from ._indexed_dataset import PortableNativeNeighborList, fetch_many, index_dataset, scan
-from .sampler import BucketBatchSampler, ReplicaAwareDataset, structure_sizes
+from .sampler import BucketBatchSampler, DistributedValidationSampler, ReplicaAwareDataset, structure_sizes
 from .padding import PaddedCollate
 from .collate_atoms_data import move_atoms_batch
 from curator.core.index import file_fingerprint
@@ -244,6 +244,7 @@ class AtomsDataModule(pl.LightningDataModule):
         self._test_dataset = None
         self._train_dataloader = None
         self._val_dataloader = None
+        self._val_shard = None
         self._test_dataloader = None
         
         # data used for constructing model
@@ -359,7 +360,7 @@ class AtomsDataModule(pl.LightningDataModule):
     def test_dataset(self) -> torch.utils.data.Dataset:
         return self._test_dataset
     
-    def _loader(self, dataset, batch_size, shuffle=False, *, train=False):
+    def _loader(self, dataset, batch_size, shuffle=False, *, train=False, val_shard=None):
         options = dict(collate_fn=self._collate_fn, pin_memory=self._pin_memory,
                        num_workers=self._num_workers)
         if self._num_workers:
@@ -367,6 +368,9 @@ class AtomsDataModule(pl.LightningDataModule):
             if self._prefetch_factor is not None:
                 options.update(prefetch_factor=self._prefetch_factor)
         if not self.uses_bucket_sampler:
+            if val_shard is not None:
+                dataset = ReplicaAwareDataset(dataset)
+                options["sampler"] = DistributedValidationSampler(dataset, *val_shard, shuffle=False)
             # Distributed training keeps Lightning's sampler replacement.
             if self.trainer is not None and self.trainer.world_size == 1:
                 if train:
@@ -412,8 +416,13 @@ class AtomsDataModule(pl.LightningDataModule):
         return self._train_dataloader
 
     def val_dataloader(self):
-        if self._val_dataloader is None and self.val_dataset is not None:
-            self._val_dataloader = self._loader(self.val_dataset, self.val_batch_size)
+        shard = None
+        if not self.uses_bucket_sampler and self.trainer is not None and self.trainer.world_size > 1:
+            shard = (self.trainer.world_size, self.trainer.global_rank)
+        # A loader inspected before Trainer.fit may predate distributed setup.
+        if self.val_dataset is not None and (self._val_dataloader is None or self._val_shard != shard):
+            self._val_dataloader = self._loader(self.val_dataset, self.val_batch_size, val_shard=shard)
+            self._val_shard = shard
         return self._val_dataloader
 
     def test_dataloader(self):
