@@ -151,6 +151,8 @@ Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda)
   model.outputs = caps.at("outputs").get<std::set<std::string>>();
   require(model.outputs.count("energy") && model.outputs.count("forces"),
           "Curator deployments must provide energy and forces");
+  require(doc.at("backend") != "torchscript" || !model.outputs.count("atomic_virial"),
+          "Curator TorchScript does not supply per-atom virials");
   for (const auto &key : model.outputs)
     require(!key.empty() && key.find('\0') == std::string::npos, "Invalid Curator output name");
   model.scalar_uncertainty = caps.value("scalar_uncertainty", std::set<std::string>{});

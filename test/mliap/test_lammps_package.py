@@ -122,7 +122,10 @@ def test_eager_and_scripted_payloads_preserve_calibrated_outputs_and_type_order(
     assert info["species"] == ["O", "H"] and info["model_species"] == ["H", "O"]
     assert info["dtype"] == "float64" and info["energy_derivative_scaling_version"] == 1
     assert len(info["parameter_sha256"]) == 64
-    assert info["capabilities"]["outputs"] == ["energy", "atomic_energy", "forces", "virial"]
+    outputs = ["energy", "atomic_energy", "forces", "virial"]
+    if backend == "auto":
+        outputs.append("atomic_virial")
+    assert info["capabilities"]["outputs"] == outputs
     assert info["runtime"]["mpi"] is (backend == "auto")
     if backend == "auto":
         validate_capabilities(info, mpi_ranks=4, kokkos=False)

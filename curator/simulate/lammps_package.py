@@ -126,6 +126,8 @@ def read_manifest(path: str | Path, *, verify: bool = True) -> dict:
     if (not isinstance(outputs, list) or not all(isinstance(k, str) and k and "\x00" not in k for k in outputs)
             or not {"energy", "forces"}.issubset(outputs)):
         raise ValueError("LAMMPS model capabilities must declare outputs including energy and forces.")
+    if metadata.get("backend") == "torchscript" and "atomic_virial" in outputs:
+        raise ValueError("Curator TorchScript does not supply per-atom virials.")
     for key in ("charges", "production_md", "force_closure"):
         if key in capabilities and type(capabilities[key]) is not bool:
             raise ValueError(f"LAMMPS capability {key} must be boolean.")
@@ -243,6 +245,9 @@ def _prepare_model(model, species, head, backend, uncertainty_spec):
         if len({getattr(rep, "requires_neighbor_species", False) for rep in reps}) > 1:
             raise ValueError("Ensemble members require incompatible ML-IAP ghost layouts.")
         method = "ensemble"
+    outputs = [p.energy, p.atomic_energy, p.forces, p.virial]
+    if backend in {"mliap", "native_cuda"}:
+        outputs.append("atomic_virial")
     return dict(
         schema=SCHEMA, version=VERSION, backend=backend, family=family,
         species=species, model_species=trained, ensemble_size=len(members),
@@ -250,7 +255,7 @@ def _prepare_model(model, species, head, backend, uncertainty_spec):
         cutoffs=dict(radial=radial, angular=angular), head=head,
         energy_derivative_scaling_version=1,
         scaling=dict(applied_in_payload=True, external_scale=1.0, external_shift=0.0),
-        capabilities=dict(outputs=[p.energy, p.atomic_energy, p.forces, p.virial],
+        capabilities=dict(outputs=outputs,
                           uncertainty=method, scalar_uncertainty=[], per_atom_uncertainty=[],
                           charges=False, force_closure=True, production_md=True),
     )

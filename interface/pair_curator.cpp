@@ -6,6 +6,7 @@
 #include "error.h"
 #include "force.h"
 #include "memory.h"
+#include "neighbor.h"
 #include "update.h"
 #include "utils.h"
 #ifdef CURATOR_HAS_MLIAP
@@ -145,7 +146,8 @@ void PairCurator::copy_contract() {
   reverse_comm_device = executor_->reverse_comm_device;
   fuse_force_clear_flag = executor_->fuse_force_clear_flag;
   atomic_energy_enable = executor_->atomic_energy_enable;
-  centroidstressflag = executor_->centroidstressflag;
+  // Directed edge gradients support the equal-split pair convention only.
+  centroidstressflag = CENTROID_NOTAVAIL;
   ghostneigh = executor_->ghostneigh; cutghost = executor_->cutghost;
   comm_forward = executor_->comm_forward; comm_reverse = executor_->comm_reverse;
 }
@@ -153,6 +155,12 @@ void PairCurator::init_style() {
   if (!executor_) error->all(FLERR, "Curator model has not been loaded");
   if (static_cast<bool>(force->newton_pair) == legacy_)
     error->all(FLERR, "Incompatible newton setting for Curator deployment");
+  if (neighbor->includegroup || neighbor->nex_type || neighbor->nex_group || neighbor->nex_mol)
+    error->all(FLERR, "Curator requires all atoms and a full neighbor list without exclusions");
+  if (atom->nbonds)
+    for (int i = 1; i <= 3; ++i)
+      if (force->special_lj[i] != 1.0 || force->special_coul[i] != 1.0)
+        error->all(FLERR, "Curator requires special_bonds lj/coul 1 1 1 for bonded systems");
   executor_->init(); copy_contract();
 }
 double PairCurator::init_one(int i, int j)
@@ -167,6 +175,10 @@ void PairCurator::compute(int eflag, int vflag) {
     error->all(FLERR, "Diagnostic Curator package only supports run 0");
   if (!legacy_ && (vflag & (VIRIAL_PAIR | VIRIAL_FDOTR)) && !model_.outputs.count("virial"))
     error->all(FLERR, "Curator package does not declare a global virial");
+  if (vflag & VIRIAL_CENTROID)
+    error->all(FLERR, "Curator does not support centroid/stress/atom");
+  if (!legacy_ && (vflag & VIRIAL_ATOM) && !model_.outputs.count("atomic_virial"))
+    error->all(FLERR, "Curator package does not declare per-atom virials");
   if (!legacy_ && (eflag & ENERGY_ATOM) && !model_.outputs.count("atomic_energy"))
     error->all(FLERR, "Curator package does not declare atomic energies");
   executor_->compute(eflag, vflag);

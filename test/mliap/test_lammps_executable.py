@@ -48,10 +48,14 @@ def _export(model, folder):
     return script
 
 
-def _invoke(folder, atoms, *, package="raw.pt", mapping="14", newton="off", fail=None, atomic=True):
+def _invoke(folder, atoms, *, package="raw.pt", mapping="14", newton="off", fail=None, atomic=True,
+            stress=None, extra=""):
     write(folder / "system.data", atoms, format="lammps-data", specorder=["Si"], masses=True)
     atomic_output = "compute local_e all pe/atom pair" if atomic else ""
     column = "c_local_e" if atomic else ""
+    if stress:
+        atomic_output += f"\ncompute s all {stress} NULL pair"
+        column += " " + " ".join(f"c_s[{k}]" for k in range(1, 7))
     (folder / "run.in").write_text(f"""units metal
 atom_style atomic
 boundary p p p
@@ -59,6 +63,7 @@ newton {newton}
 read_data system.data
 pair_style curator
 pair_coeff * * {package} {mapping}
+{extra}
 compute q all pressure NULL pair
 {atomic_output}
 thermo_style custom step pe c_q[1] c_q[2] c_q[3] c_q[4] c_q[5] c_q[6] vol
@@ -79,7 +84,10 @@ run 0
     values = np.loadtxt(folder / "dump", skiprows=9, ndmin=2)
     np.testing.assert_array_equal(values[:, 0], np.arange(1, len(atoms) + 1))
     # LAMMPS units metal, pressure in bar and volume in A^3.
-    return thermo[1], values[:, 1:4], thermo[2:8] * thermo[8] / 1.6021765e6, values[:, 4]
+    virial = thermo[2:8] * thermo[8] / 1.6021765e6
+    if stress:
+        np.testing.assert_allclose(-values[:, -6:].sum(axis=0) / 1.6021765e6, virial, atol=1e-10, rtol=0)
+    return thermo[1], values[:, 1:4], virial, values[:, 4]
 
 
 def _compare(actual, expected, *, atol=2e-10):
@@ -139,7 +147,8 @@ def test_v1_pair_style_and_packaged_fallback(model, tmp_path, backend):
     manifest = export_lammps_package(model, tmp_path / "package", species=["Si"], backend=backend)
     dtype = next(model.parameters()).dtype
     expected = _export(model, tmp_path)(AseDataReader(cutoff=4., default_dtype=dtype)(atoms))
-    result = _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on")
+    stress = None if backend == "torchscript" else "stress/atom"
+    result = _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on", stress=stress)
     _compare(result, expected, atol=3e-5 if dtype == torch.float32 else 2e-9)
 
 
@@ -152,6 +161,12 @@ def test_cpp_package_contract_is_checked_before_evaluation(model, tmp_path):
     original = json.loads(manifest.read_text())
     _invoke(tmp_path, atoms, package=manifest, mapping="P", newton="on", fail="type order")
     _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="off", fail="newton pair on")
+    for kind, reason in [("stress/atom", "per-atom virials"),
+                         ("centroid/stress/atom", "centroid/stress/atom")]:
+        _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on", stress=kind, fail=reason)
+    for extra in ("neigh_modify exclude type 1 1", "group some id 1\natom_modify first some\nneigh_modify include some"):
+        _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on",
+                extra=extra, fail="full neighbor list")
     for overrides, error in [
         ({"version": 2}, "version"),
         ({"cutoff": 3.5}, "cutoff"),

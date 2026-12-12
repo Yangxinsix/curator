@@ -169,6 +169,8 @@ run {steps}
     ("{elements}", "{atomic_numbers}", "species order"),
     ("{model_file}", "other.json", "model.json"),
     ("run {steps}", "run 3", "run 0"),
+    ("run {steps}", "compute s all stress/atom NULL pair", "atomic_virial"),
+    ("run {steps}", "compute s all centroid/stress/atom NULL", "centroid/stress/atom"),
 ])
 def test_package_rejects_incompatible_rendered_input(package, system, tmp_path, old, new, match):
     engine = LammpsEngine(

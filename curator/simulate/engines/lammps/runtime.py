@@ -66,7 +66,21 @@ def validate_package_input(
         raise ValueError("Expected a single pair_coeff * * for the Curator model package.")
     if (run_dir / coeffs[0][2]).resolve() != model_file.resolve():
         raise ValueError("pair_coeff must reference the selected model.json via {model_file}.")
-    validate_capabilities(manifest, species=coeffs[0][3:], required_outputs=("energy", "forces"))
+    required = {"energy", "forces"}
+    for args in commands.get("compute", []):
+        if len(args) < 3:
+            continue
+        style = args[2].removesuffix("/kk")
+        # Keep kinetic-only and non-pair computes independent of the pair style.
+        if style == "pe/atom" and (len(args) == 3 or "pair" in args[3:]):
+            required.add("atomic_energy")
+        if style in {"pressure", "stress/atom", "centroid/stress/atom"} and (
+            len(args) == 4 or {"pair", "virial"}.intersection(args[4:])
+        ):
+            if style == "centroid/stress/atom":
+                raise ValueError("Curator does not provide centroid/stress/atom.")
+            required.add("virial" if style == "pressure" else "atomic_virial")
+    validate_capabilities(manifest, species=coeffs[0][3:], required_outputs=required)
 
     capabilities = manifest["capabilities"]
     if not capabilities.get("production_md", True):

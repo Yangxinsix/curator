@@ -27,6 +27,7 @@
 
 #include "curator_cdesc.h"
 #include "mtp/mtp_cuda.h"
+#include "mtp/mtp_math.h"
 #include "nep/nep_cuda.h"
 
 #include <torch/types.h>
@@ -89,12 +90,15 @@ PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp
   execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
   datamask_read = X_MASK | F_MASK | TYPE_MASK;
   datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
-  report_memory_ = std::getenv("CURATOR_DESC_REPORT_MEMORY") != nullptr;
-  report_neighbor_stats_ =
-      std::getenv("CURATOR_DESC_REPORT_NEIGHBOR_STATS") != nullptr;
-  profile_stages_ = std::getenv("CURATOR_DESC_PROFILE_STAGES") != nullptr;
-  benchmark_device_virial_ =
-      std::getenv("CURATOR_DESC_BENCHMARK_DEVICE_VIRIAL") != nullptr;
+  centroidstressflag = CENTROID_NOTAVAIL;
+  const auto enabled = [lmp](const char *name) {
+    const auto *value = std::getenv(name);
+    return value && *value && utils::logical(FLERR, value, false, lmp);
+  };
+  report_memory_ = enabled("CURATOR_DESC_REPORT_MEMORY");
+  report_neighbor_stats_ = enabled("CURATOR_DESC_REPORT_NEIGHBOR_STATS");
+  profile_stages_ = enabled("CURATOR_DESC_PROFILE_STAGES");
+  benchmark_device_virial_ = enabled("CURATOR_DESC_BENCHMARK_DEVICE_VIRIAL");
   single_enable = 0;
   if (benchmark_device_virial_)
     d_benchmark_virial_ = Kokkos::View<EV_FLOAT, DeviceType>("curator_desc:benchmark_virial");
@@ -612,8 +616,7 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   // Neighbor::ncalls is monotonic within one run, but Neighbor::init resets it
   // before a new setup.  A same-timestep `run 0` can therefore rebuild the
   // LAMMPS list with the same (ncalls,lastcall) pair and new ghost indices.
-  // setupflag makes that lifecycle boundary explicit; normal MD steps remain
-  // also invalidate the cached indices on migration and atom sorting.
+  // Invalidate on setup, migration and sorting even when the shape is unchanged.
   const bool topology_rebuilt = update->setupflag || topology_ncalls_ != neighbor->ncalls ||
       topology_lastcall_ != neighbor->lastcall || topology_nextsort_ != atom->nextsort ||
       topology_list_ != list || cached_nlocal_ != nlocal || cached_nall_ != nall;
@@ -834,9 +837,13 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
 
   workspace_bytes_ = 0;
   for (const auto &tensor : output) workspace_bytes_ += tensor_bytes(tensor);
-  // descriptor_gradient and density_adjoint are transient native workspaces
-  // with the same sizes as descriptor and density (output[4:6]).
-  if (output.size() >= 6) workspace_bytes_ += tensor_bytes(output[4]) + tensor_bytes(output[5]);
+  // Include temporary adjoints in the workspace estimate, independently
+  // of the live outputs. The CUDA allocator can reserve additional memory.
+  if (model_kind_ == ModelKind::MTP) {
+    workspace_bytes_ += 2 * sizeof(float) * nlocal * species_.size() * n_max_ * mtp::kMomentSize;
+  } else if (output.size() >= 6) {
+    workspace_bytes_ += tensor_bytes(output[4]) + tensor_bytes(output[5]);
+  }
   atom_kk->modified(execution_space, F_MASK);
   report_memory_once();
 }
