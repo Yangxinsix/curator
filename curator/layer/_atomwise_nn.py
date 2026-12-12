@@ -484,11 +484,15 @@ class MultiDomainAtomwiseNN(nn.Module):
         node_feat: torch.Tensor,
         index: torch.Tensor,
         atom_idx: torch.Tensor,
+        node_mask: Optional[torch.Tensor] = None,
+        num_graphs: Optional[int] = None,
     ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
         node_feat_sub = node_feat.index_select(0, atom_idx)
         index_sub = index.index_select(0, atom_idx)
         out = module._compute(node_feat_sub)
-        return module._parse_outputs(out, index_sub), index_sub
+        if node_mask is not None:
+            out = torch.where(node_mask.index_select(0, atom_idx)[:, None], out, 0.0)
+        return module._parse_outputs(out, index_sub, num_graphs), index_sub
 
     def _init_combined(
         self,
@@ -539,13 +543,14 @@ class MultiDomainAtomwiseNN(nn.Module):
         node_feat = data[properties.node_feat]
         index = data[properties.image_idx]
         n_atoms = node_feat.shape[0]
-        n_graphs = int(index.max().item()) + 1 if index.numel() > 0 else 0
-
         atom_domain = self._split_domain_labels(data, n_atoms)
         if atom_domain is None:
             dom = self._get_domain(data)
             return self._call_domain_module(dom, data)
 
+        node_mask = data.get("node_mask")
+        capacity = data["graph_mask"].numel() if "graph_mask" in data else None
+        n_graphs = capacity if capacity is not None else (int(index.max().item()) + 1 if index.numel() else 0)
         atom_domain = atom_domain.to(torch.long)
         combined = None
         matched = torch.zeros((n_atoms,), dtype=torch.bool, device=node_feat.device)
@@ -558,7 +563,7 @@ class MultiDomainAtomwiseNN(nn.Module):
             if not torch.any(mask):
                 continue
             atom_idx = mask.nonzero(as_tuple=False).view(-1)
-            output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx)
+            output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx, node_mask, capacity)
             if combined is None:
                 combined = self._init_combined(output, module, n_atoms, n_graphs)
             self._scatter_outputs(combined, output, module, atom_idx)
@@ -574,7 +579,7 @@ class MultiDomainAtomwiseNN(nn.Module):
             fallback_dom = self.domains[0]
             for key, module in self.domain_modules.items():
                 if key == fallback_dom:
-                    output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx)
+                    output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx, node_mask, capacity)
                     self._scatter_outputs(combined, output, module, atom_idx)
                     break
 

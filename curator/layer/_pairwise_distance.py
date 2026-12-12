@@ -57,6 +57,7 @@ class PairwiseDistance(torch.nn.Module):
         self.infer_derivatives = compute_forces is None
         self.compute_forces = True if compute_forces is None else compute_forces
         self.batch_nl = None
+        self._default_neighbor_list = batch_neighbor_list is None
         if self.compute_neighbor_list:
             assert isinstance(cutoff, float), "Valid cutoff value must be provided for computing neighbor list!"
             self.batch_nl = (
@@ -67,7 +68,29 @@ class PairwiseDistance(torch.nn.Module):
     
     def forward(self, data: properties.Type) -> properties.Type:
         if self.batch_nl is not None:
-            data = self.batch_nl(data)
+            default_search = getattr(self, "_default_neighbor_list", False)
+            has_graph = properties.edge_idx in data and properties.edge_diff in data
+            if "edge_mask" in data:
+                if not default_search:
+                    raise ValueError(
+                        "Cannot rebuild padded edges with a custom neighbor list. "
+                        "Apply it before padding and set compute_neighbor_list=False."
+                    )
+                if not has_graph:
+                    raise ValueError("Padded batches require precomputed edge_idx and edge_diff")
+            elif not (default_search and has_graph and "targets" in data and "masks" in data):
+                # Curator's collator always supplies targets and masks, even
+                # without labels. Respect its graph (including max_neighbors)
+                # but rebuild raw MD inputs, which can still hold stale edges.
+                data = self.batch_nl(data)
+            elif (self.compute_distance_from_R and properties.cell in data
+                  and properties.cell_shift not in data and properties.cell_displacements not in data):
+                # Some readers only store image-corrected edge vectors. Recover
+                # fixed Cartesian offsets exactly as prepare_padded_edges does.
+                edge = data[properties.edge_idx]
+                pos = data[properties.positions]
+                delta = pos[edge[:, 1]] - pos[edge[:, 0]]
+                data[properties.cell_displacements] = (data[properties.edge_diff] - delta).detach()
             
         if self.compute_distance_from_R:
             if self.compute_forces:

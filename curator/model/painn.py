@@ -110,9 +110,8 @@ class Painn(Representation):
         n_local: Optional[int] = None,
         n_ghost: Optional[int] = None,
     ) -> properties.Type:
-        # add mask for local interaction part
         mask = data.get("edge_mask")
-        edge_cache = self._apply_cutoff_mask(data, self.cutoff) if mask is None else None
+        edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         node_scalar = self.atom_embedding(data[properties.Z])
         total_atoms = node_scalar.shape[0]

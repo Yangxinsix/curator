@@ -320,10 +320,10 @@ class MACE(Representation):
         n_local: Optional[int] = None,
         n_ghost: Optional[int] = None,
     ) -> properties.Type:
-        # add mask for local interaction part
         edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         for m in self.embeddings.values():
             data = m(data)
+        self._mask_edge_embeddings(data, self.cutoff)
         
         data[properties.node_embedding] = data[properties.node_feat]        # store node embedding for some modules (charge equilibration)
         

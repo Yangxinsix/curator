@@ -1,7 +1,7 @@
 from torch import nn
 import torch
 from curator.data import properties
-from typing import Optional
+from typing import List, Optional
 import math
 try:
     from torch_scatter import scatter_add
@@ -9,10 +9,21 @@ except ImportError:
     from curator.utils import scatter_add
 from scipy import constants
 
+
+def _active_nodes(data: properties.Type) -> Optional[torch.Tensor]:
+    """A masked replica can contain atoms even when its graph is inactive."""
+    mask = data.get("node_mask")
+    if "graph_mask" in data:
+        active = data["graph_mask"][data[properties.image_idx]]
+        mask = active if mask is None else mask & active
+    return mask
+
+
 class EwaldSummation(nn.Module):
     """
     Calculate Ewald summation given atomic charges.
     """
+    __constants__ = ["CONV_FACT"]
     CONV_FACT = 1e10 * constants.e / (4 * math.pi * constants.epsilon_0)        # convert units to eV
     def __init__(
         self,
@@ -28,36 +39,47 @@ class EwaldSummation(nn.Module):
         self.accf = math.sqrt(math.log(10**acc_factor))
         self.alpha = alpha
         self.cutoff = cutoff or self.accf / self.alpha
-        self.k_cutoff = k_cutoff or 2 * self.alpha * self.accf
+        self.k_cutoff = float(k_cutoff or 2 * self.alpha * self.accf)
 
-    def forward(self, data: properties.Type, ewald_kernel: Optional[torch.Tensor] = None) -> properties.Type:
-        # screen neighbor list
-        mask = data[properties.edge_dist] < self.cutoff
-        edge_dist = data[properties.edge_dist][mask]
-        edge_idx = data[properties.edge_idx][mask]
+    def forward(self, data: properties.Type, ewald_kernel: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if properties.cell not in data:
+            raise ValueError("Ewald summation requires a periodic cell for each system")
+        edge_dist = data[properties.edge_dist]
+        edge_idx = data[properties.edge_idx]
+        charges = data[properties.atomic_charge]
+        positions = data[properties.positions]
+        counts = data[properties.n_atoms]
+        mask = edge_dist < self.cutoff
+        if "edge_mask" in data:
+            mask = mask & data["edge_mask"]
+        active = _active_nodes(data)
+        if active is not None:
+            charges = torch.where(active, charges, 0.0)
+            positions = torch.where(active[:, None], positions, 0.0)
+            mask = mask & active[edge_idx[:, 0]] & active[edge_idx[:, 1]]
 
-        E_real = self.real_space_energy(
-            edge_dist,
-            edge_idx,
-            data[properties.atomic_charge],
+        real = self.real_space_energy(edge_dist, edge_idx, charges, mask)
+        reciprocal = self.reciprocal_space_energy(
+            data[properties.cell], counts, positions, charges, data.get("graph_mask")
         )
+        local = scatter_add(real + self.self_energy(charges), data[properties.image_idx],
+                            dim=0, dim_size=counts.numel())
+        return local + reciprocal
 
-        E_recip = self.reciprocal_space_energy(
-            data[properties.cell],
-            data[properties.n_atoms],
-            data[properties.positions],
-            data[properties.atomic_charge],
-        )
+    def _screened_inverse(self, distances: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
+        # Dummy self edges can be exactly zero. Mask before division, since
+        # masking an infinite result afterwards still poisons the backward pass.
+        if mask is not None:
+            distances = torch.where(mask, distances, 1.0)
+        screened = torch.erfc(self.alpha * distances) / distances
+        return screened if mask is None else torch.where(mask, screened, 0.0)
 
-        E_self = self.self_energy(data[properties.atomic_charge])
-
-        return scatter_add(E_real + E_self, data[properties.image_idx], dim=0) + E_recip
-        
     def real_space_energy(
         self,
         edge_dist,
         edge_idx,
         atomic_charges,
+        mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Compute the real-space (short-range) part of the Ewald sum:
@@ -67,7 +89,7 @@ class EwaldSummation(nn.Module):
 
         Neighbor list is obtained from elsewhere
         """
-        dist = torch.erfc(self.alpha * edge_dist) / edge_dist
+        dist = self._screened_inverse(edge_dist, mask)
         E_real = atomic_charges[edge_idx[:, 0]] * atomic_charges[edge_idx[:, 1]] * dist
         E_real = 1 / 2 * scatter_add(
             E_real,
@@ -76,7 +98,14 @@ class EwaldSummation(nn.Module):
             out=torch.zeros_like(atomic_charges),
         )     # double counted
 
-        return E_real * EwaldSummation.CONV_FACT
+        return E_real * self.CONV_FACT
+
+    @staticmethod
+    def _prefactor(cell: torch.Tensor) -> torch.Tensor:
+        volume = (cell[0] * cell[1].cross(cell[2], dim=-1)).sum().abs()
+        if not bool(torch.isfinite(volume) & (volume > 0)):
+            raise ValueError("Ewald summation requires a finite, nonsingular periodic cell")
+        return 2.0 * math.pi / volume
 
     def reciprocal_space_energy(
         self, 
@@ -84,6 +113,7 @@ class EwaldSummation(nn.Module):
         num_atoms,
         positions,
         atomic_charges,
+        graph_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Perform the reciprocal space summation. The calculation is based on:
@@ -94,17 +124,21 @@ class EwaldSummation(nn.Module):
         Returns one reciprocal-space energy per structure in the batch.
         """
         cell = cell.reshape(-1, 3, 3)
-        volumes = torch.abs(torch.sum(cell[:, 0] * cell[:, 1].cross(cell[:, 2], dim=-1), dim=1))
-        prefactor = 2.0 * math.pi / volumes
-
         offset = 0
-        E_recip_list = []
-        for c, n, p in zip(cell, num_atoms, prefactor):
-            # get positions and volumes
-            n = n.item()
-            pos = positions[offset:offset+n]      # (N,3)
-            q = atomic_charges[offset:offset+n]
+        E_recip_list: List[torch.Tensor] = []
+        for i in range(num_atoms.numel()):
+            n = int(num_atoms[i].item())
+            start = offset
             offset += n
+            # Advance over masked replicas but never divide by their volume
+            # or invert their cells. Empty bucket slots have no atoms at all.
+            if n == 0 or (graph_mask is not None and not bool(graph_mask[i])):
+                E_recip_list.append(positions.new_zeros(()))
+                continue
+            c = cell[i]
+            p = self._prefactor(c)
+            pos = positions[start:offset]
+            q = atomic_charges[start:offset]
 
             # calculate structure factor: rho(k) = sum_j q_j exp(i k dot r_j)
             k_vec, k_sq = self.get_reciprocal_k_vectors(c, self.k_cutoff)   # (M,3), (M,)
@@ -122,7 +156,7 @@ class EwaldSummation(nn.Module):
             E_recip_list.append(torch.sum(damping * rho_sq / k_sq) * p)
 
         E_recip = torch.stack(E_recip_list)
-        return E_recip * EwaldSummation.CONV_FACT
+        return E_recip * self.CONV_FACT
     
     def self_energy(self, atomic_charges) -> torch.Tensor: 
         """
@@ -136,7 +170,7 @@ class EwaldSummation(nn.Module):
         sum_q_sq = atomic_charges ** 2
         E_self = - self.alpha / math.sqrt(math.pi) * sum_q_sq
 
-        return E_self * EwaldSummation.CONV_FACT
+        return E_self * self.CONV_FACT
 
     def get_ewald_kernel(
         self,
@@ -145,6 +179,8 @@ class EwaldSummation(nn.Module):
         positions,
         edge_dist,
         edge_idx,
+        graph_mask: Optional[torch.Tensor] = None,
+        edge_mask: Optional[torch.Tensor] = None,
     ):
         """
         Return one per-structure kernel K in eV such that 0.5 * q^T K q
@@ -152,24 +188,26 @@ class EwaldSummation(nn.Module):
         """
         # reciprocal part
         cell = cell.reshape(-1, 3, 3)
-        volumes = torch.abs(torch.sum(cell[:, 0] * cell[:, 1].cross(cell[:, 2], dim=-1), dim=1))
-        prefactor = 2.0 * math.pi / volumes
-
-        # real part
-        dist = torch.erfc(self.alpha * edge_dist) / edge_dist
-
         offset = 0
         kernel_list = []
-        for c, n, p in zip(cell, num_atoms, prefactor):
-            # get positions and volumes
-            n = n.item()
-            pos = positions[offset:offset+n]      # (N,3)
+        for i in range(num_atoms.numel()):
+            n = int(num_atoms[i].item())
+            if n == 0 or (graph_mask is not None and not bool(graph_mask[i])):
+                kernel_list.append(edge_dist.new_zeros((n, n)))
+                offset += n
+                continue
+            c = cell[i]
+            p = self._prefactor(c)
+            pos = positions[offset:offset+n]
             local_mask = (edge_idx[:, 0] >= offset) & (edge_idx[:, 0] < offset + n)
+            if edge_mask is not None:
+                local_mask = local_mask & edge_mask
             local_edges = edge_idx[local_mask] - offset
-            local_dist = dist[local_mask]
+            distances = edge_dist[local_mask]
+            local_dist = self._screened_inverse(distances, distances < self.cutoff)
 
             # real part
-            real_per_image = torch.zeros((n, n), dtype=dist.dtype, device=dist.device)
+            real_per_image = torch.zeros((n, n), dtype=edge_dist.dtype, device=edge_dist.device)
             if local_edges.numel() > 0:
                 real_per_image.index_put_(
                     (local_edges[:, 0], local_edges[:, 1]),
@@ -181,7 +219,7 @@ class EwaldSummation(nn.Module):
             # calculate structure factor: rho(k) = sum_j q_j exp(i k dot r_j)
             k_vec, k_sq = self.get_reciprocal_k_vectors(c, self.k_cutoff)   # (M,3), (M,)
             if k_sq.numel() == 0:
-                recip_per_image = torch.zeros((n, n), dtype=dist.dtype, device=dist.device)
+                recip_per_image = torch.zeros((n, n), dtype=edge_dist.dtype, device=edge_dist.device)
             else:
                 k_dot_r = pos @ k_vec.T
                 phase_diff = k_dot_r.unsqueeze(1) - k_dot_r.unsqueeze(0)
@@ -196,15 +234,15 @@ class EwaldSummation(nn.Module):
             # add up self part
             kernel_matrix = real_per_image + recip_per_image + torch.eye(
                 n,
-                dtype=dist.dtype,
-                device=dist.device,
+                dtype=edge_dist.dtype,
+                device=edge_dist.device,
             ) * (-2.0 * self.alpha / math.sqrt(math.pi))
-            kernel_list.append(kernel_matrix * EwaldSummation.CONV_FACT)
+            kernel_list.append(kernel_matrix * self.CONV_FACT)
 
         return kernel_list
 
-    @classmethod
-    def get_reciprocal_k_vectors(cls, cell, k_cut):
+    @staticmethod
+    def get_reciprocal_k_vectors(cell: torch.Tensor, k_cut: float):
         """
         Generate all reciprocal vectors k = B @ n such that |k| <= k_cut.
         

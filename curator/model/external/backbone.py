@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from curator.data import properties
+from curator.data.padding import physical_batch
 from curator.layer import AtomwiseNN
 from curator.layer.utils import find_layer_by_name_recursive
 from curator.model.base import Representation
@@ -299,14 +300,7 @@ class ExternalBackboneRepresentation(Representation):
             rep_config["readout"] = readout
         return rep_config
 
-    def forward(self, data: properties.Type) -> properties.Type:
-        if self._feature_capture is not None:
-            self._feature_capture.clear()
-        if properties.image_idx not in data:
-            data[properties.image_idx] = build_image_index(
-                data[properties.n_atoms],
-                data[properties.positions].device,
-            )
+    def _project(self, data: properties.Type) -> torch.Tensor:
         native_batch = self._build_native_batch(data)
         try:
             backbone_dtype = next(self.backbone.parameters()).dtype
@@ -319,7 +313,51 @@ class ExternalBackboneRepresentation(Representation):
         backbone_output = self.backbone(native_batch)
         feature_tensor = self._resolve_feature_tensor(native_batch, backbone_output)
         node_features = self._coerce_node_features(feature_tensor, native_batch, data)
-        projected = self.projection(node_features)
+        return self.projection(node_features)
+
+    def _empty_projection(self, data: properties.Type) -> torch.Tensor:
+        # A repeated DDP batch has no physical nodes. Calling an opaque
+        # backbone with an empty graph can fail or update normalization state.
+        # Empty sums preserve zero gradients without reading any dummy values.
+        positions = data[properties.positions]
+        geometry = positions[:0].sum() + data[properties.edge_diff][:0].sum()
+        zero = positions.new_zeros(())
+        for module in (self.backbone, self.projection):
+            for parameter in module.parameters():
+                if parameter.requires_grad and not torch.nn.parameter.is_lazy(parameter):
+                    zero = zero + parameter.unsqueeze(0)[:0].sum()
+        features = positions.new_zeros((len(positions), self.feature_dim), dtype=self.projection.weight.dtype)
+        return features + geometry * zero
+
+    def forward(self, data: properties.Type) -> properties.Type:
+        if self._feature_capture is not None:
+            self._feature_capture.clear()
+        if properties.image_idx not in data:
+            data[properties.image_idx] = build_image_index(
+                data[properties.n_atoms],
+                data[properties.positions].device,
+            )
+
+        # Third-party graph formats have no Curator masks. This boundary is
+        # intentionally eager: slice the physical prefix before conversion,
+        # then restore full capacity after the projection (including its bias).
+        if "node_mask" in data or "edge_mask" in data:
+            if not all(key in data for key in ("graph_mask", "node_mask", "edge_mask")):
+                raise ValueError("Padded external backbones require graph_mask, node_mask and edge_mask.")
+            physical = physical_batch(data)
+            nodes = len(physical[properties.atomic_numbers])
+            if int(physical[properties.n_atoms].sum()) != nodes:
+                raise ValueError("External backbone graph_mask and node_mask select different atom counts.")
+            if (properties.n_pairs in physical and
+                    int(physical[properties.n_pairs].sum()) != len(physical[properties.edge_idx])):
+                raise ValueError("External backbone graph_mask and edge_mask select different edge counts.")
+            if nodes:
+                features = self._project(physical)
+                projected = nn.functional.pad(features, (0, 0, 0, len(data[properties.atomic_numbers]) - nodes))
+            else:
+                projected = self._empty_projection(data)
+        else:
+            projected = self._project(data)
         data[properties.node_embedding] = projected
         data[properties.node_feat] = projected
         data = self.readout(data)

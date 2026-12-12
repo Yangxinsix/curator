@@ -56,11 +56,17 @@ class MACEReadoutAdapter(nn.Module):
             node_es_list.append(node_es.squeeze(-1))
 
         node_energy = torch.sum(torch.stack(node_es_list, dim=0), dim=0)
+        if "node_mask" in data:
+            mask = data["node_mask"]
+            while mask.dim() < node_energy.dim():
+                mask = mask.unsqueeze(-1)
+            node_energy = torch.where(mask, node_energy, 0.0)
         if properties.image_idx not in data:
             data[properties.image_idx] = torch.zeros(
                 node_energy.shape[0],
                 dtype=torch.long,
                 device=node_energy.device,
             )
-        data[properties.energy] = scatter_add(node_energy, data[properties.image_idx], dim=0)
+        capacity = data["graph_mask"].numel() if "graph_mask" in data else None
+        data[properties.energy] = scatter_add(node_energy, data[properties.image_idx], dim=0, dim_size=capacity)
         return data
