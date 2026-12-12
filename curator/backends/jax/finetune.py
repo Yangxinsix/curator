@@ -151,6 +151,9 @@ class FineTune:
             effective[name] = effective[name] + (params[a] @ params[b]) * (self.alpha / rank)
         return effective
 
+    def atomic_charge(self, params, batch, positions):
+        return self.base.atomic_charge(self.effective_params(params), batch, positions)
+
     def residual_forces(self, params, batch):
         return self.base.residual_forces(self.effective_params(params), batch)
 

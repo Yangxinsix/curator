@@ -65,6 +65,9 @@ class MultiDomain:
     def energy(self, params, batch, positions):
         return self.base.energy(self._select(params, batch), batch, positions)
 
+    def atomic_charge(self, params, batch, positions):
+        return self.base.atomic_charge(self._select(params, batch), batch, positions)
+
     def residual_forces(self, params, batch):
         return self.base.residual_forces(self._select(params, batch), batch)
 
@@ -93,6 +96,10 @@ def model_from_spec(spec):
 
 
 def check_species(spec, frames):
+    if spec.get("name") == "qeq":
+        for frame in frames:
+            if frame.pbc.any() and (not frame.pbc.all() or abs(np.linalg.det(frame.cell)) < 1e-10):
+                raise ValueError("JAX QEq requires isolated structures or nonsingular 3D periodic cells")
     if spec.get("name", "painn") in ("painn", "qeq"):
         return
     unknown = {int(z) for frame in frames for z in frame.numbers} - set(spec["species"])

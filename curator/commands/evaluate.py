@@ -83,7 +83,7 @@ def evaluate_main(argv: Optional[List[str]] = None):
 
     def _is_hydra_args(args: List[str]) -> bool:
         argparse_flags = {
-            "--training-backend", "-d", "--data", "-m", "--model", "--device", "--out", "--no-plot",
+            "--domain", "--properties", "--training-backend", "-d", "--data", "-m", "--model", "--device", "--out", "--no-plot",
             "--save-data", "--batch-size", "--num-workers", "--pin-memory",
             "--benchmark", "--benchmark-warmup-batches",
         }
@@ -110,6 +110,8 @@ def evaluate_main(argv: Optional[List[str]] = None):
         parser.add_argument("-d", "--data", dest="datapath", nargs="+", help="Dataset path(s)")
         parser.add_argument("-m", "--model", dest="model_path", nargs="+", help="Model checkpoint or run directory path(s)")
         parser.add_argument("--training-backend", choices=["torch", "jax"], default="torch")
+        parser.add_argument("--domain", help="Readout name for a multi-domain JAX model")
+        parser.add_argument("--properties", nargs="+", help="JAX observables to evaluate")
         parser.add_argument("--device", type=str, default=None, help="Device for evaluation (Torch defaults to cuda, JAX to cpu)")
         parser.add_argument("--out", type=str, default="evaluate", help="Base output directory (default: ./evaluate)")
         parser.add_argument("--no-plot", action="store_true", help="Disable plotting")
@@ -130,6 +132,8 @@ def evaluate_main(argv: Optional[List[str]] = None):
     args = _parse_args(argv)
 
     ensure_resolvers()
+    if args.training_backend != "jax" and (args.domain or args.properties):
+        raise ValueError("--domain and --properties require --training-backend jax")
 
     datapath = args.datapath or args.dataset
     model_path = args.model_path or args.model
@@ -142,6 +146,7 @@ def evaluate_main(argv: Optional[List[str]] = None):
     # reader and result writer. Keep the argparse output directory convention.
     cfg = read_user_config({
         "training_backend": args.training_backend,
+        "jax": {"domain": args.domain, "properties": args.properties or []},
         "device": args.device,
         "run_path": args.out,
         "datapath": datapath,

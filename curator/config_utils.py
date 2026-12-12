@@ -231,6 +231,10 @@ def read_user_config(
                 for k, v in d.items():
                     override_list.append(f"{k}={v}")
 
+    # Scalar policy names select a Hydra group, including its optimizer defaults.
+    if config_name in ("train", "train.yaml") and isinstance(user_cfg.get("finetune"), str):
+        override_list.append("finetune=" + user_cfg.pop("finetune"))
+
     for path in sorted(converted_fields):
         override_list.append(f"~{path}")
 
