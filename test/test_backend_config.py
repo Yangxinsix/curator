@@ -44,3 +44,17 @@ def test_backend_and_wrapper_are_independent():
     assert cfg.jax.buckets[0].edges == 2560
     with pytest.raises(ValueError, match="training_backend"):
         read_user_config(overrides=["training_backend=cueq"])
+
+
+def test_only_requested_derivatives_require_differentiable_edges():
+    from curator.layer import GradientOutput, PairwiseDistance
+    from curator.model import NeuralNetworkPotential, Painn
+
+    automatic = PairwiseDistance()
+    explicit = PairwiseDistance(compute_forces=True)
+    model = NeuralNetworkPotential(Painn(1, 8, 5.), [automatic, explicit])
+    assert not automatic.compute_forces and explicit.compute_forces
+    model.output_modules.append(GradientOutput(model_outputs=["stress"]))
+    assert automatic.compute_forces
+    model.set_energy_derivative_scaling(0)
+    assert automatic.compute_forces

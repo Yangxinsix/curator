@@ -41,16 +41,18 @@ class PairwiseDistance(torch.nn.Module):
         self,
         compute_neighbor_list: bool = False,
         compute_distance_from_R: bool = False,
-        compute_forces: bool = True,
+        compute_forces: Optional[bool] = None,
         cutoff: Optional[float] = None,
         batch_neighbor_list: Optional[BatchNeighborList] = None,
     ) -> None:
         super().__init__()
         self.compute_neighbor_list = compute_neighbor_list
         self.compute_distance_from_R = compute_distance_from_R
-        self.compute_forces = compute_forces
+        # A standalone transform retains the historical differentiable default.
+        # The owning potential can opt out when it knows no derivative is needed.
+        self.infer_derivatives = compute_forces is None
+        self.compute_forces = True if compute_forces is None else compute_forces
         self.batch_nl = None
-        # TODO: instantiate neighbor list
         if self.compute_neighbor_list:
             assert isinstance(cutoff, float), "Valid cutoff value must be provided for computing neighbor list!"
             self.batch_nl = (

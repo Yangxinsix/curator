@@ -16,6 +16,7 @@ from .common import (
     torch_load_compat,
 )
 from .deploy import deploy
+from .training_artifacts import save_training_manifest
 from .hydra_entrypoints import train, tmp_train, tmptrain
 from ..config_utils import command_config
 
@@ -464,7 +465,8 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
 
     trainer.fit(model=task, datamodule=datamodule, ckpt_path=loaded.resume_from)
 
-    if config.deploy_model:
+    save_training_manifest(config, datamodule, task.model, trainer=trainer)
+    if config.deploy_model and trainer.is_global_zero:
         best_model = find_best_model(run_path=config.run_path + "/model_path")
         if best_model is None:
             if getattr(trainer, "fast_dev_run", False):
@@ -523,6 +525,7 @@ def _temporary_loop(config, model, datamodule):
         on_validation_end=save_best,
     )
 
+    save_training_manifest(config, datamodule, model, best_path=best_path if best < float("inf") else None)
     if config.deploy_model:
         if best == float("inf"):
             log.warning("Skipping deployment because validation produced no finite score.")

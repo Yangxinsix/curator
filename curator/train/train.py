@@ -1,25 +1,11 @@
 import torch
 from collections.abc import Mapping
 
+from curator.data.collate_atoms_data import move_atoms_batch as move_batch
 from .reduction import loss_fn
 import logging
 
 logger = logging.getLogger(__name__)
-
-def move_batch(batch, device):
-    """Move tensor fields once. Keep aliased targets and non-tensor metadata intact."""
-    if not isinstance(batch, dict):
-        return batch
-    moved = {key: val.to(device, non_blocking=True) if torch.is_tensor(val) else val
-             for key, val in batch.items()}
-    for name in ("targets", "masks"):
-        if name in batch:
-            moved[name] = {
-                key: moved[key] if value is batch.get(key) else value.to(device, non_blocking=True)
-                for key, value in batch[name].items()
-            }
-    return moved
-
 
 def run_step(model, batch, outputs, rescale_layers, device, optimizer=None, stage='train'):
     """

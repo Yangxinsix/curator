@@ -287,6 +287,13 @@ class NeuralNetworkPotential(nn.Module):
                 continue
             producers.update(dict.fromkeys(keys, index))
 
+        # This declaration is independent of whether derivatives are rescaled.
+        if hasattr(self.representation, "compute_edge_derivatives"):
+            self.representation.compute_edge_derivatives = bool(producers)
+        for module in self.input_modules:
+            if getattr(module, "infer_derivatives", False):
+                module.compute_forces = bool(producers)
+
         if self.energy_derivative_scaling_version == 0:
             producers.clear()
 
