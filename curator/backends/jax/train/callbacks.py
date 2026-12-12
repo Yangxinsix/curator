@@ -39,7 +39,8 @@ def resolve(trainer):
         extra = set(entry) - _SUPPORTED[name] - {"_target_"}
         if extra:
             raise ValueError(f"Unsupported JAX {name} options: {sorted(extra)}")
-        if entry.get("mode", "min") not in ("min", "max") or not entry.get("monitor", _DEFAULT):
+        monitor = entry.get("monitor", _DEFAULT)
+        if entry.get("mode", "min") not in ("min", "max") or not isinstance(monitor, str) or not monitor.strip():
             raise ValueError(f"JAX {name} requires a monitor and mode min or max")
         patience = entry.get("patience", 0)
         if type(patience) is not int or patience < 0 or not math.isfinite(entry.get("min_delta", 0.)):
@@ -89,6 +90,8 @@ def settings(cfg, callbacks):
     }
     if "callbacks" in trainer and not stop:
         options["patience"] = None
+    if options["patience"] is not None and trainer.get("min_epochs"):
+        options["min_epochs"] = trainer["min_epochs"]
     if "scheduler" in task and task["scheduler"] is None:
         options["lr_patience"] = None
     default = cfg.get("monitor", _DEFAULT)
@@ -99,9 +102,12 @@ def settings(cfg, callbacks):
         monitor = task.get("scheduler_monitor", default)
         if monitor != _DEFAULT:
             options["scheduler_monitor"] = monitor
-    if any(k in options for k in ("stop", "best", "scheduler_monitor")) and (
-        cfg["jax"].get("torchmetrics") is True or torchmetrics.enabled(cfg)
-    ):
+    monitors = [options[key]["monitor"] for key in ("stop", "best") if key in options]
+    if "scheduler_monitor" in options:
+        monitors.append(options["scheduler_monitor"])
+    # Physical scores use native component sums regardless of logger settings.
+    configured = any(not (m.endswith("_global") or "/domain/" in m) for m in monitors)
+    if configured and (cfg["jax"].get("torchmetrics") is True or torchmetrics.enabled(cfg)):
         # Changing the definition of a monitored metric invalidates saved scores.
         outputs = task.get("outputs") or []
         entries = outputs.values() if isinstance(outputs, dict) else outputs
@@ -109,7 +115,7 @@ def settings(cfg, callbacks):
     return options
 
 
-def policy(settings, min_epochs=0):
+def policy(settings):
     def monitor(key):
         spec = settings.get(key, {})
         return Monitor(spec.get("monitor", _DEFAULT), spec.get("mode", "min"))
@@ -117,7 +123,7 @@ def policy(settings, min_epochs=0):
     return Policy(
         checkpoint=monitor("best"),
         early_stopping=monitor("stop") if settings["patience"] is not None else None,
-        patience=settings["patience"] or 0, min_delta=settings["min_delta"], min_epochs=min_epochs,
+        patience=settings["patience"] or 0, min_delta=settings["min_delta"], min_epochs=settings.get("min_epochs", 0),
     )
 
 
@@ -128,10 +134,10 @@ def restore_reporting(cfg, saved):
     if options.get("torchmetrics") is None:
         if "metrics" in old:
             options["torchmetrics"] = True
-        elif "stop" in old or "best" in old or "scheduler_monitor" in old:
-            options["torchmetrics"] = False
         elif "reporting" in saved:
             options["torchmetrics"] = saved["reporting"].get("torchmetrics")
+        elif "stop" in old or "best" in old or "scheduler_monitor" in old:
+            options["torchmetrics"] = False
         elif "torchmetrics" not in options:
             options["torchmetrics"] = False
     if "lightning_logger" not in options and "reporting" not in saved:

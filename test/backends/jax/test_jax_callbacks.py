@@ -35,10 +35,20 @@ def test_max_monitor_and_missing_value():
     ({"_target_": "pytorch_lightning.callbacks.ModelCheckpoint", "save_top_k": 3}, "save_top_k"),
     ({"_target_": "other.EarlyStopping"}, "other.EarlyStopping"),
     ({"_target_": "pytorch_lightning.callbacks.EarlyStopping", "mode": "auto"}, "mode"),
+    ({"_target_": "pytorch_lightning.callbacks.ModelCheckpoint", "monitor": 2}, "monitor"),
 ])
 def test_unsupported_callbacks_fail_during_preflight(entry, reason):
     with pytest.raises(ValueError, match=reason):
         runner.validate_config({"trainer": {"callbacks": [entry]}})
+
+
+@pytest.mark.parametrize("field", ["val_check_interval", "limit_train_batches", "limit_val_batches"])
+def test_one_batch_is_distinct_from_a_full_epoch(field):
+    cfg = {"data": {"datapath": "sample.traj"}, "trainer": {field: 1}}
+    with pytest.raises(ValueError, match=field):
+        runner.validate_config(cfg)
+    cfg["trainer"][field] = 1.0
+    runner.validate_config(cfg)
 
 
 def test_failed_run_finalizes_logger(tmp_path, monkeypatch):
@@ -92,6 +102,19 @@ def test_resume_rejects_switching_custom_metric_to_native_by_explicit_opt_out():
     assert "metrics" not in _settings(cfg)
     with pytest.raises(ValueError, match="settings changed"):
         checkpoint.verify_resume(saved, {"settings": _settings(cfg)})
+
+
+@pytest.mark.parametrize("name", ["val_forces_rmse_global", "val_energy_mae_pa/domain/target"])
+def test_physical_monitor_is_independent_of_reporting_on_resume(name):
+    from curator.backends.jax.tasks import torchmetrics
+
+    cfg = _monitor_cfg(monitor=name)
+    saved = {"settings": _settings(cfg), "reporting": {"torchmetrics": True}}
+    assert "metrics" not in saved["settings"]
+    callbacks.restore_reporting(cfg, saved)
+    assert torchmetrics.enabled(cfg)
+    cfg["jax"].update(torchmetrics=False, lightning_logger=False)
+    assert _settings(cfg) == saved["settings"]
 
 
 @pytest.mark.parametrize("flag", [None, True])

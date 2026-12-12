@@ -120,6 +120,9 @@ def verify_resume(saved, identity):
     else:
         sampler = {name: {"sampling": None, **spec} for name, spec in sampler.items()}
     saved = {**saved, "sampler": sampler}
+    # Earlier checkpoints did not record the lower bound on stopping.
+    if "reporting" not in saved and "min_epochs" in identity.get("settings", {}):
+        saved["settings"] = {"min_epochs": identity["settings"]["min_epochs"], **saved["settings"]}
     for key, value in to_jsonable(identity).items():
         if saved.get(key) != value:
             raise ValueError(f"Cannot resume JAX checkpoint: {key} changed")

@@ -146,7 +146,8 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
     targets = tuple(t for t in targets if not t.only_train)
     selected = {t.name: weights[t.name] for t in targets}
     scores = {t.name: _Score(t.prediction) for t in targets}
-    per_atom = {t.name for t in targets if t.prediction == "energy" or t.per_atom_metrics}
+    per_atom = {t.name for t in targets if t.prediction == "energy" or t.per_atom_metrics
+                or (t.per_atom and t.prediction in ("stress", "virial"))}
     extra = {
         key: {name: metric.clone() for name, metric in group.items()}
         for key, group in (torchmetrics or {}).items() if key in selected

@@ -113,9 +113,12 @@ def _task(cfg, name):
 
 
 def _trainer(trainer, options):
-    for key in ("num_nodes", "check_val_every_n_epoch", "val_check_interval",
-                "limit_train_batches", "limit_val_batches"):
+    for key in ("num_nodes", "check_val_every_n_epoch"):
         _require(trainer.get(key, 1) == 1, "trainer." + key, "requires 1 (local devices and full epochs)")
+    for key in ("val_check_interval", "limit_train_batches", "limit_val_batches"):
+        value = trainer.get(key, 1.0)
+        _require(isinstance(value, float) and value == 1.0, "trainer." + key,
+                 "requires 1.0 (full epochs). An integer specifies a batch count.")
     for key in ("devices", "accumulate_grad_batches", "max_epochs"):
         _require(_positive(trainer.get(key, 1)), "trainer." + key, "requires a positive integer")
     minimum = trainer.get("min_epochs")
@@ -164,6 +167,8 @@ def validate_config(config, *, evaluate=False):
 
     for key in ("data", "model", "task", "trainer"):
         cfg.setdefault(key, {})
+    monitor = cfg.get("monitor", "val_total_loss")
+    _require(isinstance(monitor, str) and monitor.strip(), "monitor", "requires a metric name")
     loggers.logger_spec(cfg)
     torchmetrics.enabled(cfg)
     _task(cfg, _model(cfg))

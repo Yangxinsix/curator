@@ -90,7 +90,7 @@ def _train(cfg, devices):
     validation = tuple(t for t in targets if not t.only_train)
     policies = callbacks.resolve(cfg["trainer"])
     settings = callbacks.settings(cfg, policies)
-    policy = callbacks.policy(settings, cfg["trainer"].get("min_epochs") or 0)
+    policy = callbacks.policy(settings)
     groups = settings["optimizer_groups"]
     tx = optim.optimizer(
         **settings["optimizer"], amsgrad=settings["amsgrad"], lr=settings["lr"], optimizer_groups=groups,

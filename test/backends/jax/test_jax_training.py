@@ -163,3 +163,26 @@ def test_early_v2_resume_only_defaults_inactive_sampling(multi):
     assert saved["sampler"] == sampler()
     with pytest.raises(ValueError, match="sampler changed"):
         checkpoint.verify_resume(saved, {"sampler": sampler(sampling={"count": 2})})
+
+
+def test_resume_checks_min_epochs_and_rejects_unrelated_best(tmp_path):
+    pytest.importorskip("jax")
+    from curator.backends.jax import checkpoint
+
+    identity = dict(format=checkpoint.FORMAT, sampler={"batch_size": 1, "sampling": None},
+                    calibration={"version": 1}, settings={"min_epochs": 2})
+    progress = dict(step=3, best=.25, best_validation=1)
+    saved = dict(**identity, progress=progress, reporting={})
+    with pytest.raises(ValueError, match="settings changed"):
+        checkpoint.verify_resume(saved, dict(identity, settings={"min_epochs": 4}))
+    older = {k: v for k, v in saved.items() if k != "reporting"}
+    checkpoint.verify_resume(dict(older, settings={}), identity)
+
+    source, destination = tmp_path / "best.npz", tmp_path / "copy.npz"
+    checkpoint.save(source, saved, {}, {}, ())
+    for changed in (dict(best=.5), dict(best_validation=2), dict(step=2)):
+        with pytest.raises(ValueError, match="validation history"):
+            checkpoint.carry_best(source, destination, identity, dict(progress, **changed))
+        assert not destination.exists()
+    assert checkpoint.carry_best(source, destination, identity, progress)
+    assert destination.read_bytes() == source.read_bytes()
