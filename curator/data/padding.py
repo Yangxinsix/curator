@@ -44,19 +44,20 @@ def prepare_padded_edges(data, cutoff):
     pos, edge = data[p.positions], data[p.edge_idx]
     offset = pos.new_tensor([float(cutoff) + 1.0, 0.0, 0.0])
     shifts, diff = data.get(p.cell_displacements), data.get(p.edge_diff)
-    if shifts is None or diff is None:
-        delta = pos[edge[:, 1]] - pos[edge[:, 0]]
-        if shifts is None:
-            if diff is not None:
-                shifts = (diff - delta).detach()
-            elif "_cell_shift" in data and p.cell in data:
-                cell = data[p.cell].reshape(-1, 3, 3)[data[p.image_idx][edge[:, 0]]]
-                shifts = torch.einsum("ei,eij->ej", data["_cell_shift"].to(cell), cell)
-            else:
-                shifts = torch.zeros_like(delta)
-        if diff is None:
-            diff = delta + shifts
-    data[p.cell_displacements] = torch.where(mask, shifts, offset)
+    delta = pos[edge[:, 1]] - pos[edge[:, 0]]
+    if shifts is None:
+        if diff is not None:
+            shifts = (diff - delta).detach()
+        elif "_cell_shift" in data and p.cell in data:
+            cell = data[p.cell].reshape(-1, 3, 3)[data[p.image_idx][edge[:, 0]]]
+            shifts = torch.einsum("ei,eij->ej", data["_cell_shift"].to(cell), cell)
+        else:
+            shifts = torch.zeros_like(delta)
+    if diff is None:
+        diff = delta + shifts
+    # A masked DDP replica can have arbitrary non-self edges. Cancel even
+    # unwrapped coordinate differences before adding the safe offset.
+    data[p.cell_displacements] = torch.where(mask, shifts, offset - delta.detach())
     data[p.edge_diff] = torch.where(mask, diff, offset)
     if p.edge_dist in data:
         dist = data[p.edge_dist]
@@ -185,7 +186,8 @@ def physical_batch(data):
         for key, value in data["targets"].items():
             count = _extent(key, g, n, e)
             physical["targets"][key] = value[:g if count is None else count]
-        physical.update(physical["targets"])
+            if data.get(key) is value:
+                physical[key] = physical["targets"][key]
     for key in ("graph_mask", "node_mask", "edge_mask"):
         physical.pop(key)
     return physical
