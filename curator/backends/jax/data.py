@@ -27,6 +27,7 @@ class Frame:
     domain_weight: float = 1.
     index: int = -1
     probes: np.ndarray | None = None
+    total_charge: float = 0.
 
     @classmethod
     def from_atoms(cls, atoms, cutoff, max_neighbors=None, *, domain_id=0, domain_weight=1.,
@@ -34,6 +35,9 @@ class Frame:
         if not len(atoms) or np.any((atoms.numbers < 1) | (atoms.numbers > 118)):
             raise ValueError("JAX requires nonempty frames with atomic numbers 1..118")
         targets, probes = read_labels(atoms)
+        charge = float(atoms.info.get("total_charge", 0.))
+        if not np.isfinite(charge):
+            raise ValueError("total_charge must be finite")
         weight = float(atoms.info.get("weight", 1.0))
         if not np.isfinite(weight) or weight < 0:
             raise ValueError("Frame weight must be finite and nonnegative")
@@ -50,7 +54,7 @@ class Frame:
         if np.any(np.linalg.norm(vectors, axis=1) == 0):
             raise ValueError("JAX cannot normalize zero-length edges")
         return cls(atoms.numbers, pos, cell, atoms.pbc, edges, shifts, targets, weight,
-                   domain_id, domain_weight, index, probes)
+                   domain_id, domain_weight, index, probes, charge)
 
 
 def read_frames(path, cutoff, max_neighbors=None, *, split_options=None, domain_id=0,
@@ -134,14 +138,27 @@ def capacities(frames, batch_size, buckets, *, max_atoms_per_batch=None, max_edg
     return [Bucket(size + 1, atoms + 1, edges)]
 
 
-def plan(frames, batch_size, buckets, *, seed=None, epoch=0, **budgets):
-    order = np.arange(len(frames))
-    if seed is not None:
-        np.random.default_rng([seed, epoch]).shuffle(order)
-    return pack_batches(
-        order, [len(f.numbers) for f in frames], [len(f.edges) for f in frames],
-        batch_size, buckets=buckets, **budgets,
-    )
+def plan(frames, batch_size, buckets, *, seed=None, epoch=0, bucket_width=None,
+         bucket_by_pbc=False, **budgets):
+    """Pack compatible training groups. Pass no grouping flags for ordered evaluation."""
+    if bucket_width is not None and (type(bucket_width) is not int or bucket_width < 1):
+        raise ValueError("bucket_width must be a positive integer")
+    sizes = [len(f.numbers) for f in frames]
+    edges = [len(f.edges) for f in frames]
+    groups = {}
+    for i, frame in enumerate(frames):
+        boundary = tuple(frame.pbc) if bucket_by_pbc else None
+        size = (sizes[i] - 1) // bucket_width if bucket_width else None
+        groups.setdefault((frame.domain_id, boundary, size), []).append(i)
+    rng = np.random.default_rng([seed, epoch]) if seed is not None else None
+    batches = []
+    for ids in groups.values():
+        if rng is not None:
+            rng.shuffle(ids)
+        batches.extend(pack_batches(ids, sizes, edges, batch_size, buckets=buckets, **budgets))
+    if rng is not None and len(groups) > 1:
+        rng.shuffle(batches)
+    return batches
 
 
 def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None):
@@ -166,6 +183,7 @@ def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None):
         "_domain": np.full(g, frames[0].domain_id, np.int32),
         "frame_index": np.full(g, -1, np.int32),
         "domain_weight": np.zeros(g, dtype),
+        "total_charge": np.zeros(g, dtype),
         "weight": np.zeros(g, dtype),
     }
     batch.update(collate_labels(frames, capacity, dtype, target_keys=target_keys, num_probes=num_probes))
@@ -185,6 +203,7 @@ def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None):
         batch["weight"][k] = frame.weight
         batch["_domain"][k] = frame.domain_id
         batch["domain_weight"][k] = frame.domain_weight
+        batch["total_charge"][k] = frame.total_charge
         batch["frame_index"][k] = frame.index
         i, j = nodes.stop, edges.stop
     return batch
