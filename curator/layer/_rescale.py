@@ -471,6 +471,12 @@ class GlobalRescaleShift(nn.Module):
         # Later gradients already differentiate the scaled energy. Training
         # metrics (force_process) instead receive all outputs in normalized units.
         keys = self.energy_derivatives if force_process else self._derivatives_before_scale
+        # Native evaluators differentiate before any output module. Treat
+        # their private tensors like derivatives already computed, even when
+        # GradientOutput itself runs after calibration. Never mutate keys on
+        # the module or include these caches in label unscaling.
+        if properties.precomputed_edge_energy_gradient in data or properties.precomputed_forces in data:
+            keys = keys + [properties.precomputed_edge_energy_gradient, properties.precomputed_forces]
         data = self._scale_energy_derivatives(data, keys)
         return self._sync_reduced_outputs(data)
 
