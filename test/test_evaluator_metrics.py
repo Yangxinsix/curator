@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 
 from curator.evaluate.evaluator import Evaluator
@@ -123,3 +124,90 @@ def test_stress_only_evaluation_enables_derivatives_and_keeps_absent_labels_null
     ds = Sqlite3Dataset(path, columns=["teacher_stress", "true_energy"])
     assert "true_energy" not in ds[0]
     torch.testing.assert_close(ds[0]["teacher_stress"], torch.full((1, 6), 2.))
+
+
+def test_simulation_import_uses_same_metrics_and_alignment_for_sparse_batches(tmp_path):
+    from ase import Atoms
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.io import write
+
+    from curator.data import AseDataReader, UnitTransform, properties as p
+    from curator.data.sql_database import Sqlite3Dataset
+    from curator.simulate import Evaluator as SimulationEvaluator
+
+    assert SimulationEvaluator is Evaluator
+
+    class Zero(torch.nn.Module):
+        model_outputs = [p.energy, p.forces]
+
+        def forward(self, batch):
+            return {
+                p.energy: torch.zeros_like(batch[p.n_atoms], dtype=torch.float),
+                p.forces: torch.zeros_like(batch[p.positions]),
+            }
+
+    frames = [Atoms("H"), Atoms("H"), Atoms("HH"), Atoms("H"), Atoms("H")]
+    frames[1].calc = SinglePointCalculator(frames[1], energy=1.)
+    frames[2].calc = SinglePointCalculator(frames[2], forces=np.ones((2, 3)))
+    frames[4].calc = SinglePointCalculator(frames[4], energy=3., forces=np.full((1, 3), 4.))
+    path = tmp_path / "sparse.traj"
+    write(path, frames)
+    by_size = []
+    for size in [1, 2, 5]:
+        directory = tmp_path / str(size)
+        reader = AseDataReader(
+            compute_neighbor_list=False, transforms=[UnitTransform({p.energy: 2., p.forces: 3.})]
+        )
+        evaluator = SimulationEvaluator(
+            Zero(), reader, True, False, directory, "eV", "eV/Angstrom", size, 0, False, "cpu"
+        )
+        evaluator.evaluate((path,), sqlite_output="samples.db", batch_columns={
+            p.energy: "reference_energy", p.forces: "reference_forces",
+        })
+        by_size.append(evaluator.metrics)
+        db = Sqlite3Dataset(directory / "sparse" / "samples.db")
+        assert db.get_info("units") == {"energy": "eV", "forces": "eV/Angstrom"}
+        assert [i for i in range(5) if "reference_energy" in db[i]] == [1, 4]
+        assert [i for i in range(5) if "reference_forces" in db[i]] == [2, 4]
+        with np.load(directory / "sparse" / "results.npz") as saved:
+            assert saved["energy_frame_index"].tolist() == [1, 4]
+            assert saved["forces_frame_index"].tolist() == [2, 2, 4]
+            assert saved["energy_true"].tolist() == [2., 6.]
+            assert saved["forces_true"][:, 0].tolist() == [3., 3., 12.]
+    assert by_size[0] == by_size[1] == by_size[2]
+    metrics = by_size[0]
+    assert metrics["num_structures"] == 5
+    assert metrics["energy"]["count"] == 2
+    assert metrics["energy"]["mae_per_atom"] == 4.
+    assert metrics["forces"]["component_count"] == 9
+    assert metrics["forces"]["vector_count"] == 3
+    assert metrics["forces"]["mae"] == 6.
+    evaluator.energy_unit = "meV"
+    with pytest.raises(ValueError, match="different energy or force units"):
+        evaluator.evaluate((path,), sqlite_output="samples.db", sqlite_append=True)
+    assert len(db) == 5
+
+
+def test_evaluator_enables_derivatives_after_worker_transfer(tmp_path):
+    from ase import Atoms
+    from ase.io import write
+
+    from curator.data import AseDataReader, properties as p
+
+    pytest.importorskip("curator.native._neighbors")
+
+    class GradientModel(torch.nn.Module):
+        model_outputs = [p.forces]
+
+        def forward(self, batch):
+            edges = batch[p.edge_diff]
+            (gradient,) = torch.autograd.grad(edges.square().sum(), [edges])
+            assert torch.isfinite(gradient).all()
+            return {p.forces: torch.zeros_like(batch[p.positions])}
+
+    path = tmp_path / "molecules.traj"
+    write(path, [Atoms("HH", positions=[[0., 0., 0.], [1., 0., 0.]])] * 3)
+    reader = AseDataReader(cutoff=1.5)
+    evaluator = Evaluator(GradientModel(), reader, batch_size=2, num_workers=2, device="cpu")
+    assert evaluator.get_labels(path)["num_structures"] == 3
+    assert not reader.transforms[0].requires_grad
