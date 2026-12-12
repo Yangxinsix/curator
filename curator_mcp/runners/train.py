@@ -277,6 +277,8 @@ def build_train_config(request: Mapping[str, Any]) -> DictConfig:
 
 
 def _safe_best_model(run_dir: Path) -> tuple[Optional[str], Optional[float]]:
+    if not (run_dir / "model_path").exists():
+        return None, None
     try:
         from curator.utils import find_best_model
         best = find_best_model(run_dir / "model_path")
@@ -361,80 +363,151 @@ def _build_model_artifact(
 
 
 def _ensure_model_artifact(result: Dict[str, Any]) -> Dict[str, Any]:
-    artifacts = result.get("artifacts") if isinstance(result.get("artifacts"), Mapping) else {}
-    best_checkpoint = result.get("best_checkpoint") or artifacts.get("best_checkpoint")
-    compiled_model = artifacts.get("compiled_model")
-    result["model_artifact"] = _build_model_artifact(best_checkpoint, compiled_model)
+    # Workflow stages may already have a backend-specific loading recipe.
+    if "model_artifact" in result:
+        return result
+    artifacts = result.get("artifacts") or {}
+    best = result.get("best_checkpoint") or artifacts.get("best_checkpoint")
+    if best and "artifact_status" in result and not Path(best).is_file():
+        best = None
+    if result.get("training_backend") == "jax":
+        last = artifacts.get("last_checkpoint")
+        load_as = {}
+        if last and Path(last).is_file():
+            load_as["resume"] = {"jax": {"resume": last}}
+        if best:
+            load_as["evaluate"] = {"training_backend": "jax", "model_path": best}
+        result["model_artifact"] = {
+            "primary_model_path": best, "best_checkpoint": best, "load_as": load_as,
+        }
+    else:
+        compiled = artifacts.get("compiled_model")
+        if compiled and "artifact_status" in result and not Path(compiled).is_file():
+            compiled = None
+        artifact = _build_model_artifact(best, compiled)
+        if best and ((result.get("training") or {}).get("engine") == "temporary" or Path(best).suffix == ".pth"):
+            # Temporary-loop files contain a whole model without optimizer state.
+            artifact["load_as"]["base_model"]["mode"] = "model"
+        result["model_artifact"] = artifact
     return result
+
+
+def _artifact_path(run_dir: Path, value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    return str(run_dir / Path(value).expanduser())
+
+
+def _run_metadata(run_dir: Path) -> dict:
+    path = run_dir / "manifest.json"
+    return read_json(path) if path.is_file() else {}
+
+
+def _training_record(metadata: Mapping[str, Any]) -> dict:
+    training = metadata.get("training")
+    if (metadata.get("backend") in ("torch", "jax") and isinstance(training, dict)
+            and training.get("schema") == 1):
+        return training
+    return {}
 
 
 def collect_train_result(out: str) -> Dict[str, Any]:
     run_dir = Path(out).expanduser().resolve()
-    manifest_path = run_dir / "training_manifest.json"
-    if manifest_path.exists():
-        manifest = read_json(manifest_path)
-        if isinstance(manifest, dict) and "model_artifact" not in manifest:
-            return _ensure_model_artifact(manifest)
-        return manifest
+    manifest = run_dir / "training_manifest.json"
+    saved = read_json(manifest) if manifest.is_file() else {}
+    metadata = _run_metadata(run_dir)
+    if not metadata and saved.get("training"):
+        # A copied MCP summary may outlive the backend manifest.
+        metadata = {"backend": saved.get("training_backend"), "training": saved["training"]}
+    if saved and not _training_record(metadata):
+        # Preserve completed and failed MCP summaries from earlier versions.
+        result = _ensure_model_artifact(saved)
+    else:
+        result = _collect_model_outputs(run_dir, metadata=metadata)
+        if saved:
+            # Refresh file availability without losing request paths or worker diagnostics.
+            result["artifacts"] = {**saved.get("artifacts", {}), **result["artifacts"]}
+            result["ok"] = result["ok"] and saved.get("ok", True)
+            result["created_at"] = saved.get("created_at", result["created_at"])
+            result = {**saved, **result}
+            if saved.get("status") == "failed":
+                result["status"] = "failed"
 
-    result = _collect_model_outputs(run_dir)
-    # A checkpoint can appear before validation, cancellation or a timeout.
-    # Only the worker may mark a running MCP job complete.
-    if (run_dir / "training_job.json").exists() and result.get("status") != "completed":
+    # A worker may have written its summary before the MCP job changed state.
+    job_path = run_dir / "training_job.json"
+    if job_path.is_file():
+        result["status"] = read_json(job_path).get("status", "unknown")
+    if "status" in result and result["status"] != "completed":
         result["ok"] = False
     return result
 
 
-def _collect_model_outputs(run_dir: Path) -> Dict[str, Any]:
-    """Inspect the backend output, independent of the MCP summary."""
-    manifest_path = run_dir / "training_manifest.json"
+def _collect_model_outputs(run_dir: Path, *, metadata: Optional[dict] = None) -> Dict[str, Any]:
+    """Inspect the backend output. The worker calls this before publishing success."""
+    run_dir = run_dir.resolve()
     job_path = run_dir / "training_job.json"
-    job = read_json(job_path) if job_path.exists() else {}
-    run_manifest = run_dir / "manifest.json"
-    if run_manifest.exists():
-        metadata = read_json(run_manifest)
-        if metadata.get("backend") == "jax":
-            best = metadata.get("best_model_path")
-            last = metadata.get("last_model_path")
-            metrics = run_dir / "metrics.json"
-            return {
-                "tool": "train_model", "training_backend": "jax",
-                "status": job.get("status", "completed" if best else "unknown"),
-                "ok": bool(best and Path(best).is_file()), "run_path": str(run_dir),
-                "best_checkpoint": best,
-                "last_metrics": read_json(metrics) if metrics.exists() else {},
-                "artifacts": {"manifest": str(manifest_path), "run_manifest": str(run_manifest),
-                              "training_log": str(run_dir / "train.log"), "best_checkpoint": best,
-                              "last_checkpoint": last, "config": str(run_dir / "config.yaml")},
-                "model_artifact": {"primary_model_path": best, "best_checkpoint": best,
-                                   "load_as": {"resume": {"jax": {"resume": last}},
-                                               "evaluate": {"training_backend": "jax", "model_path": best}}},
-            }
-    best_checkpoint, best_metric = _safe_best_model(run_dir)
-    metrics_csv = _find_metrics_csv(run_dir)
-    artifacts = {
-        "run_path": str(run_dir),
-        "config": str(run_dir / "config.yaml") if (run_dir / "config.yaml").exists() else None,
-        "training_log": str(run_dir / "training.log") if (run_dir / "training.log").exists() else None,
-        "metrics_csv": metrics_csv,
-        "best_checkpoint": best_checkpoint,
-        "compiled_model": str(run_dir / "compiled_model.pt") if (run_dir / "compiled_model.pt").exists() else None,
-        "manifest": str(manifest_path),
-        "job": str(job_path) if job_path.exists() else None,
-    }
+    job = read_json(job_path) if job_path.is_file() else {}
+    metadata = _run_metadata(run_dir) if metadata is None else metadata
+    backend = metadata.get("backend", "torch")
+    training = _training_record(metadata)
+    artifacts = {}
+    best_metric = None
+    if training:
+        # The schema owns the selected checkpoint, including an explicit null.
+        declared = training.get("artifacts") or {}
+        artifacts = {key: _artifact_path(run_dir, value) for key, value in declared.items()}
+        best_metric = (training.get("monitor") or {}).get("best")
+    elif backend == "jax":
+        artifacts["best_checkpoint"] = _artifact_path(run_dir, metadata.get("best_model_path"))
+        artifacts["last_checkpoint"] = _artifact_path(run_dir, metadata.get("last_model_path"))
+    else:
+        best, best_metric = _safe_best_model(run_dir)
+        artifacts["best_checkpoint"] = _artifact_path(run_dir, metadata.get("best_model_path")) or best
+        if artifacts["best_checkpoint"] != best:
+            best_metric = None
+        artifacts["metrics_csv"] = _find_metrics_csv(run_dir)
+
+    if backend == "jax":
+        artifacts.setdefault("metrics_json", str(run_dir / "metrics.json"))
+        artifacts.setdefault("training_log", str(run_dir / "train.log"))
+        artifacts.setdefault("config", str(run_dir / "config.yaml"))
+    else:
+        for name, filename in (("config", "config.yaml"), ("training_log", "training.log"),
+                               ("compiled_model", "compiled_model.pt")):
+            path = run_dir / filename
+            artifacts.setdefault(name, str(path) if path.is_file() else None)
+
+    artifacts.update(
+        run_path=str(run_dir), manifest=str(run_dir / "training_manifest.json"),
+        job=str(job_path) if job_path.is_file() else None,
+        run_manifest=str(run_dir / "manifest.json") if metadata else None,
+    )
+    metrics_json = artifacts.get("metrics_json")
+    if backend == "jax" and metrics_json and Path(metrics_json).is_file():
+        # Older JAX callers consume the detailed, nested per-property metrics.
+        last_metrics = read_json(metrics_json)
+    else:
+        last_metrics = training.get("metrics") or _read_last_metrics(artifacts.get("metrics_csv"))
+
+    best = artifacts.get("best_checkpoint")
+    compiled = artifacts.get("compiled_model")
+    ready = any(path and Path(path).is_file() for path in (best, compiled))
     result = {
         "created_at": utc_now(),
         "tool": "train_model",
-        "ok": best_checkpoint is not None or artifacts["compiled_model"] is not None,
-        "status": job.get("status", "completed" if best_checkpoint else "unknown"),
+        "training_backend": backend,
+        "ok": ready and (not training or training.get("status") == "completed"),
+        "status": job.get("status", training.get("status", metadata.get("status", "unknown"))),
         "run_path": str(run_dir),
-        "best_checkpoint": best_checkpoint,
+        "best_checkpoint": best,
         "best_metric": best_metric,
-        "last_metrics": _read_last_metrics(metrics_csv),
+        "last_metrics": last_metrics,
         "distill": _distill_artifacts(run_dir),
         "artifacts": artifacts,
         "artifact_status": {name: path_status(path) for name, path in artifacts.items() if path is not None},
     }
+    if training:
+        result["training"] = training
     return _ensure_model_artifact(result)
 
 
@@ -470,6 +543,8 @@ def _run_worker(request_path: str) -> int:
 
         run_train_config(cfg)
         result = _collect_model_outputs(run_dir)
+        if result["status"] in {"cancel_requested", "cancelled", "timeout"}:
+            return 1
         if not result.get("ok"):
             raise FileNotFoundError("Training produced no checkpoint or deployed model in the output directory.")
         result.update({"status": "completed", "completed_at": utc_now()})
@@ -528,26 +603,28 @@ def get_train_job(out: str) -> Dict[str, Any]:
     job = read_json(job_path)
     manifest_path = run_dir / "training_manifest.json"
     status = job.get("status", "unknown")
-    if manifest_path.exists() and status == "running":
-        manifest = read_json(manifest_path)
-        status = str(manifest.get("status", status))
-        job["status"] = status
-        _write_job(run_dir, job)
-    elif status == "running" and not _is_process_alive(job.get("pid")):
+    if status == "running" and job.get("pid") and not _is_process_alive(job["pid"]):
         status = "unknown_finished"
         job["status"] = status
         _write_job(run_dir, job)
+    metadata = _run_metadata(run_dir)
+    training = _training_record(metadata)
+    default_log = run_dir / ("train.log" if metadata.get("backend") == "jax" else "training.log")
+    log_path = (training.get("artifacts") or {}).get(
+        "training_log", str(default_log) if default_log.is_file() else None,
+    )
     return {
         "ok": status in {"running", "completed"},
         "status": status,
         "job": job,
         "run_path": str(run_dir),
+        **({"training": training} if training else {}),
         "artifacts": {
             "job": str(job_path),
             "manifest": str(manifest_path) if manifest_path.exists() else None,
             "stdout": job.get("stdout"),
             "stderr": job.get("stderr"),
-            "training_log": str(run_dir / "training.log") if (run_dir / "training.log").exists() else None,
+            "training_log": _artifact_path(run_dir, log_path),
         },
     }
 
@@ -944,6 +1021,7 @@ def _summarize_stage_result(stage_id: str, result: Mapping[str, Any]) -> Dict[st
         "run_path": result.get("run_path"),
         "best_checkpoint": result.get("best_checkpoint"),
         "best_metric": result.get("best_metric"),
+        **({"training": result["training"]} if result.get("training") else {}),
         "model_artifact": result.get("model_artifact"),
         "artifacts": result.get("artifacts", {}),
         "error": result.get("error"),
