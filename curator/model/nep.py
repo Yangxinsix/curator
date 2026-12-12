@@ -1,5 +1,4 @@
 from collections import OrderedDict
-import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -27,9 +26,9 @@ class NEP(Representation):
     This factorized form is the recommended PyTorch path. Set it to ``True``
     for the fully type-specific network used by GPUMD NEP.
 
-    This build includes the differentiable Torch reference. "auto" uses
-    that implementation with a warning. Explicit "native" requests fail
-    before evaluating a graph.
+    The default and TorchScript use the differentiable Torch reference.
+    In eager mode "native" requires the FP32 CUDA extension. "auto" warns
+    and uses the reference if the configuration or extension is unavailable.
     """
 
     # ML-IAP descriptors read ghost species without exchanging hidden features.
@@ -88,6 +87,7 @@ class NEP(Representation):
                 "inference_backend must be 'reference', 'auto', or 'native'"
             )
         self.inference_backend = inference_backend
+        self.compute_edge_derivatives = True
         self.model_outputs = [properties.energy]
 
         if species is not None:
@@ -159,6 +159,8 @@ class NEP(Representation):
         super().__setstate__(state)
         if not hasattr(self, "inference_backend"):
             self.inference_backend = "reference"
+        if not hasattr(self, "compute_edge_derivatives"):
+            self.compute_edge_derivatives = True
 
     @torch.jit.ignore
     def set_inference_backend(self, name: str) -> "NEP":
@@ -233,6 +235,12 @@ class NEP(Representation):
             + d * x2.square() * x2
         )
 
+    @torch.jit.unused
+    def _native(self, data: properties.Type, num_local: int):
+        from curator.model.nep_backend import evaluate_with_backend
+
+        return evaluate_with_backend(self, data, num_local)
+
     def forward(
         self,
         data: properties.Type,
@@ -240,11 +248,6 @@ class NEP(Representation):
         n_local: Optional[int] = None,
         n_ghost: Optional[int] = None,
     ) -> properties.Type:
-        if not torch.jit.is_scripting() and self.inference_backend == "auto":
-            warnings.warn("Native NEP is unavailable in this build, using Torch reference",
-                          RuntimeWarning, stacklevel=2)
-        if self.inference_backend == "native":
-            raise RuntimeError("Native NEP is unavailable in this build. Set inference_backend=reference.")
         del lammps_data, n_ghost
         if properties.precomputed_edge_energy_gradient in data:
             del data[properties.precomputed_edge_energy_gradient]
@@ -260,6 +263,10 @@ class NEP(Representation):
         num_local = types.shape[0] if n_local is None else n_local
         if not 0 <= num_local <= types.shape[0]:
             raise ValueError("n_local is outside the atom array")
+        if not torch.jit.is_scripting() and self.inference_backend != "reference":
+            result = self._native(data, num_local)
+            if result is not None:
+                return result
         atomic_energy, hidden = self._reference_atomic_outputs(
             data[properties.edge_idx],
             descriptor_edges(data),
