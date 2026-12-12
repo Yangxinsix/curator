@@ -291,6 +291,16 @@ class LAMMPS_MLIAP(MLIAPUnified):
         
         model.eval()
 
+    @staticmethod
+    def _configure_cuda_memory_fraction(device):
+        value = os.environ.get("CURATOR_CUDA_MEMORY_FRACTION")
+        if value is None:
+            return
+        fraction = float(value)
+        if not 0 < fraction <= 1:
+            raise ValueError("CURATOR_CUDA_MEMORY_FRACTION must be in (0, 1]")
+        torch.cuda.set_per_process_memory_fraction(fraction, device=device)
+
     def _initialize_device(self, data):
         try:
             # A rank without atoms can have a NULL element pointer.
@@ -318,6 +328,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
                 device_id = elems.device.index if torch.is_tensor(elems) else elems.device.id
             torch.cuda.set_device(device_id)
             device = torch.device("cuda", device_id)
+            self._configure_cuda_memory_fraction(device)
         else:
             device = torch.device("cpu")
 

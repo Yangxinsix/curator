@@ -247,3 +247,18 @@ def test_exported_uncertainty_requires_runtime_storage():
     adapter.compute_forces(data)
     assert data.energy == 0 and not scalars and not arrays
     assert calls == ["forward", "forward", "reverse"] * 2
+
+
+def test_memory_limit_is_applied_to_selected_device(monkeypatch):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction",
+                        lambda value, device: calls.append((value, device)))
+    monkeypatch.delenv("CURATOR_CUDA_MEMORY_FRACTION", raising=False)
+    LAMMPS_MLIAP._configure_cuda_memory_fraction(2)
+    assert not calls
+    monkeypatch.setenv("CURATOR_CUDA_MEMORY_FRACTION", "0.45")
+    LAMMPS_MLIAP._configure_cuda_memory_fraction(2)
+    assert calls == [(0.45, 2)]
+    monkeypatch.setenv("CURATOR_CUDA_MEMORY_FRACTION", "nan")
+    with pytest.raises(ValueError, match="CURATOR_CUDA_MEMORY_FRACTION"):
+        LAMMPS_MLIAP._configure_cuda_memory_fraction(2)
