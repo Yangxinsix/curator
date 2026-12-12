@@ -6,7 +6,7 @@ entire training/simulation stack.
 
 from importlib import import_module
 
-__all__ = ["data", "evaluate", "label", "layer", "model", "select", "simulate"]
+__all__ = ["api", "data", "evaluate", "label", "layer", "model", "select", "simulate"]
 
 
 def __getattr__(name: str):

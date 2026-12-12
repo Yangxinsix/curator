@@ -5,13 +5,17 @@ import json
 import logging
 from collections import abc
 from pathlib import Path
+from threading import RLock
 from typing import Any, List, Optional, Union
 
-import hydra
 from ase import units
 from hydra import compose, initialize, initialize_config_dir
+from hydra.core.global_hydra import GlobalHydra
+from hydra.core.hydra_config import HydraConfig
 from hydra.utils import get_class
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
+
+_HYDRA_LOCK = RLock()
 
 
 def register_resolvers() -> None:
@@ -190,23 +194,40 @@ def prune_config_targets(config: Optional[DictConfig], logger: Optional[logging.
     _prune(config)
 
 
+def _user_config(cfg) -> DictConfig:
+    """Consume a file reference once, below any explicitly supplied Python values."""
+    if cfg is None:
+        return OmegaConf.create({})
+    if isinstance(cfg, (Path, str)):
+        config = OmegaConf.load(Path(cfg).expanduser())
+        if not isinstance(config, DictConfig):
+            raise ValueError("Configuration must be a YAML mapping")
+        # Older run snapshots keep their original filename as metadata.
+        config.pop("cfg", None)
+        return config
+    if not isinstance(cfg, (dict, DictConfig)):
+        raise TypeError("cfg must be a YAML path or a mapping")
+    config = OmegaConf.create(cfg)
+    OmegaConf.set_struct(config, False)
+    source = config.pop("cfg", None)
+    if source is None:
+        return config
+    if not isinstance(source, (Path, str)):
+        raise TypeError("cfg must point to a YAML file")
+    return OmegaConf.merge(_user_config(source), config)
+
+
 def read_user_config(
-    cfg: Union[DictConfig, Path, str, None] = None,
+    cfg: Union[dict, DictConfig, Path, str, None] = None,
     config_path: str = "configs",
     config_name: str = "train.yaml",
     overrides: Optional[Union[str, List[str]]] = None,
+    *,
+    prune_targets: bool = True,
 ):
     register_resolvers()
-    if isinstance(cfg, (dict, DictConfig)):
-        user_cfg = OmegaConf.create(cfg)
-    elif isinstance(cfg, (Path, str)):
-        user_cfg = OmegaConf.load(cfg)
-    else:
-        user_cfg = OmegaConf.create()
-
-    converted_fields = set()
-    if isinstance(user_cfg, DictConfig):
-        converted_fields = _dictify_sequence_nodes(user_cfg)
+    user_cfg = _user_config(cfg)
+    converted_fields = _dictify_sequence_nodes(user_cfg)
 
     config_path_obj = Path(config_path)
     use_config_dir = config_path_obj.is_absolute()
@@ -237,6 +258,9 @@ def read_user_config(
 
     for path in sorted(converted_fields):
         override_list.append(f"~{path}")
+        if not OmegaConf.select(user_cfg, path):
+            # An empty list has no leaf values to re-add below.
+            override_list.append(f"++{path}=[]")
 
     # Serialize lists in place so later CLI overrides always win, including
     # values containing colons, embedded quotes or OmegaConf references.
@@ -244,34 +268,40 @@ def read_user_config(
         key = ".".join(k)
         override_list.append(f"++{key}={_hydra_literal(v)}")
 
-    try:
-        cli_overrides = hydra.core.hydra_config.HydraConfig.get().overrides.task
-    except Exception:
-        cli_overrides = []
-    finally:
-        override_list.extend(cli_overrides)
-
     if overrides is not None:
         if isinstance(overrides, str):
             overrides = [overrides]
+        if not isinstance(overrides, (list, tuple, ListConfig)) or not all(
+            isinstance(value, str) for value in overrides
+        ):
+            raise TypeError("overrides must be a Hydra override string or a list of strings")
+        if any(value.partition("=")[0].lstrip("+") == "cfg" for value in overrides):
+            raise ValueError("Pass the configuration file as cfg, not as a Hydra override")
         override_list.extend(overrides)
 
-    global_hydra = hydra.core.global_hydra.GlobalHydra.instance()
-    outer_hydra = global_hydra.hydra
-    global_hydra.clear()
-    try:
-        if use_config_dir:
-            context = initialize_config_dir(version_base=None, config_dir=config_path)
-        else:
-            context = initialize(version_base=None, config_path=config_path)
-        with context:
-            composed_cfg = compose(config_name=config_name, overrides=override_list)
-    finally:
-        global_hydra.hydra = outer_hydra
-    return finalize_config(composed_cfg)
+    # Hydra's Compose API uses process-global state. Concurrent previews must
+    # not clear a sibling call's context, even if an override fails.
+    with _HYDRA_LOCK:
+        global_hydra = GlobalHydra.instance()
+        outer_hydra = global_hydra.hydra
+        global_hydra.clear()
+        try:
+            if use_config_dir:
+                context = initialize_config_dir(version_base=None, config_dir=config_path)
+            else:
+                context = initialize(version_base=None, config_path=config_path)
+            with context:
+                composed_cfg = compose(config_name=config_name, overrides=override_list)
+        finally:
+            # Exiting initialize_config_dir replaces the singleton itself.
+            global_hydra.hydra = outer_hydra
+            GlobalHydra.set_instance(global_hydra)
+    return finalize_config(composed_cfg, prune_targets=prune_targets)
 
 
 def _hydra_literal(value: Any) -> str:
+    if isinstance(value, Path):
+        value = str(value)
     if isinstance(value, list):
         return "[" + ",".join(_hydra_literal(item) for item in value) + "]"
     if isinstance(value, dict):
@@ -279,26 +309,38 @@ def _hydra_literal(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def finalize_config(config: DictConfig) -> DictConfig:
+def finalize_config(config: DictConfig, *, prune_targets: bool = True) -> DictConfig:
     """Resolve backend defaults after all overrides, before importing model targets."""
     OmegaConf.set_struct(config, False)
     backend = config.get("training_backend", "torch")
     if backend not in ("torch", "jax"):
         raise ValueError(f"training_backend must be torch or jax, got {backend!r}")
+    if "trainer" in config and "training" in config:
+        raise ValueError(
+            "Unknown training section. Set trainer.max_steps, trainer.max_epochs, "
+            "task.optimizer.lr or data.batch_size directly."
+        )
     if "training_backend" in config:
         if config.get("device") is None:
             config.device = "cpu" if backend == "jax" else "cuda"
         if "deploy_model" in config and config.deploy_model is None:
             config.deploy_model = backend == "torch"
     normalize_config_sequences(config)
-    if backend == "torch":
+    if prune_targets and backend == "torch":
         prune_config_targets(config)
     return config
 
 
 def command_config(config: DictConfig, name: str) -> DictConfig:
     if config.get("cfg") is not None:
-        return read_user_config(config.cfg, config_name=name)
+        # Hydra already filled in defaults. Replay only the explicit task
+        # arguments so defaults cannot overwrite values from the file.
+        if HydraConfig.initialized():
+            args = HydraConfig.get().overrides.task
+            explicit = [arg for arg in args if arg.partition("=")[0].lstrip("+") != "cfg"]
+            if len(explicit) != len(args):
+                return read_user_config(config.cfg, config_name=name, overrides=explicit)
+        return read_user_config(config, config_name=name)
     return finalize_config(config)
 
 

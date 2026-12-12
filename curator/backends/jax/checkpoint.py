@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import shutil
 
-import jax
 import numpy as np
 
 from curator.core.artifacts import read_json, to_jsonable, training_section
@@ -36,6 +35,8 @@ def resolve(path, name="best"):
 
 
 def save(path, metadata, params, ema, state):
+    import jax
+
     arrays = {"metadata": json.dumps(to_jsonable(metadata), allow_nan=False)}
     for prefix, weights in (("raw", params), ("ema", ema)):
         arrays.update({f"{prefix}.{name}": value for name, value in weights.items()})
@@ -74,6 +75,8 @@ def carry_best(source, destination, identity, progress):
 
 def restore(path, model, dtype, tx=None, *, raw=False):
     """Evaluation defaults to EMA. Resume reconstructs the optimizer from its schema."""
+    import jax
+
     with np.load(path, allow_pickle=False) as archive:
         def array(key, shape, expected_dtype):
             value = archive[key]
