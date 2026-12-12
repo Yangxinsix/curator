@@ -13,11 +13,23 @@ from torch.utils.data import Dataset
 
 from curator.core.index import HalfEdgeWriter, fingerprint, read_half_edges
 from curator.core.statistics import TrainingStatistics
-from curator.core.topology import expand_half_edges
+from curator.core.topology import expand_half_edges, neighbor_order
+from ._neighborlist import NativeNeighborList
 from . import properties as p
 from .atoms_data import AtomsData, get_sample_atoms, split_atoms_targets
 
 logger = logging.getLogger(__name__)
+
+
+class PortableNativeNeighborList(NativeNeighborList):
+    """Apply the same optional CPU neighbor cap as the JAX data reader."""
+
+    def _limit_neighbors(self, edge_info):
+        edges = edge_info[p.edge_idx]
+        delta = edge_info[p.edge_diff]
+        keep = neighbor_order(edges.cpu().numpy(), delta.detach().cpu().numpy(), self.max_neighbors)
+        selected = torch.as_tensor(keep, dtype=torch.long, device=edges.device)
+        return {k: v[selected] for k, v in edge_info.items()}
 
 
 def fetch_many(dataset, ids):
@@ -65,7 +77,7 @@ def _attach_edges(atoms, half, transform):
     diff = pos[edges[:, 1]].double() - pos[edges[:, 0]].double() + offset
     graph = {p.edge_idx: edges, "_cell_shift": shifts,
              p.edge_diff: diff.to(pos.dtype), p.cell_displacements: offset.to(pos.dtype)}
-    # Select neighbors with the same stable Torch ordering as NativeNeighborList.
+    # Reuse exactly the ordering policy of the corresponding uncached transform.
     atoms.update(transform._limit_neighbors(graph))
     atoms[p.n_pairs] = torch.tensor([len(atoms[p.edge_idx])])
     if transform.requires_grad:

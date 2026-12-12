@@ -299,3 +299,31 @@ def test_masked_atomic_and_structure_references_exclude_missing_rows():
     assert stats.reference("energy") == pytest.approx({1: 3.})
     assert stats.scale_shift("energy") == pytest.approx((3., 1.))
     assert stats.rms("atomic_energy") == pytest.approx(np.sqrt(26. / 3.))
+
+
+@pytest.mark.parametrize("dtype,positions,nearest", [
+    (np.float64, [[0, 0, 0], [-2.7988175503266035, -2.550292022796601, .7419610928190833],
+                  [-3.5740457307148876, 1.2504264057971874, .7419610928190833]], 1),
+    (np.float32, [[0, 0, 0], [0., 1.97942054271698, -3.335916042327881],
+                  [.7752285003662109, -3.8007185459136963, 0.]], 2),
+])
+def test_neighbor_cap_preserves_near_degenerate_shell_order(tmp_path, dtype, positions, nearest):
+    from curator.data import NativeNeighborList
+
+    pos = np.asarray(positions, dtype=dtype)
+    edges, shifts = native_edges(pos, None, None, 5., max_neighbors=1)
+    assert edges[0].tolist() == [0, nearest]
+    assert not shifts.any()
+    write(tmp_path / "tiny.traj", [Atoms("HHH", positions=pos)])
+    opts = dict(default_dtype=torch.from_numpy(pos).dtype, max_neighbors=1, cutoff=5.,
+                num_train=1, num_val=0, num_test=0)
+    direct = make_dm(tmp_path, **opts)
+    opts.update(cache_dir=tmp_path / "cache", cache_topology=True)
+    cached = make_dm(tmp_path, **opts)
+    for dm in (direct, cached):
+        np.testing.assert_array_equal(edges, dm.train_dataset[0][p.edge_idx].numpy())
+    legacy = NativeNeighborList(cutoff=5., max_neighbors=1)
+    old = make_dm(tmp_path, **opts, transforms=[legacy])
+    assert old.train_dataset.directory != cached.train_dataset.directory
+    assert torch.equal(old.train_dataset[0][p.edge_idx],
+                       legacy({p.positions: torch.from_numpy(pos)})[p.edge_idx])
