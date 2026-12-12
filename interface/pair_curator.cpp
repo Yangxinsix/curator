@@ -8,6 +8,9 @@
 #include "force.h"
 #include "memory.h"
 #include "neighbor.h"
+#include "neigh_list.h"
+#include "neigh_request.h"
+#include "pair_hybrid.h"
 #include "update.h"
 #include "utils.h"
 #ifdef CURATOR_HAS_MLIAP
@@ -25,6 +28,16 @@
 #include <stdexcept>
 using namespace LAMMPS_NS;
 namespace {
+// Keep the executor's full/ghost/Kokkos request but expose its enclosing
+// PairCurator to hybrid's requestor lookup.
+struct CuratorRequest final : NeighRequest {
+  CuratorRequest(NeighRequest *original, Pair *owner, int instance) : NeighRequest(original)
+  {
+    requestor = owner;
+    requestor_instance = instance;
+  }
+};
+
 std::vector<char *> arguments(std::vector<std::string> &values) {
   std::vector<char *> result;
   for (auto &value : values) result.push_back(value.data());
@@ -32,6 +45,9 @@ std::vector<char *> arguments(std::vector<std::string> &values) {
 }
 }
 PairCurator::PairCurator(LAMMPS *lmp, bool kokkos) : Pair(lmp), use_kokkos_(kokkos) {
+  // PairHybrid::flags() runs before pair_coeff creates the executor.
+  no_virial_fdotr_compute = 1;
+  centroidstressflag = CENTROID_NOTAVAIL;
   restartinfo = 0; single_enable = 0; manybody_flag = 1; one_coeff = 1;
 }
 PairCurator::~PairCurator() {
@@ -178,7 +194,32 @@ void PairCurator::init_style() {
     for (int i = 1; i <= 3; ++i)
       if (force->special_lj[i] != 1.0 || force->special_coul[i] != 1.0)
         error->all(FLERR, "Curator requires special_bonds lj/coul 1 1 1 for bonded systems");
-  executor_->init(); copy_contract();
+  // An explicit pair_coeff I J none may look like implicit mixing to the
+  // hybrid neighbor skip logic. Check actual assignments before that happens.
+  if (auto *hybrid = dynamic_cast<PairHybrid *>(force->pair)) {
+    char *style = force->pair_match_ptr(this);
+    for (int i = 1; i <= atom->ntypes; ++i)
+      for (int j = i; j <= atom->ntypes; ++j)
+        if (!style || !hybrid->check_ijtype(i, j, style))
+          error->all(FLERR, "Curator requires all type pairs without hybrid exclusions");
+  }
+  // Forward callbacks for requests created by the inner Pair. Hybrid matches
+  // by pointer and would silently filter out all edges of an unknown style.
+  const int first = neighbor->nrequest;
+  executor_->init();
+  copy_contract();
+  for (int i = first; i < neighbor->nrequest; ++i) {
+    auto *&request = neighbor->requests[i];
+    if (request->get_requestor() != executor_) continue;
+    auto *replacement = new CuratorRequest(request, this, instance_me);
+    delete request;
+    request = replacement;
+  }
+}
+void PairCurator::init_list(int id, NeighList *ptr)
+{
+  Pair::init_list(id, ptr);
+  executor_->init_list(id, ptr);
 }
 double PairCurator::init_one(int i, int j)
 {
@@ -188,6 +229,8 @@ double PairCurator::init_one(int i, int j)
   return cutoff;
 }
 void PairCurator::compute(int eflag, int vflag) {
+  if (!list || list->listskip || list->molskip)
+    error->all(FLERR, "Curator requires all type pairs without hybrid exclusions");
   if (!model_.production_md && update->nsteps > 0)
     error->all(FLERR, "Diagnostic Curator package only supports run 0");
   if (!legacy_ && (vflag & (VIRIAL_PAIR | VIRIAL_FDOTR)) && !model_.outputs.count("virial"))
