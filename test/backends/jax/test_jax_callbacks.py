@@ -52,12 +52,12 @@ def test_failed_run_finalizes_logger(tmp_path, monkeypatch):
     assert events == ["failed"]
 
 
-def _monitor_cfg(*overrides):
+def _monitor_cfg(*overrides, monitor="val_forces_rmse"):
     from curator.config_utils import read_user_config
 
     cfg = read_user_config(
         {"training_backend": "jax", "data": {"datapath": "sample.traj"}},
-        overrides=["trainer.callbacks.model_checkpoint.monitor=val_forces_rmse", *overrides],
+        overrides=[f"trainer.callbacks.model_checkpoint.monitor={monitor}", *overrides],
     )
     return runner.validate_config(cfg)
 
@@ -94,7 +94,8 @@ def test_resume_rejects_switching_custom_metric_to_native_by_explicit_opt_out():
         checkpoint.verify_resume(saved, {"settings": _settings(cfg)})
 
 
-def test_resume_old_explicit_torchmetrics_with_only_native_metrics():
+@pytest.mark.parametrize("flag", [None, True])
+def test_resume_old_explicit_torchmetrics_with_only_native_metrics(flag):
     pytest.importorskip("jax")
     from curator.backends.jax import checkpoint
 
@@ -104,6 +105,7 @@ def test_resume_old_explicit_torchmetrics_with_only_native_metrics():
     old = _settings(cfg)
     old["metrics"] = [out["metrics"] for out in cfg["task"]["outputs"]]
     saved = dict(format=checkpoint.FORMAT, progress={}, sampler={"batch_size": 1}, settings=old)
+    cfg["jax"]["torchmetrics"] = flag
     callbacks.restore_reporting(cfg, saved)
     checkpoint.verify_resume(saved, {"settings": _settings(cfg)})
 
@@ -121,3 +123,22 @@ def test_resume_modern_python_config_retains_automatic_metric_reporting():
     saved = {"settings": _settings(cfg), "reporting": {"logger": None, "torchmetrics": True}}
     callbacks.restore_reporting(cfg, saved)
     assert torchmetrics.enabled(cfg)
+
+
+def test_resume_automatic_defaults_respect_previous_explicit_metric_opt_out():
+    from curator.backends.jax.tasks import torchmetrics
+
+    cfg = _monitor_cfg(monitor="val_total_loss")
+    assert torchmetrics.enabled(cfg)
+    saved = {"settings": _settings(cfg), "reporting": {"logger": None, "torchmetrics": False}}
+    callbacks.restore_reporting(cfg, saved)
+    assert not torchmetrics.enabled(cfg)
+
+
+def test_plain_python_monitor_drives_checkpoint_stop_and_plateau():
+    monitor = "val_forces_rmse_global"
+    cfg = runner.validate_config({"monitor": monitor, "data": {"datapath": "sample.traj"}})
+    settings = _settings(cfg)
+    progress = dict(best=None, stop_best=None, bad_epochs=0, lr_best=None, lr_bad_epochs=0)
+    assert callbacks.advance(progress, settings, {"val_total_loss": 10., monitor: .25})
+    assert progress["best"] == progress["stop_best"] == progress["lr_best"] == .25

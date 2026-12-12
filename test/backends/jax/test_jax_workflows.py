@@ -116,7 +116,9 @@ def test_domain_readouts_and_evaluation(trajectory, tmp_path):
     scalars = training["metrics"]
     squared = 0.
     for domain, count in (("replay", 11), ("target", 12)):
-        forces = result["metrics"]["domains"][domain]["forces"]
+        domain_metrics = result["metrics"]["domains"][domain]
+        assert domain_metrics["units"] == {"energy": "eV", "forces": "eV/Angstrom", "virial": "eV"}
+        forces = domain_metrics["forces"]
         assert forces["component_count"] == count
         assert scalars[f"val_forces_component_count/domain/{domain}"] == count
         assert scalars[f"val_forces_rmse/domain/{domain}"] == forces["rmse"]
