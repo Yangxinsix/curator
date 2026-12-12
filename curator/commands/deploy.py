@@ -25,6 +25,7 @@ class DeployOptions:
     python_object: bool = False
     element_types: Optional[List[str]] = None
     uncertainty_spec: Optional[dict] = None
+    device: Optional[str] = None
 
 
 def _as_plain_mapping(spec: Optional[Any]) -> dict:
@@ -187,6 +188,7 @@ def _parse_args(argv: Optional[List[str]] = None):
         default="compiled_model.pt",
         help="Output path for the exported model; if left unchanged, --mliap rewrites compiled_model.pt to mliap_model.pt",
     )
+    parser.add_argument("--device", type=str, default=None, help="Model loading device for export")
     parser.add_argument("--load_weights_only", action="store_true", help="Rebuild the model from config/checkpoint metadata and load weights only")
     parser.add_argument("--cfg_path", type=str, help="Optional config file; use deploy.uncertainty there for detailed deploy tuning")
     parser.add_argument("--uncertainty", type=str, choices=["none", "ensemble", "mahalanobis"], default=None, help="Convenience uncertainty preset; keep detailed tuning in cfg_path")
@@ -243,6 +245,7 @@ def deploy_main(argv: Optional[List[str]] = None):
         model_path=args.model_path,
         target_path=_resolve_target_path(args.target_path, lammps_mliap=args.mliap, python_object=args.python_object),
         load_weights_only=args.load_weights_only,
+        device=args.device,
         cfg_path=args.cfg_path,
         return_model=False,
         lammps_mliap=args.mliap,
@@ -277,6 +280,7 @@ def deploy(
     python_object: bool = False,
     element_types: Optional[List[str]] = None,
     uncertainty_spec: Optional[dict] = None,
+    device: Optional[str] = None,
 ):
     prepare_cli_environment()
     ensure_resolvers()
@@ -312,7 +316,7 @@ def deploy(
 
     models = load_models(
         model_path,
-        device=None,
+        device=device,
         load_compiled=False,
         load_weights_only=load_weights_only,
         cfg=cfg,

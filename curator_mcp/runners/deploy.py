@@ -3,9 +3,12 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
-from .artifacts import ensure_dir, error_result, path_status, read_json, utc_now, write_json, write_text
+from .artifacts import (
+    ensure_dir, error_result, path_status, read_json, reserve_request,
+    run_export, utc_now, write_json, write_text,
+)
 
 
 _ALLOWED_FORMATS = {
@@ -56,29 +59,13 @@ def _source_uncertainty_manifest(model_path: str) -> Optional[Dict[str, Any]]:
     manifest_path = Path(model_path).expanduser().resolve().parent / "uncertainty_manifest.json"
     if not manifest_path.exists():
         return None
-    return read_json(manifest_path)
-
-
-def _run_subprocess(
-    command: List[str],
-    *,
-    run_dir: Path,
-    timeout_sec: int,
-    stdout_name: str,
-    stderr_name: str,
-) -> Tuple[subprocess.CompletedProcess[str], Dict[str, str]]:
-    completed = subprocess.run(
-        command,
-        cwd=str(Path.cwd()),
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-    )
-    return completed, {
-        "stdout": write_text(run_dir / stdout_name, completed.stdout),
-        "stderr": write_text(run_dir / stderr_name, completed.stderr),
-    }
+    manifest = read_json(manifest_path)
+    recorded = manifest.get("model_path")
+    if not manifest.get("ok") or not recorded:
+        return None
+    if Path(recorded).expanduser().resolve() != Path(model_path).expanduser().resolve():
+        return None
+    return manifest
 
 
 def deploy_model(
@@ -89,6 +76,7 @@ def deploy_model(
     load_weights_only: bool = False,
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
+    device: str = "cpu",
 ) -> Dict[str, Any]:
     """Deploy an existing model into a deployable model format."""
 
@@ -117,6 +105,7 @@ def deploy_model(
         request = {
             "model_path": str(model_path),
             "target_path": str(target_path),
+            "device": device or "cpu",
             "load_weights_only": load_weights_only,
             "cfg_path": cfg_path,
             "return_model": False,
@@ -124,7 +113,10 @@ def deploy_model(
             "element_types": element_types,
         }
         request_path = run_dir / "deploy_model_request.json"
-        artifacts["request"] = write_json(request_path, request)
+        conflict = reserve_request(request_path, request, target_path, run_dir / "deploy_manifest.json")
+        if conflict:
+            return conflict
+        artifacts["request"] = str(request_path)
         snippet = (
             "import json, sys; "
             "from pathlib import Path; "
@@ -133,7 +125,7 @@ def deploy_model(
             "deploy(**request)"
         )
         command = [sys.executable, "-c", snippet, str(request_path)]
-        completed, logs = _run_subprocess(
+        completed, logs = run_export(
             command,
             run_dir=run_dir,
             timeout_sec=timeout_sec,

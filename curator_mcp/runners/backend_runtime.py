@@ -12,7 +12,10 @@ from typing import Any, Mapping, Optional
 
 from curator.model.adapter import parse_external_model_spec
 
-from .artifacts import ensure_dir, error_result, path_status, read_json, utc_now, write_json, write_text
+from .artifacts import (
+    ensure_dir, error_result, path_status, process_text, read_json, reserve_request,
+    utc_now, write_json, write_text,
+)
 
 
 _RUNTIME_BY_SCHEME = {
@@ -279,14 +282,6 @@ def _python_can_import(python: str, statement: str) -> tuple[bool, str]:
     return False, (completed.stderr or completed.stdout).strip()
 
 
-def _process_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return str(value)
-
-
 def _python_runtime_available(python: str, runtime: str) -> bool:
     modules = list(_RUNTIME_MODULES.get(runtime, []))
     if not modules or not all(_python_module_status(python, modules).values()):
@@ -490,8 +485,8 @@ def sync_backend_runtime(
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            write_text(stdout_path, _process_text(exc.stdout))
-            write_text(stderr_path, _process_text(exc.stderr))
+            write_text(stdout_path, process_text(exc.stdout))
+            write_text(stderr_path, process_text(exc.stderr))
             result = error_result(
                 "TimeoutExpired",
                 f"Isolated backend runtime sync timed out after {timeout_sec} seconds.",
@@ -608,8 +603,8 @@ def sync_backend_runtime(
             if completed.returncode != 0:
                 break
     except subprocess.TimeoutExpired as exc:
-        stdout_chunks.append(_process_text(exc.stdout))
-        stderr_chunks.append(_process_text(exc.stderr))
+        stdout_chunks.append(process_text(exc.stdout))
+        stderr_chunks.append(process_text(exc.stderr))
         write_text(stdout_path, "".join(stdout_chunks))
         write_text(stderr_path, "".join(stderr_chunks))
         result = error_result(
@@ -678,16 +673,6 @@ def run_backend_runtime(
     stderr_path = run_dir / "stderr.log"
 
     resolved_runtime = runtime or _runtime_for_backend_or_spec(backend, adapter_spec or model_id)
-    if resolved_runtime is None:
-        result = error_result(
-            "ValueError",
-            "Could not infer backend runtime. Pass runtime or backend, or use an adapter_spec with a known scheme.",
-            artifacts={"request": str(request_path), "result": str(result_path)},
-        )
-        write_json(result_path, result)
-        return result
-
-    spec = runtime_spec(resolved_runtime, runtime_root=runtime_root, uv_executable=uv_executable)
     request = {
         "task": str(task),
         "model_id": model_id,
@@ -703,8 +688,21 @@ def run_backend_runtime(
         "timeout_sec": int(timeout_sec),
         "created_at": utc_now(),
     }
-    artifacts["request"] = write_json(request_path, request)
+    conflict = reserve_request(request_path, request, result_path)
+    if conflict:
+        return conflict
+    artifacts["request"] = str(request_path)
 
+    if resolved_runtime is None:
+        result = error_result(
+            "ValueError",
+            "Could not infer backend runtime. Pass runtime or backend, or use an adapter_spec with a known scheme.",
+            artifacts={"request": str(request_path), "result": str(result_path)},
+        )
+        write_json(result_path, result)
+        return result
+
+    spec = runtime_spec(resolved_runtime, runtime_root=runtime_root, uv_executable=uv_executable)
     if spec.python is None:
         result = error_result(
             "RuntimeUnavailable",
@@ -734,7 +732,7 @@ def run_backend_runtime(
     try:
         completed = subprocess.run(
             command,
-            cwd=spec.project_dir,
+            cwd=str(Path.cwd()),
             env=env,
             capture_output=True,
             text=True,
@@ -742,8 +740,8 @@ def run_backend_runtime(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        write_text(stdout_path, _process_text(exc.stdout))
-        write_text(stderr_path, _process_text(exc.stderr))
+        write_text(stdout_path, process_text(exc.stdout))
+        write_text(stderr_path, process_text(exc.stderr))
         result = error_result(
             "TimeoutExpired",
             f"Backend runtime timed out after {timeout_sec} seconds.",
@@ -766,6 +764,14 @@ def run_backend_runtime(
 
     if result_path.exists():
         result = read_json(result_path)
+        if completed.returncode and result.get("ok"):
+            result = error_result(
+                "RuntimeProcessFailed",
+                f"Backend process exited with code {completed.returncode} after writing its result.",
+                artifacts=artifacts,
+                returncode=completed.returncode,
+            )
+            write_json(result_path, result)
         result.setdefault("runtime", asdict(spec))
         result.setdefault("command", command)
         result.setdefault("artifacts", {}).update({key: path_status(value) for key, value in artifacts.items()})

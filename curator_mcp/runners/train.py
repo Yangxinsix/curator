@@ -13,7 +13,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from curator.config_utils import read_user_config
 
-from .artifacts import ensure_dir, error_result, path_status, read_json, utc_now, write_json
+from .artifacts import ensure_dir, error_result, path_status, read_json, reserve_request, utc_now, write_json
 
 
 _DISTILL_OUTPUT_GROUPS = {
@@ -268,7 +268,12 @@ def build_train_config(request: Mapping[str, Any]) -> DictConfig:
 
     _deep_update(patch, raw_patch)
 
-    return OmegaConf.merge(cfg, OmegaConf.create(patch))
+    config = OmegaConf.merge(cfg, OmegaConf.create(patch))
+    if out is not None and Path(config.run_path).expanduser().resolve() != Path(out).expanduser().resolve():
+        raise ValueError("config_patch.run_path must match the MCP output directory.")
+    if config.training_backend == "torch" and config.device == "cpu" and config.trainer.accelerator == "auto":
+        config.trainer.accelerator = "cpu"
+    return config
 
 
 def _safe_best_model(run_dir: Path) -> tuple[Optional[str], Optional[float]]:
@@ -372,6 +377,12 @@ def collect_train_result(out: str) -> Dict[str, Any]:
             return _ensure_model_artifact(manifest)
         return manifest
 
+    return _collect_model_outputs(run_dir)
+
+
+def _collect_model_outputs(run_dir: Path) -> Dict[str, Any]:
+    """Inspect the backend output, independent of the MCP summary."""
+    manifest_path = run_dir / "training_manifest.json"
     job_path = run_dir / "training_job.json"
     job = read_json(job_path) if job_path.exists() else {}
     run_manifest = run_dir / "manifest.json"
@@ -453,8 +464,10 @@ def _run_worker(request_path: str) -> int:
         from curator.commands.train import run_train_config
 
         run_train_config(cfg)
-        result = collect_train_result(str(run_dir))
-        result.update({"ok": True, "status": "completed", "completed_at": utc_now()})
+        result = _collect_model_outputs(run_dir)
+        if not result.get("ok"):
+            raise FileNotFoundError("Training produced no checkpoint or deployed model in the output directory.")
+        result.update({"status": "completed", "completed_at": utc_now()})
         result["artifacts"]["request"] = str(Path(request_path).expanduser().resolve())
         result["artifacts"]["mcp_config"] = str(run_dir / "mcp_train_config.yaml")
         _write_manifest(run_dir, result)
@@ -593,7 +606,13 @@ def start_train_model(
     request_path = run_dir / "train_model_request.json"
     stdout_path = run_dir / "train_model_stdout.txt"
     stderr_path = run_dir / "train_model_stderr.txt"
-    write_json(request_path, request)
+    conflict = reserve_request(
+        request_path, request,
+        run_dir / "training_job.json", run_dir / "training_manifest.json",
+        run_dir / "model_path", run_dir / "compiled_model.pt", run_dir / "manifest.json",
+    )
+    if conflict:
+        return conflict
 
     command = [sys.executable, "-m", "curator_mcp.runners.train", "--request", str(request_path)]
     job = {
@@ -1086,7 +1105,12 @@ def start_train_workflow(
     request_path = workflow_dir / "train_workflow_request.json"
     stdout_path = workflow_dir / "train_workflow_stdout.txt"
     stderr_path = workflow_dir / "train_workflow_stderr.txt"
-    write_json(request_path, request)
+    conflict = reserve_request(
+        request_path, request,
+        workflow_dir / "train_workflow_job.json", workflow_dir / "train_workflow_manifest.json",
+    )
+    if conflict:
+        return conflict
 
     command = [
         sys.executable,
@@ -1173,6 +1197,8 @@ def start_train_workflow(
 
     result = collect_train_workflow_result(str(workflow_dir))
     result["returncode"] = completed.returncode
+    if completed.returncode:
+        result.update(ok=False, status="failed")
     return result
 
 
