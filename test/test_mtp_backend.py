@@ -1,6 +1,5 @@
 import gc
 import os
-import shutil
 
 import pytest
 import torch
@@ -13,8 +12,7 @@ from curator.model.descriptor.native import build_csr, restore_edge_order
 from curator.model.mtp_backend import _NativeMTPBackend
 
 
-CUDA_NATIVE = (os.getenv("CURATOR_TEST_CUDA") == "1"
-               and shutil.which("nvcc") is not None and torch.cuda.is_available())
+CUDA_NATIVE = os.getenv("CURATOR_TEST_CUDA") == "1"
 
 
 def _data(device: torch.device, *, shuffled: bool = False) -> properties.Type:
@@ -212,8 +210,7 @@ def _cuda_update(backend, rank, correlation, mode, monkeypatch):
     (2, 1, "joint"), (2, 2, "joint"), (2, 3, "joint"), (2, 3, "energy"),
     (2, 3, "batched"), (2, 3, "empty"), (2, 3, "energy_only"),
 ])
-def test_cuda_mtp_analytic_update_on_current_stream(rank, correlation, mode, monkeypatch):
-    torch.cuda.set_per_process_memory_fraction(0.55)
+def test_cuda_mtp_analytic_update_on_current_stream(rank, correlation, mode, monkeypatch, cuda_guard):
     values = []
     for backend in ("reference", "native"):
         stream = torch.cuda.Stream()

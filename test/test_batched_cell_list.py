@@ -163,6 +163,10 @@ def _painn_comparison(device):
         output = model(graph)
         result.append({key: output[key].detach().cpu() for key in (p.energy, p.forces)})
         del graph, output
+        if device == "cuda":
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
     torch.testing.assert_close(result[0], result[1], rtol=1e-7, atol=1e-8)
 
 
@@ -171,7 +175,7 @@ def test_painn_energy_and_forces():
 
 
 @pytest.mark.skipif(os.environ.get("CURATOR_TEST_CUDA") != "1", reason="explicit CUDA test only")
-def test_cuda_directed_order_geometry_and_painn():
+def test_cuda_directed_order_geometry_and_painn(cuda_guard):
     for dtype in (torch.float32, torch.float64):
         for limit in (None, 4):
             _compare(_mixed(dtype), 4.85, limit, device="cuda")
