@@ -4,6 +4,7 @@ from .kernel import (
     DiagonalKernelMatrix, 
     FeatureCovKernelMatrix,
 )
+from .exact_kme import ExactGaussianKMEKernelMatrix
 from .select import (
     direct_birch,
     max_diag,
@@ -26,4 +27,15 @@ from .filter import (
     ElementFilter,
     ForceFilter,
     UncertaintyFilter,
+)
+from .residual import ProjectionResidual, evaluate_subset, evaluate_feature_subset
+from .adaptive import select_until, evaluate_budget_grid
+from .direct import DirectSelector
+from .streams import (
+    iter_lcmd,
+    iter_maxdist,
+    iter_maxdet,
+    iter_rpcholesky,
+    iter_rbrp,
+    iter_random,
 )
