@@ -13,49 +13,8 @@
 
 #include <cstdlib>
 #include <iostream>
-#include <map>
 
 using namespace LAMMPS_NS;
-
-namespace {
-
-std::map<Pair *, std::map<std::string, std::vector<double>>> pair_uncertainty_arrays;
-
-}
-
-void LAMMPS_NS::clear_pair_uncertainty_arrays(Pair *pair)
-{
-  pair_uncertainty_arrays[pair].clear();
-}
-
-void LAMMPS_NS::set_pair_uncertainty_array(
-  Pair *pair,
-  const std::string &name,
-  const double *values,
-  int nvalues
-)
-{
-  auto &target = pair_uncertainty_arrays[pair][name];
-  if (values == nullptr || nvalues <= 0) {
-    target.clear();
-    return;
-  }
-  target.assign(values, values + nvalues);
-}
-
-double *LAMMPS_NS::get_pair_uncertainty_array_ptr(Pair *pair, const std::string &name, int &nvalues)
-{
-  nvalues = 0;
-  auto pair_it = pair_uncertainty_arrays.find(pair);
-  if (pair_it == pair_uncertainty_arrays.end()) return nullptr;
-
-  auto value_it = pair_it->second.find(name);
-  if (value_it == pair_it->second.end()) return nullptr;
-  if (value_it->second.empty()) return nullptr;
-
-  nvalues = static_cast<int>(value_it->second.size());
-  return value_it->second.data();
-}
 
 ComputeUncertaintyAtom::ComputeUncertaintyAtom(LAMMPS *lmp, int narg, char **arg)
   : Compute(lmp, narg, arg)
@@ -114,7 +73,6 @@ void ComputeUncertaintyAtom::compute_peratom()
 
   int *mask = atom->mask;
   int nlocal = atom->nlocal;
-  int nvalues = 0;
   int columns = 0;
   double *values = static_cast<double *>(pair_ptr->extract_peratom(uncertainty_name.c_str(), columns));
 
@@ -125,31 +83,8 @@ void ComputeUncertaintyAtom::compute_peratom()
     );
   }
 
-  if (values != nullptr) {
-    for (int i = 0; i < nlocal; i++) {
-      uncertainty_array[i] = (mask[i] & groupbit) ? values[i] : 0.0;
-    }
-    if (debug_mode) {
-      std::cout << "Key: " << uncertainty_name << ", Nlocal: " << nlocal << std::endl;
-    }
-    return;
-  }
-
-  // Backward-compatible fallback for pair_curator, which still stores per-atom
-  // uncertainty arrays outside Pair::extract_peratom().
-  values = get_pair_uncertainty_array_ptr(pair_ptr, uncertainty_name, nvalues);
-
-  if (values == nullptr) {
-    for (int i = 0; i < nlocal; i++) uncertainty_array[i] = 0.0;
-    return;
-  }
-
-  if (nvalues < nlocal) {
-    error->all(
-      FLERR,
-      "Compute uncertainty/atom received fewer uncertainty values than local atoms"
-    );
-  }
+  if (!values && nlocal > 0)
+    error->all(FLERR, "Missing Curator per-atom uncertainty '{}'", uncertainty_name);
 
   for (int i = 0; i < nlocal; i++) {
     uncertainty_array[i] = (mask[i] & groupbit) ? values[i] : 0.0;

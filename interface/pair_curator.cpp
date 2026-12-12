@@ -1,7 +1,6 @@
 #include "pair_curator.h"
 #include "pair_curator_torch.h"
 #include "curator_model_manifest.h"
-#include "compute_uncertainty_atom.h"
 #include "atom.h"
 #include "comm.h"
 #include "error.h"
@@ -194,9 +193,7 @@ void *PairCurator::extract(const char *name, int &dim) {
 }
 void *PairCurator::extract_peratom(const char *name, int &columns) {
   if (!executor_) return nullptr;
-  void *result = executor_->extract_peratom(name, columns);
-  if (result) return result;
-  int nvalues = 0; columns = 0;
-  return get_pair_uncertainty_array_ptr(executor_, name, nvalues);
+  if (!legacy_ && !model_.per_atom_uncertainty.count(name)) return nullptr;
+  return executor_->extract_peratom(name, columns);
 }
 double PairCurator::memory_usage() { return executor_ ? executor_->memory_usage() : 0.0; }

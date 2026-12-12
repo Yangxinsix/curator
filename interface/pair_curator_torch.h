@@ -21,6 +21,7 @@ class PairCuratorTorch : public Pair {
   double init_one(int, int) override { return cutoff; }
   void init_style() override;
   void *extract(const char *, int &) override;
+  void *extract_peratom(const char *, int &) override;
 
  private:
   double cutoff = 0.0;
@@ -28,6 +29,7 @@ class PairCuratorTorch : public Pair {
   std::unique_ptr<Module> state;
   std::vector<int> type_mapper;
   std::unordered_map<std::string, double> uncertainties;
+  std::unordered_map<std::string, std::vector<double>> atomic_uncertainties;
   auto graph();
 };
 }

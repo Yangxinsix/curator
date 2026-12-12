@@ -1,7 +1,10 @@
 /* Curator single-rank TorchScript pair style.
    References: https://github.com/mir-group/pair_nequip and LAMMPS. */
 #include "pair_curator_torch.h"
-#include "compute_uncertainty_atom.h"
+#ifdef CURATOR_TORCH_CUDA
+#include "curator_cuda.h"
+#include <c10/cuda/CUDAFunctions.h>
+#endif
 
 #include "atom.h"
 #include "comm.h"
@@ -35,12 +38,19 @@ PairCuratorTorch::PairCuratorTorch(LAMMPS *lmp) : Pair(lmp), state(std::make_uni
   // A ghost has already contributed to its owner. Owner positions alone
   // cannot reconstruct the periodic part of the virial from the folded forces.
   no_virial_fdotr_compute = 1;
-  if (!std::getenv("CURATOR_FORCE_CPU") && torch::cuda::is_available()) state->device = torch::kCUDA;
+#ifdef CURATOR_TORCH_CUDA
+  const char *force_cpu = std::getenv("CURATOR_FORCE_CPU");
+  if ((!force_cpu || !*force_cpu || !utils::logical(FLERR, force_cpu, false, lmp)) &&
+      torch::cuda::is_available()) {
+    const int device = c10::cuda::current_device();
+    curator::set_cuda_allocator_limit(device);
+    state->device = torch::Device(torch::kCUDA, device);
+  }
+#endif
 }
 
 PairCuratorTorch::~PairCuratorTorch()
 {
-  clear_pair_uncertainty_arrays(this);
   if (allocated) {
     memory->destroy(setflag);
     memory->destroy(cutsq);
@@ -168,7 +178,8 @@ void PairCuratorTorch::compute(int eflag, int vflag)
   ev_init(eflag, vflag);
   if (vflag_atom || cvflag_atom)
     error->all(FLERR, "Curator TorchScript does not supply per-atom virials");
-  clear_pair_uncertainty_arrays(this);
+  atomic_uncertainties.clear();
+  for (auto &item : uncertainties) item.second = 0.0;
   const int n = atom->nlocal;
   if (!n) return;
   const auto output = state->model.forward({graph()}).toGenericDict();
@@ -201,10 +212,13 @@ void PairCuratorTorch::compute(int eflag, int vflag)
   }
   for (auto &entry : uncertainties) {
     const auto values = read(entry.first);
+    if (values.numel() != 1 && values.numel() != n)
+      error->all(FLERR, "Curator uncertainty {} must be scalar or per atom", entry.first);
     if (values.numel() == 1) entry.second = values.item<double>();
-    else if (values.numel() == n)
-      set_pair_uncertainty_array(this, entry.first, values.data_ptr<double>(), n);
-    else error->all(FLERR, "Curator uncertainty {} must be scalar or per atom", entry.first);
+    // A legacy one-atom vector has the same size as a scalar. Keep both
+    // accessors available for that case, preserving the original scalar API.
+    if (values.numel() == n && values.dim() > 0)
+      atomic_uncertainties[entry.first].assign(values.data_ptr<double>(), values.data_ptr<double>() + n);
   }
   auto f = forces.accessor<double, 2>();
   for (int i = 0; i < n; ++i)
@@ -214,9 +228,15 @@ void PairCuratorTorch::compute(int eflag, int vflag)
 void *PairCuratorTorch::extract(const char *name, int &dim)
 {
   dim = 0;
-  int nvalues = 0;
-  if (get_pair_uncertainty_array_ptr(this, std::string(name), nvalues) != nullptr) return nullptr;
+  if (atom->nlocal > 1 && atomic_uncertainties.count(name)) return nullptr;
   auto it = uncertainties.find(std::string(name));
   if (it == uncertainties.end()) return nullptr;
   return static_cast<void *>(&it->second);
+}
+
+void *PairCuratorTorch::extract_peratom(const char *name, int &columns)
+{
+  columns = 0;
+  auto it = atomic_uncertainties.find(name);
+  return it == atomic_uncertainties.end() ? nullptr : it->second.data();
 }

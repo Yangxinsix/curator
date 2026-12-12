@@ -537,5 +537,7 @@ void *PairMLIAP::extract_peratom(const char *name, int &ncol)
   int nvalues = 0;
   double *values = get_uncertainty_array_ptr(std::string(name), nvalues);
   if (values == nullptr) return nullptr;
+  if (nvalues != atom->nlocal)
+    error->all(FLERR,"Curator requires one per-atom uncertainty value per local atom");
   return static_cast<void *>(values);
 }

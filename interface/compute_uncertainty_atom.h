@@ -8,7 +8,6 @@ ComputeStyle(uncertainty/atom,ComputeUncertaintyAtom);
 #include "compute.h"
 
 #include <string>
-#include <vector>
 
 namespace LAMMPS_NS {
 
@@ -29,10 +28,6 @@ private:
   class Pair *pair_ptr;
   double *uncertainty_array;
 };
-
-void clear_pair_uncertainty_arrays(Pair *);
-void set_pair_uncertainty_array(Pair *, const std::string &, const double *, int);
-double *get_pair_uncertainty_array_ptr(Pair *, const std::string &, int &);
 
 }
 
