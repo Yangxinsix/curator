@@ -181,7 +181,7 @@ def plan(frames, batch_size, buckets, *, seed=None, epoch=0, bucket_width=None,
     return batches
 
 
-def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None):
+def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_extra_labels=True):
     """Leave one dummy graph and one safe endpoint, padding labels separately."""
     n = sum(len(f.numbers) for f in frames)
     e = sum(len(f.edges) for f in frames)
@@ -206,7 +206,8 @@ def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None):
         "total_charge": np.zeros(g, dtype),
         "weight": np.zeros(g, dtype),
     }
-    batch.update(collate_labels(frames, capacity, dtype, target_keys=target_keys, num_probes=num_probes))
+    batch.update(collate_labels(frames, capacity, dtype, target_keys=target_keys, num_probes=num_probes,
+                                include_extra_labels=include_extra_labels))
     i = j = 0
     for k, frame in enumerate(frames):
         nodes = slice(i, i + len(frame.numbers))

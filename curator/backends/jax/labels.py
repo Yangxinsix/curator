@@ -85,19 +85,28 @@ def read_labels(atoms):
     return targets, probes
 
 
-def collate_labels(frames, capacity, dtype, *, target_keys=(), num_probes=None):
-    """Hessians are block diagonal. Probes share the leading dimension."""
-    keys = {"energy", "forces", *target_keys}
+def collate_labels(frames, capacity, dtype, *, target_keys=(), num_probes=None, include_extra_labels=True):
+    """Hessians are block diagonal. Probes share the leading dimension.
+
+    Explicit projection keeps the batch signature stable and avoids allocating
+    dense Hessian blocks for unrelated objectives, including metrics-only runs.
+    """
+    keys = set(target_keys)
+    if include_extra_labels:
+        keys.update(("energy", "forces"))
+        for frame in frames:
+            keys.update(frame.targets)
+    use_probes = include_extra_labels or PROJECTED in keys or "teacher_" + PROJECTED in keys
     counts = set() if num_probes is None else {num_probes}
-    for frame in frames:
-        keys.update(frame.targets)
-        if frame.probes is not None:
-            counts.add(len(frame.probes))
-        for key, value in frame.targets.items():
-            if key.removeprefix("teacher_") == PROJECTED:
-                counts.add(len(value))
-                if frame.probes is None:
-                    raise ValueError(f"{key} requires {PROBES}")
+    if use_probes:
+        for frame in frames:
+            if frame.probes is not None:
+                counts.add(len(frame.probes))
+            for key in (PROJECTED, "teacher_" + PROJECTED):
+                if key in keys and key in frame.targets:
+                    counts.add(len(frame.targets[key]))
+                    if frame.probes is None:
+                        raise ValueError(f"{key} requires {PROBES}")
     if len(counts) > 1 or (counts and min(counts) < 1):
         raise ValueError("All Hessian labels in a batch require the same positive probe count")
     probes = next(iter(counts), 0)
@@ -118,15 +127,15 @@ def collate_labels(frames, capacity, dtype, *, target_keys=(), num_probes=None):
         masks[key] = np.zeros(g, bool)
 
     result = {"targets": targets, "masks": masks}
-    if probes:
+    if use_probes and probes:
         result[PROBES] = np.zeros((probes, a, 3), dtype)
     start = 0
     for i, frame in enumerate(frames):
         nodes = slice(start, start + len(frame.numbers))
-        if frame.probes is not None:
+        if use_probes and frame.probes is not None:
             result[PROBES][:, nodes] = frame.probes
         for key, value in frame.targets.items():
-            if not np.isfinite(value).any():
+            if key not in keys or not np.isfinite(value).any():
                 continue
             base = key.removeprefix("teacher_")
             if base == HESSIAN:
