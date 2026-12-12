@@ -132,11 +132,20 @@ def test_mixed_math_against_torch(host_row, cutoff_fn, force_only, higher, edge_
         torch.testing.assert_close(result, reference, atol=1e-5, rtol=1e-4)
 
 
-def test_native_energy_only_omits_force_buffers(host_row):
+@pytest.mark.parametrize("strided", [False, True])
+def test_native_energy_only_omits_force_buffers(host_row, strided):
     from curator.layer import PairwiseDistance
     from curator.model.base import NeuralNetworkPotential
 
-    model = MTP(species=["Si"], n_max=1)
+    if strided:
+        model = MTP(species=["O", "Si"], n_max=2, max_level=12)
+        for key in ("linear_coefficients", "atomic_bias"):
+            value = getattr(model, key).detach()
+            view = torch.stack((value, value), dim=-1)[..., 0]
+            assert not view.is_contiguous()
+            setattr(model, key, torch.nn.Parameter(view))
+    else:
+        model = MTP(species=["Si"], n_max=1)
     inputs = PairwiseDistance()
     _ = NeuralNetworkPotential(model, input_modules=[inputs], model_outputs=[p.energy])
     assert not model.compute_edge_derivatives and not inputs.compute_forces
@@ -145,12 +154,14 @@ def test_native_energy_only_omits_force_buffers(host_row):
     class EnergyProbe(HostProbe):
         def evaluate(self, *args):
             assert args[-1] is False  # no adjoint or force kernel
+            assert args[6].is_contiguous() and args[7].is_contiguous()
             atomic, _, _, features = super().evaluate(*args)
             empty = atomic.new_empty(0)
             return atomic, empty, empty, features
 
         @staticmethod
         def energy_backward(types, features, upstream, coeff, bias):
+            assert coeff.is_contiguous() and bias.is_contiguous()
             return (torch.zeros_like(coeff).index_add_(0, types, features * upstream[:, None]),
                     torch.zeros_like(bias).index_add_(0, types, upstream))
 
@@ -168,3 +179,15 @@ def test_native_energy_only_omits_force_buffers(host_row):
         torch.autograd.grad(expected.sum(), tuple(model.parameters())), strict=True,
     ):
         torch.testing.assert_close(result, reference)
+
+    # Updated parameters must be repacked, but mutating them between forward
+    # and backward must still trip the saved original tensor's version check.
+    with torch.no_grad():
+        model.atomic_bias.add_(0.5)
+        model.linear_coefficients.mul_(0.75)
+    updated = backend.evaluate(model, dict(batch), n_local=None)[p.energy]
+    torch.testing.assert_close(updated, model(dict(batch))[p.energy])
+    with torch.no_grad():
+        model.linear_coefficients.add_(0.1)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        updated.sum().backward()

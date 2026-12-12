@@ -3,6 +3,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/types.h>
 #include <cstdlib>
+#include <type_traits>
 #include <vector>
 
 #include "mtp_math.h"
@@ -130,6 +131,7 @@ constexpr int kRowThreads = 128;
 
 // A block owns its center's full CSR row. Shared atomics handle repeated
 // channels within each phase, and barriers separate producers and readers.
+template <bool NeedEdge>
 __global__ void row_kernel(
     Graph graph, Basis basis, const float* coefficients, const float* bias,
     const int64_t* families, const int64_t* indices, int width,
@@ -139,8 +141,10 @@ __global__ void row_kernel(
   const int atom = blockIdx.x, tid = threadIdx.x;
   const int size = graph.channels * kMomentSize;
   const int first = graph.row_ptr[atom], last = graph.row_ptr[atom + 1];
-  float* adjoints = moments + size;
-  for (int k = tid; k < 2 * size; k += kRowThreads) moments[k] = 0.f;
+  // Energy fitting retains invariants for the linear readout backward. A
+  // compile-time null adjoint removes all invariant scatter operations.
+  float* adjoints = NeedEdge ? moments + size : nullptr;
+  for (int k = tid; k < (NeedEdge ? 2 : 1) * size; k += kRowThreads) moments[k] = 0.f;
   __syncthreads();
   for (int edge = first + tid; edge < last; edge += kRowThreads) {
     mtp::add_edge<true>(basis, graph.diff + 3 * edge,
@@ -164,8 +168,10 @@ __global__ void row_kernel(
     for (int w = 0; w < kRowThreads / 32; ++w) sum += partials[w];
     energies[atom] = sum;
   }
-  for (int edge = first + tid; edge < last; edge += kRowThreads) {
-    force_edge(graph, basis, {}, edge, adjoints, edge_gradient, forces);
+  if constexpr (NeedEdge) {
+    for (int edge = first + tid; edge < last; edge += kRowThreads) {
+      force_edge(graph, basis, {}, edge, adjoints, edge_gradient, forces);
+    }
   }
 }
 
@@ -232,15 +238,21 @@ std::vector<torch::Tensor> evaluate(
   const int edge_blocks = (graph.num_edges + threads - 1) / threads;
   const auto stream = at::cuda::getCurrentCUDAStream();
   if constexpr (!backward) {
-    if (need_edge && use_row_kernel(graph, width)) {
+    if (use_row_kernel(graph, width)) {
       // Per-block shared memory is not a global Torch allocation.
       if (temporary_bytes) *temporary_bytes = 0;
-      const auto bytes = 2 * graph.channels * kMomentSize * sizeof(float);
-      row_kernel<<<graph.num_atoms, kRowThreads, bytes, stream>>>(
-          graph, basis, coefficients.data_ptr<float>(), bias.data_ptr<float>(),
-          families.data_ptr<int64_t>(), indices.data_ptr<int64_t>(), width,
-          energies.data_ptr<float>(), edge_only ? nullptr : features.data_ptr<float>(),
-          edge_gradient.data_ptr<float>(), edge_only ? nullptr : forces.data_ptr<float>());
+      auto launch = [&](auto derivatives) {
+        constexpr bool need = decltype(derivatives)::value;
+        const auto bytes = (need ? 2 : 1) * graph.channels * kMomentSize * sizeof(float);
+        row_kernel<need><<<graph.num_atoms, kRowThreads, bytes, stream>>>(
+            graph, basis, coefficients.data_ptr<float>(), bias.data_ptr<float>(),
+            families.data_ptr<int64_t>(), indices.data_ptr<int64_t>(), width,
+            energies.data_ptr<float>(), edge_only ? nullptr : features.data_ptr<float>(),
+            need ? edge_gradient.data_ptr<float>() : nullptr,
+            need && !edge_only ? forces.data_ptr<float>() : nullptr);
+      };
+      if (need_edge) launch(std::true_type{});
+      else launch(std::false_type{});
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       if (edge_only) return {energies, edge_gradient};
       return {energies, edge_gradient, forces, features};

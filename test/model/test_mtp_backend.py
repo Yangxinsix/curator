@@ -160,6 +160,13 @@ def _cuda_update(backend, rank, correlation, mode, monkeypatch):
         model = NeuralNetworkPotential(
             model.representation, input_modules=[PairwiseDistance()], model_outputs=["all"]
         ).cuda().train()
+        # Parameter packing must follow the current strided view on each forward.
+        rep = model.representation
+        for key in ("linear_coefficients", "atomic_bias"):
+            value = getattr(rep, key).detach()
+            view = torch.stack((value, value), dim=-1)[..., 0]
+            assert not view.is_contiguous()
+            setattr(rep, key, torch.nn.Parameter(view))
     if backend == "native":
         def fail(*args):
             raise AssertionError("native update unexpectedly replayed Torch")
@@ -192,8 +199,10 @@ def _cuda_update(backend, rank, correlation, mode, monkeypatch):
         assert properties.precomputed_forces not in out
         assert properties.precomputed_edge_energy_gradient not in out
         assert not data[properties.edge_diff].requires_grad
+        with torch.no_grad():
+            updated = model(_data(torch.device("cuda"), shuffled=True))[properties.energy]
         return [value.detach().cpu() for value in (
-            out[properties.energy], loss, *(p.grad for p in model.parameters()), *model.parameters()
+            out[properties.energy], updated, loss, *(p.grad for p in model.parameters()), *model.parameters()
         )]
     tensors = [out[k] for k in (
         properties.atomic_energy, properties.energy, properties.forces, properties.virial,
@@ -257,20 +266,25 @@ def test_cuda_mtp_irregular_rows_and_edge_only(cutoff_fn, monkeypatch, cuda_guar
     args = (ptr.cuda(), centers.cuda(), neighbors.cuda(), diff.detach().cuda(), types.cuda(),
             basis.bessel_weights, model.linear_coefficients, model.atomic_bias, *backend._packed(model),
             n, model.cutoff, basis.prefactor, model.cutoff_power, model.avg_num_neighbors.item(),
-            model.n_max, cutoff_fn == "cosine", (), True)
+            model.n_max, cutoff_fn == "cosine", ())
 
-    def evaluate(fn):
-        return tuple(x.cpu() for x in fn(*args))
+    def evaluate(fn, need_edge=True):
+        return tuple(x.cpu() for x in fn(*args, need_edge))
 
     monkeypatch.setenv("CURATOR_MTP_SERIAL", "1")
     serial = evaluate(extension.evaluate_edges)
+    serial_energy = evaluate(extension.evaluate, False)
     monkeypatch.delenv("CURATOR_MTP_SERIAL")
     previous = torch.get_deterministic_debug_mode()
     try:
         torch.set_deterministic_debug_mode("error")
         deterministic = evaluate(extension.evaluate_edges)
         torch.testing.assert_close(deterministic, serial, rtol=0., atol=0.)
+        torch.testing.assert_close(evaluate(extension.evaluate, False), serial_energy, rtol=0., atol=0.)
         torch.set_deterministic_debug_mode("default")
+        energy, edge, force, invariants = evaluate(extension.evaluate, False)
+        assert edge.numel() == force.numel() == 0
+        torch.testing.assert_close((energy, invariants), (expected[0], expected[3]), atol=1e-5, rtol=1e-4)
         for fn, targets in ((extension.evaluate_edges, expected[:2]), (extension.evaluate, expected)):
             torch.testing.assert_close(evaluate(fn), targets, atol=1e-5, rtol=1e-4)
     finally:
