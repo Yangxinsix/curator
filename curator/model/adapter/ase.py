@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Iterable, Optional
 
 import torch
+from ase.calculators.calculator import PropertyNotImplementedError, PropertyNotPresent
 from torch import nn
 
 from curator.data import properties
@@ -40,8 +41,10 @@ class ASECalculatorAdapter(nn.Module):
             if properties.stress in self.model_outputs:
                 try:
                     stresses.append(torch.as_tensor(atoms.get_stress(), dtype=dtype, device=device))
-                except Exception:
-                    pass
+                except (PropertyNotImplementedError, PropertyNotPresent):
+                    # An input mapping may also contain reference labels.
+                    # Never report those labels as a calculator prediction.
+                    data.pop(properties.stress, None)
         if energies:
             data[properties.energy] = torch.as_tensor(energies, dtype=dtype, device=device)
         if forces:

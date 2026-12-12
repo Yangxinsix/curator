@@ -72,7 +72,11 @@ def _load_sevennet(spec: ExternalModelSpec, device: Optional[torch.device]) -> n
         calc = SevenNetCalculator(model=model_name, **kwargs)
     except TypeError:
         calc = SevenNetCalculator(model_name, **kwargs)
-    return ASECalculatorAdapter(calc, cutoff=float(spec.params.get("cutoff", "0.0"))).eval()
+    adapter = ASECalculatorAdapter(calc, cutoff=float(spec.params.get("cutoff", "0.0")))
+    model = getattr(calc, "model", None)
+    if model is not None:
+        adapter.sevennet_model = model
+    return adapter.eval()
 
 
 register_adapter_loader("sevennet", _load_sevennet)

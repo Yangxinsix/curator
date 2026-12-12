@@ -120,7 +120,9 @@ def _load_orb(spec: ExternalModelSpec, device: Optional[torch.device]) -> nn.Mod
     if atoms_adapter is not None:
         calc_kwargs["atoms_adapter"] = atoms_adapter
     calc = ORBCalculator(orbff, **calc_kwargs)
-    return ASECalculatorAdapter(calc, cutoff=float(spec.params.get("cutoff", "0.0"))).eval()
+    adapter = ASECalculatorAdapter(calc, cutoff=float(spec.params.get("cutoff", "0.0")))
+    adapter.orbff = orbff
+    return adapter.eval()
 
 
 register_adapter_loader("orb", _load_orb)

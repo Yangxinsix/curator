@@ -41,3 +41,32 @@ def test_ase_adapter_honors_outputs_and_batch():
     torch.testing.assert_close(result["forces"][0], -result["forces"][1])
     assert result["forces"][2].norm() == pytest.approx(0.)
     assert "stress" not in result
+
+
+def test_matgl_aliases_allow_local_overrides(tmp_path, monkeypatch):
+    from curator.model.adapter.matgl import _matgl_resource
+    monkeypatch.chdir(tmp_path)
+    assert _matgl_resource("M3GNet") == "M3GNet-PES-MatPES-PBE-2025.2"
+    assert _matgl_resource("custom-model") == "custom-model"
+    (tmp_path / "M3GNet").mkdir()
+    assert _matgl_resource("M3GNet") == "M3GNet"
+
+
+def test_ase_missing_stress_cannot_echo_reference_labels():
+    from ase.calculators.calculator import Calculator
+
+    batch = {
+        "atomic_numbers": torch.tensor([29]),
+        "positions": torch.zeros((1, 3)),
+        "n_atoms": torch.tensor([1]),
+        "pbc": torch.zeros((1, 3), dtype=torch.bool),
+        "stress": torch.ones((1, 6)),
+    }
+    assert "stress" not in ASECalculatorAdapter(Calculator(), model_outputs=["stress"])(batch.copy())
+
+    class BrokenCalculator(Calculator):
+        def get_stress(self, atoms=None):
+            raise RuntimeError("backend failure")
+
+    with pytest.raises(RuntimeError, match="backend failure"):
+        ASECalculatorAdapter(BrokenCalculator(), model_outputs=["stress"])(batch)

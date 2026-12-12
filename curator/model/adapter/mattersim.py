@@ -63,7 +63,11 @@ def _load_mattersim(spec: ExternalModelSpec, device: Optional[torch.device]) -> 
             else:
                 raise
 
-    return ASECalculatorAdapter(calc, cutoff=float(spec.params.get("cutoff", "0.0"))).eval()
+    adapter = ASECalculatorAdapter(calc, cutoff=float(spec.params.get("cutoff", "0.0")))
+    potential = getattr(calc, "potential", None)
+    if potential is not None:
+        adapter.potential = potential
+    return adapter.eval()
 
 
 register_adapter_loader("mattersim", _load_mattersim)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -28,6 +29,26 @@ from .utils import (
     parse_bool,
     register_adapter_loader,
 )
+
+
+_MATGL_MODEL_ALIASES = {
+    "M3GNet": "M3GNet-PES-MatPES-PBE-2025.2",
+    "M3GNet-MatPES-PBE": "M3GNet-PES-MatPES-PBE-2025.2",
+    "M3GNet-MatPES-r2SCAN": "M3GNet-PES-MatPES-r2SCAN-2025.2",
+    "CHGNet": "CHGNet-PES-MatPES-PBE-2025.2.10",
+    "CHGNet-MatPES-PBE": "CHGNet-PES-MatPES-PBE-2025.2.10",
+    "CHGNet-MatPES-r2SCAN": "CHGNet-PES-MatPES-r2SCAN-2025.2.10",
+    "TensorNet": "TensorNet-PES-MatPES-r2SCAN-2025.2",
+    "TensorNet-MatPES-PBE": "TensorNet-PES-MatPES-PBE-2025.2",
+    "TensorNet-MatPES-r2SCAN": "TensorNet-PES-MatPES-r2SCAN-2025.2",
+    "QET": "QET-PES-MatPES-PBE-2025.2",
+}
+
+
+def _matgl_resource(resource: str) -> str:
+    if resource in _MATGL_MODEL_ALIASES and not Path(resource).exists():
+        return _MATGL_MODEL_ALIASES[resource]
+    return resource
 
 
 class _MatGLAtoms2GraphFallback:
@@ -286,7 +307,7 @@ def _load_matgl(spec: ExternalModelSpec, device: Optional[torch.device]) -> nn.M
     calc_hessian = parse_bool(spec.params.get("calc_hessian"), False)
 
     matgl.set_backend(backend)
-    model = matgl.load_model(spec.resource)
+    model = matgl.load_model(_matgl_resource(spec.resource))
     adapter = MatGLAdapter(
         model=model,
         backend=backend,
