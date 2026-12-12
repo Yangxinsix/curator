@@ -72,7 +72,7 @@ class GradientOutput(torch.nn.Module):
             # Analytic backends may provide just forces, or also dE/d(R_j-R_i).
             cached_forces = data.get("_precomputed_forces")
             if forces and cached_forces is not None:
-                data[properties.forces] = cached_forces
+                data[properties.forces] = cached_forces if training else cached_forces.detach()
                 if not strain and not edge_forces:
                     return data
             diff = data[properties.edge_diff]
@@ -84,6 +84,8 @@ class GradientOutput(torch.nn.Module):
                 )[0]
                 if gradient is None:
                     gradient = torch.zeros_like(diff)
+            elif not training:
+                gradient = gradient.detach()
             if edge_forces:
                 data[properties.edge_forces] = gradient
             if not (forces or strain):
