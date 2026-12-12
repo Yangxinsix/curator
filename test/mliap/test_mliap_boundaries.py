@@ -215,3 +215,35 @@ def test_native_element_types_are_always_zero_based():
     data = SimpleNamespace(nlocal=1, ntotal=1, npairs=0, elems=np.array([1], dtype=np.int32),
                            zero_based_types=True)
     assert adapter._prepare_batch(data, False)[p.Z].tolist() == [8]
+
+
+def test_exported_uncertainty_requires_runtime_storage():
+    from curator.model.ensemble import EnsembleModel
+
+    model = EnsembleModel([potential(), potential()], per_atom_uncertainty=True)
+    adapter = LAMMPS_MLIAP(model, ["Li", "O"])
+    adapter.require_uncertainty_bridge = True
+    data = SimpleNamespace(nlocal=1, ntotal=1, npairs=0, elems=np.array([0]))
+    with pytest.raises(RuntimeError, match="clear_uncertainties"):
+        adapter.compute_forces(data)
+    scalars, arrays = {}, {}
+    data.clear_uncertainties = scalars.clear
+    data.set_uncertainty = scalars.__setitem__
+    with pytest.raises(RuntimeError, match="clear_uncertainty_arrays"):
+        adapter.compute_forces(data)
+    data.clear_uncertainty_arrays = arrays.clear
+    data.set_uncertainty_array = arrays.__setitem__
+    adapter.compute_forces(data)
+    assert set(scalars) == set(adapter.scalar_uncertainty_output_keys)
+    assert set(arrays) == set(adapter.per_atom_uncertainty_output_keys)
+    assert all(x.shape == (1,) for x in arrays.values())
+
+    # On the next timestep this rank owns no atoms. It still exchanges
+    # messages for every ensemble member, but has no uncertainty to report.
+    calls = []
+    data.nlocal = data.ntotal = 0
+    data.forward_exchange = lambda src, dst, width: calls.append("forward")
+    data.reverse_exchange = lambda src, dst, width: calls.append("reverse")
+    adapter.compute_forces(data)
+    assert data.energy == 0 and not scalars and not arrays
+    assert calls == ["forward", "forward", "reverse"] * 2

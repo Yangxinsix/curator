@@ -104,6 +104,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.ndescriptors = 1
         self.nparams = 1
         self.head = head
+        self.require_uncertainty_bridge = False
         self.dtype = next(
             (param.dtype for param in reference_model.parameters() if param.is_floating_point()),
             torch.float64,
@@ -399,6 +400,8 @@ class LAMMPS_MLIAP(MLIAPUnified):
         n_ghost = int(getattr(data, "ntotal", natoms)) - natoms
         if min(natoms, n_ghost, data.npairs) < 0:
             raise ValueError("ML-IAP supplied invalid atom or pair counts")
+        if getattr(self, "require_uncertainty_bridge", False):
+            self._check_uncertainty_bridge(data)
         self.step += 1
         self._manage_profiling()
 
@@ -474,6 +477,12 @@ class LAMMPS_MLIAP(MLIAPUnified):
         return model(batch)
 
     def _forward_model(self, batch, data, natoms: int, n_ghost: int, use_ghost_exchange: bool):
+        if not natoms and isinstance(self.model, EnsembleModel):
+            # Every member must still exchange messages. Aggregating a variance
+            # on an empty partition has no physical meaning or output slot.
+            for member in self.model.models:
+                self._call_model(member, batch, data, natoms, n_ghost, use_ghost_exchange)
+            return {}
         return self._call_model(self.model, batch, data, natoms, n_ghost, use_ghost_exchange)
 
     @staticmethod
@@ -611,6 +620,19 @@ class LAMMPS_MLIAP(MLIAPUnified):
                 data.update_pair_forces(forces)
             finally:
                 torch.cuda.synchronize(forces.device)
+
+    def _check_uncertainty_bridge(self, data):
+        required = []
+        if self.scalar_uncertainty_output_keys:
+            required.extend(("clear_uncertainties", "set_uncertainty"))
+        if self.per_atom_uncertainty_output_keys:
+            required.extend(("clear_uncertainty_arrays", "set_uncertainty_array"))
+        missing = [name for name in required if not callable(getattr(data, name, None))]
+        if missing:
+            raise RuntimeError(
+                "This model requires ML-IAP uncertainty support. "
+                f"Missing runtime methods: {', '.join(missing)}"
+            )
 
     def _write_uncertainties(self, data, output, natoms):
         if hasattr(data, "clear_uncertainties"):
