@@ -70,3 +70,55 @@ def test_ase_missing_stress_cannot_echo_reference_labels():
 
     with pytest.raises(RuntimeError, match="backend failure"):
         ASECalculatorAdapter(BrokenCalculator(), model_outputs=["stress"])(batch)
+
+
+def test_foundation_discovery_keeps_provider_overrides_and_fallback(monkeypatch):
+    from io import BytesIO
+
+    from curator.model import foundation
+
+    def listing(url, timeout):
+        assert timeout == 7
+        if "matgl" in url:
+            return BytesIO(b'[{"type":"dir","name":"example-PES"}]')
+        if "orb-models" in url:
+            return BytesIO(b"`orb-example`")
+        assert url == "https://www.nequip.net/models"
+        return BytesIO(b"mir-group/NequIP-Tutorial mir-group/NequIP-Test mir-group/Allegro-Test")
+
+    monkeypatch.setattr(foundation, "urlopen", listing)
+    monkeypatch.setattr(foundation, "_discover_hf_matgl_entries", lambda limit: ([], ["fallback"]))
+    monkeypatch.setattr(foundation, "_discover_hf_eqv2_entries", lambda limit: ([], []))
+    monkeypatch.setattr(foundation, "_discover_hf_nequip_entries", lambda limit: ([], []))
+    result = foundation.list_foundation_models(
+        include_builtin=False, include_dynamic=True, discovery_timeout_sec=7, discovery_limit=1,
+    )
+    assert [row["id"] for row in result["candidates"]] == [
+        "matgl:example-PES", "orb:orb-example", "nequip:nequip-test", "allegro:allegro-test",
+    ]
+    assert result["warnings"] == ["fallback"]
+
+
+def test_fetch_registry_alias_uses_patched_loader_and_local_hash(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from curator.model import foundation
+
+    local = tmp_path / "example.model"
+    local.write_bytes(b"example")
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"models": {"test": {"adapter_spec": f"mace:{local}", "aliases": ["alias"]}}}))
+
+    def load(spec, device):
+        assert spec == f"mace:{local}" and device == "cpu"
+        return SimpleNamespace(model_outputs=["energy", "forces", "stress"], species=["Cu"], cutoff=4.2)
+
+    monkeypatch.setattr(foundation, "load_external_model", load)
+    result = foundation.fetch_model(
+        "alias", registry_path=str(registry), out=str(tmp_path), elements=["29"], hash_resource=True, probe=True,
+    )
+    assert result["ok"] and result["status"] == "ready"
+    assert result["probe"]["cutoff"] == 4.2
+    assert result["resource"]["sha256"] == hashlib.sha256(local.read_bytes()).hexdigest()
+    assert result["alias_used"] == "alias"
