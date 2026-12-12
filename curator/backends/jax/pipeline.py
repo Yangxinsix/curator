@@ -23,9 +23,15 @@ def calibration(domains):
                        atomic_energies=refs)
 
 
-def collate(frames, buckets, dtype, targets, probes=None):
+def collate(frames, buckets, dtype, targets, probes=None, teacher=None):
     keys = {t.label for t in targets if not t.is_penalty}
-    return data.collate(frames, buckets, dtype, target_keys=keys, num_probes=probes)
+    if teacher and teacher.teacher is not None:
+        keys = {key for key in keys if not key.startswith("teacher_")}
+    elif teacher and any(t.dynamic for t in teacher.targets) and "teacher_energy_hessian_projected" in keys:
+        keys.remove("teacher_energy_hessian_projected")
+        keys.add("teacher_energy_hessian")
+    return data.collate(frames, buckets, dtype, target_keys=keys, num_probes=probes,
+                        include_extra_labels=False)
 
 
 @dataclass
@@ -54,9 +60,8 @@ class Stream:
 
     def batch(self, indices, targets, step, training=True):
         frames = self.domain.train if training else self.domain.validation
-        if self.teacher and self.teacher.teacher is not None:
-            targets = [t for t in targets if not t.label.startswith("teacher_")]
-        batch = collate([frames[i] for i in indices], self.buckets, self.dtype, targets, self.num_probes)
+        batch = collate([frames[i] for i in indices], self.buckets, self.dtype, targets,
+                        self.num_probes, self.teacher)
         if self.teacher:
             batch = self.teacher.apply(batch, step=step, training=training)
         return batch

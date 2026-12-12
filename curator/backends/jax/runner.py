@@ -118,6 +118,9 @@ def _trainer(trainer, options):
         _require(_positive(trainer.get(key, 1)), "trainer." + key, "requires a positive integer")
     steps = trainer.get("max_steps", -1)
     _require(steps == -1 or _positive(steps), "trainer.max_steps", "requires -1 or a positive integer")
+    clip = trainer.get("gradient_clip_val")
+    _require(clip is None or math.isfinite(clip) and clip >= 0,
+             "trainer.gradient_clip_val", "must be finite and nonnegative")
     _require(trainer.get("gradient_clip_algorithm", "norm") == "norm",
              "trainer.gradient_clip_algorithm", "must be norm")
     _require(trainer.get("strategy") in (None, "auto"), "trainer.strategy",

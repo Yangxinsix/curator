@@ -1,0 +1,15 @@
+# Run in example/train. The split file applies only to the included trajectory.
+defaults:
+  - model/representation: mace
+training_backend: jax
+device: cpu
+run_path: ../../runs/jax-mace
+data:
+  datapath: ../LiFePO4.traj
+  split_file: ../../benchmarks/lifepo4_split.json
+  batch_size: 2
+trainer:
+  max_epochs: 1
+jax:
+  dtype: float32
+  buckets: []

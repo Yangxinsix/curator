@@ -126,7 +126,7 @@ def build_model(cfg, domains):
         if cutoff > domain.topology["cutoff"]:
             raise ValueError(f"data.cutoff for {domain.name} must cover the model cutoff {cutoff}")
     model = model_from_spec(spec)
-    return model, asdict(model) if isinstance(model, PaiNN) else spec
+    return model, asdict(model) if type(model) is PaiNN else spec
 
 
 def load_model(path, raw=False):
@@ -141,7 +141,7 @@ def load_model(path, raw=False):
 
 def save_weights(path, model, params, calibration, dtype):
     """Write converted PaiNN weights with physical calibration and no optimizer."""
-    if not isinstance(model, PaiNN) or np.ndim(calibration.scale):
+    if type(model) is not PaiNN or np.ndim(calibration.scale):
         raise ValueError("Only single-domain PaiNN weight conversion is supported")
     path = Path(path)
     if path.suffix != ".npz":
