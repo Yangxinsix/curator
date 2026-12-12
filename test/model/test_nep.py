@@ -187,7 +187,7 @@ def test_nep_resolves_automatic_neighbor_normalization() -> None:
 
 
 def test_nep_hydra_config_uses_training_entrypoint_normalization() -> None:
-    config_dir = str(Path(__file__).parents[1] / "curator" / "configs")
+    config_dir = str(Path(__file__).parents[2] / "curator" / "configs")
     with initialize_config_dir(config_dir=config_dir, version_base=None):
         config = compose(
             config_name="train",

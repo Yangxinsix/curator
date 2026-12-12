@@ -131,7 +131,7 @@ def test_two_logical_cpu_replicas():
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", JAX_PLATFORMS="cpu", JAX_NUM_CPU_DEVICES="2",
                XLA_FLAGS="--xla_force_host_platform_device_count=2")
     path = Path(__file__).resolve()
-    env["PYTHONPATH"] = os.pathsep.join([str(path.parents[1]), env.get("PYTHONPATH", "")])
+    env["PYTHONPATH"] = os.pathsep.join([str(path.parents[3]), env.get("PYTHONPATH", "")])
     subprocess.run([sys.executable, str(path)], check=True, env=env, timeout=120)
 
 

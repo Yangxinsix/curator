@@ -54,7 +54,7 @@ def test_registry_preset_and_checkpoint_spec(trajectory, tmp_path, name):
 
 
 def test_all_output_presets_compose(trajectory, tmp_path):
-    root = Path(__file__).resolve().parents[1] / "curator" / "configs" / "task" / "outputs"
+    root = Path(__file__).resolve().parents[3] / "curator" / "configs" / "task" / "outputs"
     for preset in sorted(root.glob("*.yaml")):
         selectors = ["task/outputs=" + preset.stem]
         if "residual" in preset.stem:
