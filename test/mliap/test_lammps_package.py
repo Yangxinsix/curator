@@ -73,3 +73,132 @@ def test_package_rejects_invalid_manifest_fields(package, key, value):
     manifest_path(package).write_text(json.dumps(info))
     with pytest.raises(ValueError):
         read_manifest(package)
+
+
+def _potential():
+    import torch
+    from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
+    from curator.model import NeuralNetworkPotential, Painn
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(127)
+        rep = Painn(1, 6, 4., num_basis=3)
+        rep.species = ["H", "O"]
+        scale = GlobalRescaleShift(heads=[dict(key="energy", scale_by=2.5, shift_by=-.4)])
+        return NeuralNetworkPotential(rep, [PairwiseDistance()], [GradientOutput(), scale]).double()
+
+
+@pytest.mark.parametrize("backend", ["auto", "torchscript"])
+def test_eager_and_scripted_payloads_preserve_calibrated_outputs_and_type_order(tmp_path, backend):
+    from types import SimpleNamespace
+    import torch
+    from curator.simulate.lammps_package import export_lammps_package
+
+    model = _potential()
+    path = export_lammps_package(model, tmp_path, species=["O", "H"], backend=backend)
+    assert model.training
+    assert model.output_modules[0].model_outputs == ["forces"]
+    info = read_manifest(path)
+    assert info["backend"] == ("mliap" if backend == "auto" else "torchscript")
+    assert info["species"] == ["O", "H"] and info["model_species"] == ["H", "O"]
+    assert info["dtype"] == "float64" and info["energy_derivative_scaling_version"] == 1
+    assert len(info["parameter_sha256"]) == 64
+    assert info["capabilities"]["outputs"] == ["energy", "atomic_energy", "forces", "virial"]
+    assert not info["runtime"]["mpi"]
+    payload = tmp_path / info["payload"]["path"]
+    vectors = torch.tensor([[.7, -.28, .3], [-.7, .28, -.3]], dtype=torch.double)
+    edges = torch.tensor([[0, 1], [1, 0]])
+    graph = {"n_atoms": torch.tensor([2]), "atomic_numbers": torch.tensor([8, 1]),
+             "_edge_index": edges, "_edge_difference": vectors, "_n_pairs": torch.tensor([2])}
+    reference = model.eval()(graph)
+    if backend == "auto":
+        wrapper = torch.load(payload, map_location="cpu", weights_only=False)
+        assert wrapper.dtype == torch.float64
+        captured = []
+        data = SimpleNamespace(nlocal=2, ntotal=2, elems=torch.arange(2), npairs=2, tags=torch.arange(2),
+                               pair_i=edges[:, 0], pair_j=edges[:, 1], rij=vectors.detach(),
+                               update_pair_forces=captured.append)
+        wrapper.compute_forces(data)
+        assert data.energy == pytest.approx(reference["energy"].item(), abs=1e-10)
+        derivatives = torch.as_tensor(captured[0])
+        forces = derivatives - derivatives.flip(0)
+    else:
+        meta = {"cutoff": b""}
+        scripted = torch.jit.load(str(payload), _extra_files=meta)
+        assert float(meta["cutoff"]) == 4.
+        actual = scripted(graph)
+        torch.testing.assert_close(actual["energy"], reference["energy"])
+        torch.testing.assert_close(actual["atomic_energy"].sum(), reference["energy"].sum())
+        assert actual["virial"].shape == (1, 6)
+        forces = actual["forces"]
+    torch.testing.assert_close(forces, reference["forces"])
+
+
+def test_domain_selection_is_required_and_persisted(tmp_path):
+    import torch
+    from curator.model import convert_single_to_multi_domain
+    from curator.simulate.lammps_package import export_lammps_package
+
+    model = convert_single_to_multi_domain(_potential(), domains=["0", "1"]).double()
+    with torch.no_grad():
+        model.representation.readout.domain_modules["1"].readout_mlp[-1].linear.bias.add_(1.)
+    with pytest.raises(ValueError, match="require --head"):
+        export_lammps_package(model, tmp_path, species=["H", "O"])
+    with pytest.raises(ValueError, match="Unknown head"):
+        export_lammps_package(model, tmp_path, head=4, species=["H", "O"])
+    path = export_lammps_package(model, tmp_path, head=1, species=["H", "O"])
+    info = read_manifest(path)
+    wrapper = torch.load(path.parent / info["payload"]["path"], map_location="cpu", weights_only=False)
+    assert info["head"] == wrapper.head == 1
+
+
+def test_ensemble_keeps_uncertainty_and_rejects_unsupported_executors(tmp_path):
+    import torch
+    from curator.model import EnsembleModel
+    from curator.simulate.lammps_package import export_lammps_package
+
+    ensemble = EnsembleModel([_potential(), _potential()], per_atom_uncertainty=True)
+    path = export_lammps_package(ensemble, tmp_path, uncertainty_spec={"method": "ensemble"})
+    info = read_manifest(path)
+    assert info["runtime"]["uncertainty_bridge_required"]
+    assert "energy_sd" in info["capabilities"]["scalar_uncertainty"]
+    assert "force_sd_per_atom" in info["capabilities"]["per_atom_uncertainty"]
+    validate_capabilities(info, required_outputs=["energy_sd", "force_sd_per_atom"])
+    wrapper = torch.load(path.parent / info["payload"]["path"], map_location="cpu", weights_only=False)
+    assert wrapper.require_uncertainty_bridge
+    for backend in ("torchscript", "native"):
+        with pytest.raises(ValueError, match="cannot drop"):
+            export_lammps_package(ensemble, tmp_path, backend=backend)
+    assert read_manifest(path) == info
+
+
+def test_mahalanobis_is_present_after_fitting_and_export(tmp_path):
+    from ase import Atoms
+    from ase.io import write
+    from curator.simulate.lammps_package import export_lammps_package
+
+    dataset = tmp_path / "sample.traj"
+    write(dataset, [Atoms("H2", positions=[[0., 0., 0.], [d, 0., 0.]]) for d in (.7, 1., 1.5)])
+    path = export_lammps_package(_potential().float(), tmp_path,
+                                 uncertainty_spec={"method": "mahalanobis", "dataset": str(dataset)})
+    info = read_manifest(path)
+    assert info["capabilities"]["scalar_uncertainty"] == ["maha_dist"]
+    assert info["runtime"]["uncertainty_bridge_required"]
+
+
+def test_no_deployment_of_nonconservative_or_charge_models(tmp_path):
+    from curator.layer import ChargeEquilibration
+    from curator.simulate.lammps_package import export_lammps_package
+
+    source = _potential()
+    source.set_energy_derivative_scaling(0)
+    with pytest.raises(ValueError, match="version 1"):
+        export_lammps_package(source, tmp_path)
+    source.set_energy_derivative_scaling(1)
+    source.output_modules[0].grad_on_edge_diff = False
+    with pytest.raises(ValueError, match="conservative"):
+        export_lammps_package(source, tmp_path)
+    source.output_modules.append(ChargeEquilibration(num_features=6))
+    with pytest.raises(ValueError, match="QEq"):
+        export_lammps_package(source, tmp_path)
+    assert not is_lammps_package(tmp_path)
