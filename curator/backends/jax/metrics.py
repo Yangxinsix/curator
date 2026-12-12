@@ -39,26 +39,33 @@ def measure(predict, params, frames, batches, buckets, dtype, weights, *, save_t
     if not records:
         raise ValueError("No evaluation frames")
     arrays = {key: np.concatenate([row[key] for row in records]) for key in records[0]}
+    components = arrays["forces_mask"][:, None] & np.isfinite(arrays["forces_true"])
+    arrays["forces_component_mask"] = components
+    arrays["forces_mask"] = components.any(axis=1)
+    arrays["forces_true"] = np.where(components, arrays["forces_true"], 0.)
     if save_to is not None:
         np.savez(save_to, **arrays)
 
-    result = {"num_structures": len(frames)}
-    for key in ("energy", "forces"):
-        mask = arrays[key + "_mask"]
-        if not mask.any():
-            continue
-        diff = (arrays[key + "_pred"] - arrays[key + "_true"])[mask].astype(np.float64)
-        score = result[key] = {
-            "count": len(diff),
-            "mae": np.abs(diff).mean(),
-            "rmse": np.sqrt(np.mean(diff ** 2)),
-        }
-        if key == "energy":
-            pa = diff / arrays["n_atoms"][mask]
-            score.update(mae_per_atom=np.abs(pa).mean(), rmse_per_atom=np.sqrt(np.mean(pa ** 2)))
-        else:
-            norms = np.linalg.norm(diff, axis=1)
-            numbers = arrays["atomic_numbers"][mask]
+    result = {"num_structures": len(frames), "units": {"energy": "eV", "forces": "eV/Angstrom"}}
+    emask = arrays["energy_mask"]
+    if emask.any():
+        de = (arrays["energy_pred"] - arrays["energy_true"])[emask].astype(np.float64)
+        pa = de / arrays["n_atoms"][emask]
+        result["energy"] = dict(
+            count=len(de), mae=np.abs(de).mean(), rmse=np.sqrt(np.mean(de ** 2)),
+            mae_per_atom=np.abs(pa).mean(), rmse_per_atom=np.sqrt(np.mean(pa ** 2)),
+        )
+    if components.any():
+        diff = (arrays["forces_pred"] - arrays["forces_true"]).astype(np.float64)
+        complete = components.all(axis=1)
+        df = diff[components]
+        score = result["forces"] = dict(
+            count=int(arrays["forces_mask"].sum()), component_count=df.size,
+            vector_count=int(complete.sum()), mae=np.abs(df).mean(), rmse=np.sqrt(np.mean(df ** 2)),
+        )
+        if complete.any():
+            norms = np.linalg.norm(diff[complete], axis=1)
+            numbers = arrays["atomic_numbers"][complete]
             score.update(
                 norm_mae=norms.mean(), norm_rmse=np.sqrt(np.mean(norms ** 2)),
                 norm_mae_by_element={int(z): norms[numbers == z].mean() for z in np.unique(numbers)},

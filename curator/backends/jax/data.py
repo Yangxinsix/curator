@@ -42,8 +42,8 @@ class Frame:
         weight = float(atoms.info.get("weight", 1.0))
         if not np.isfinite(weight) or weight < 0:
             raise ValueError("Frame weight must be finite and nonnegative")
-        if not all(np.isfinite(value).all() for value in targets.values()):
-            raise ValueError("Non-finite energy or force label")
+        # Partially labeled vectors retain their component masks during batching.
+        targets = {k: v for k, v in targets.items() if np.isfinite(v).any()}
         pos, cell = atoms.positions, atoms.cell.array
         edges, shifts = native_edges(pos, cell, atoms.pbc, cutoff, max_neighbors)
         if np.max(np.abs(shifts), initial=0) > np.iinfo(np.int32).max:
