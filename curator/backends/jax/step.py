@@ -78,7 +78,8 @@ def make_step(model, calibration, weights, tx, *, clip=10.0, decay=0.995, use_nu
     def update(params, ema, state, batch, lr, step):
         (value, totals), grads = jax.value_and_grad(loss, has_aux=True)(params, batch)
         if clip:
-            ratio = jnp.minimum(1.0, clip / (optax.tree.norm(grads) + 1.0e-6))
+            norm = jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree.leaves(grads)))
+            ratio = jnp.minimum(1.0, clip / (norm + 1.0e-6))
             grads = jax.tree.map(lambda x: ratio * x, grads)
         updates, state = tx.update(grads, state, params)
         params = jax.tree.map(lambda p, u: p - lr * u, params, updates)
