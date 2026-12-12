@@ -150,7 +150,7 @@ def _train(cfg):
 
     info = dict(
         **identity, progress=progress, statistics=stats, backend="jax", commit=git_revision(),
-        units={"energy": "eV", "forces": "eV/angstrom"}, jax_version=jax.__version__,
+        units={"energy": "eV", "forces": "eV/Angstrom"}, jax_version=jax.__version__,
         optax_version=optax.__version__, device=str(jax.config.jax_default_device), fallback=None,
         best_model_path=str(best), last_model_path=str(last),
     )

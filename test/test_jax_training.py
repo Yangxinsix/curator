@@ -42,6 +42,8 @@ def test_checkpoint_resume_and_evaluation(tmp_path):
             targets["energy"] = distance ** 2
         if i != 2:
             targets["forces"] = [[0., 0., 2 * distance], [0., 0., -2 * distance]]
+            if i in (1, 5):
+                targets["forces"][0][0] = np.nan
         atoms.calc = SinglePointCalculator(atoms, **targets)
         frames.append(atoms)
     dataset = tmp_path / "example.traj"
@@ -86,12 +88,19 @@ def test_checkpoint_resume_and_evaluation(tmp_path):
     assert metrics["num_structures"] == 7
     assert metrics["energy"]["count"] == 6
     assert metrics["forces"]["count"] == 12
+    assert metrics["forces"]["component_count"] == 34
+    assert metrics["forces"]["vector_count"] == 10
+    metadata = json.loads((tmp_path / "resumed" / "manifest.json").read_text())
+    assert metadata["calibration"]["scale"] == pytest.approx(
+        np.sqrt(sum(2 * (2 * (0.7 + .05*i))**2 for i in (0, 1, 3, 4)) / 23)
+    )
     with np.load(output / "results.npz") as results:
         assert results["energy_pred"].shape == (7,)
         assert results["forces_pred"].shape == (14, 3)
         assert results["energy_pred"].dtype == np.float64
         assert np.flatnonzero(~results["energy_mask"]).tolist() == [1]
         assert np.flatnonzero(~results["forces_mask"]).tolist() == [4, 5]
+        assert int(results["forces_component_mask"].sum()) == 34
         np.testing.assert_allclose(results["energy_true"][2:], [(0.7 + 0.05*i)**2 for i in range(2, 7)])
     write(dataset, list(reversed(frames)))
     with pytest.raises(ValueError, match="dataset_sha256"):

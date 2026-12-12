@@ -25,6 +25,7 @@ def _batch(dtype):
         cutoff=3.8,
     )
     frame.targets.update(energy=-1.7, forces=np.arange(9).reshape(3, 3) / 9.0)
+    frame.targets["forces"][1, 2] = np.nan
     frame.weight = 0.7
     atom = Frame.from_atoms(Atoms("He"), cutoff=3.8)
     atom.targets["energy"] = 0.4
@@ -70,8 +71,11 @@ def compare_torch(batch, rep, model, cal, *, atol=1e-8, rtol=1e-7):
     em = torch.from_numpy(batch["masks"]["energy"][:len(e)])
     fm = torch.from_numpy(batch["masks"]["forces"][:len(e)])[images]
     de = (e - torch.from_numpy(batch["targets"]["energy"][:len(e)])) / n_atoms / cal.scale
-    df = (f - torch.from_numpy(batch["targets"]["forces"][:len(f)])) / cal.scale
-    loss = (weight * de.square())[em].mean() + 100 * (weight[images, None] * df.square())[fm].mean()
+    true_f = torch.from_numpy(batch["targets"]["forces"][:len(f)])
+    fm = fm[:, None] & torch.isfinite(true_f)
+    df = (f[fm] - true_f[fm]) / cal.scale
+    wf = weight[images, None].expand_as(f)[fm]
+    loss = (weight * de.square())[em].mean() + 100 * (wf * df.square()).mean()
     loss.backward()
     weights = (1., 100.)
     get_grad = jax.jit(jax.value_and_grad(
@@ -93,7 +97,7 @@ def compare_torch(batch, rep, model, cal, *, atol=1e-8, rtol=1e-7):
     for before, after in zip(jax.tree.leaves((result, ema, state)), jax.tree.leaves(skipped[:3])):
         np.testing.assert_array_equal(before, after)
     assert int(totals["energy_count"]) == int(em.sum())
-    assert int(totals["forces_count"]) == int(fm.sum() * 3)
+    assert int(totals["forces_count"]) == int(fm.sum())
     torch.nn.utils.clip_grad_norm_(rep.parameters(), 10.)
     torch.optim.AdamW(rep.parameters(), lr=0.0005, weight_decay=0.).step()
     for name, parameter in rep.named_parameters():

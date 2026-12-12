@@ -27,25 +27,32 @@ class Calibration:
         return energy * self.scale + batch["n_atoms"] * self.shift, forces * self.scale
 
 
+def _valid_targets(batch):
+    masks, ref = batch["masks"], batch["targets"]
+    valid_e = batch["graph_mask"] & masks["energy"] & jnp.isfinite(ref["energy"])
+    valid_nodes = batch["node_mask"] & (
+        batch["graph_mask"] & masks["forces"]
+    )[batch["_image_index"]]
+    return valid_e, valid_nodes[:, None] & jnp.isfinite(ref["forces"])
+
+
 def errors(predictions, batch, calibration):
     """Weighted sums and unweighted valid counts, for any grouping of frames."""
     energy, forces = predictions
     n = batch["n_atoms"]
     ref = batch["targets"]
-    masks = batch["masks"]
     index = batch["_image_index"]
-    valid_e = batch["graph_mask"] & masks["energy"]
-    valid_f = batch["node_mask"] & (batch["graph_mask"] & masks["forces"])[index]
+    valid_e, valid_f = _valid_targets(batch)
     weight = batch["weight"]
-    true_e = (ref["energy"] - n * calibration.shift) / calibration.scale
-    true_f = ref["forces"] / calibration.scale
+    true_e = (jnp.where(valid_e, ref["energy"], 0.0) - n * calibration.shift) / calibration.scale
+    true_f = jnp.where(valid_f, ref["forces"], 0.0) / calibration.scale
     e = jnp.where(valid_e, energy - true_e, 0.0) / jnp.maximum(n, 1)
-    f = jnp.where(valid_f[:, None], forces - true_f, 0.0)
+    f = jnp.where(valid_f, forces - true_f, 0.0)
     return {
         "energy_sum": jnp.sum(e * e * weight),
         "forces_sum": jnp.sum(f * f * weight[index, None]),
         "energy_count": jnp.sum(valid_e),
-        "forces_count": jnp.sum(valid_f) * 3,
+        "forces_count": jnp.sum(valid_f),
     }
 
 
@@ -94,12 +101,12 @@ def make_step(model, calibration, weights, tx, *, clip=10.0, decay=0.995, use_nu
     def update(params, ema, state, batch, lr, step):
         (value, totals), grads = jax.value_and_grad(loss, has_aux=True)(params, batch)
         # Zero loss alone would still decay weights and apply Adam momentum.
-        labels = batch["masks"]
-        weighted = (batch["weight"] > 0) & batch["graph_mask"]
-        valid = ((labels["energy"] & (weights[0] > 0)) |
-                 (labels["forces"] & (weights[1] > 0)))
+        valid_e, valid_f = _valid_targets(batch)
+        weighted = batch["weight"] > 0
+        active_e = (weights[0] > 0) & jnp.any(weighted & valid_e)
+        active_f = (weights[1] > 0) & jnp.any(weighted[batch["_image_index"], None] & valid_f)
         updated = jax.lax.cond(
-            jnp.any(weighted & valid),
+            active_e | active_f,
             lambda: advance(params, ema, state, grads, lr, step),
             lambda: (params, ema, state),
         )
