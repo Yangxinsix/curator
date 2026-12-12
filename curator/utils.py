@@ -566,7 +566,13 @@ def _broadcast(src: torch.Tensor, other: torch.Tensor, dim: int) -> torch.Tensor
     src = src.expand_as(other)
     return src
 
-def scatter_add(src: torch.Tensor, index: torch.Tensor, dim: int = -1, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+def scatter_add(
+    src: torch.Tensor,
+    index: torch.Tensor,
+    dim: int = -1,
+    out: Optional[torch.Tensor] = None,
+    dim_size: Optional[int] = None,
+) -> torch.Tensor:
     """
     Sums all values from the `src` tensor into `out` at the indices specified in the `index` tensor
     along the dimension `dim`. If `out` is not provided, it will be automatically created with the correct size.
@@ -577,16 +583,19 @@ def scatter_add(src: torch.Tensor, index: torch.Tensor, dim: int = -1, out: Opti
             Must have the same size as `src` at dimension `dim` or be broadcastable to that size.
         dim (int): The axis along which to index. Negative values wrap around.
         out (torch.Tensor, optional): The destination tensor.
+        dim_size (int, optional): Output length along dim when out is absent.
+            This preserves isolated nodes even for a graph with no edges.
 
     Returns:
         torch.Tensor: The resulting tensor with the summed values scattered at the specified indices.
     """
     index = _broadcast(index, src, dim)
     if out is None:
-        # Determine size of output tensor along dimension `dim`
         output_size = list(src.size())
-        output_size[dim] = int(index.max()) + 1  # Size along dim is max index + 1
-        out = torch.zeros(output_size, dtype=src.dtype, device=src.device)
+        if dim_size is None:
+            dim_size = int(index.max()) + 1 if index.numel() else 0
+        output_size[dim] = dim_size
+        out = src.new_zeros(output_size)
 
     # Perform scatter add
     out.scatter_add_(dim, index, src)
