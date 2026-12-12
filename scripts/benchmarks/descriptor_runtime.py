@@ -6,6 +6,7 @@ Example (from the repository root):
 
 The benchmark replays fixed-cell frames. It performs no time integration,
 neighbor rebuilds, ghost communication or LAMMPS write-back.
+Compare --neighbors exact and --neighbors full with the same --skin 0.3.
 """
 from __future__ import annotations
 
@@ -74,6 +75,11 @@ class Replay:
     volume: float
     skin: float
     cutoff: float
+    neighbor_mode: str = "exact"
+
+    @property
+    def compact(self):
+        return self.neighbor_mode == "exact" and self.skin > 0
 
     def to(self, device):
         return Replay(**{k: v.to(device) if torch.is_tensor(v) else v for k, v in vars(self).items()})
@@ -82,7 +88,7 @@ class Replay:
         displacement = self.motion[step % len(self.motion)]
         # Kokkos computes differences before rounding the vector to FP32.
         diff = (self.base_diff + (displacement[self.neighbors] - displacement[self.centers])).float()
-        if not self.skin:
+        if not self.compact:
             return Frame(self.rows, self.centers, self.neighbors, diff)
         # The fixed skin list is a superset. Compact the exact rows on every
         # force call, preserving empty centers and the original neighbor order.
@@ -92,7 +98,9 @@ class Replay:
         return Frame(prefix[self.rows], self.centers[keep], self.neighbors[keep], diff[keep])
 
 
-def prepare(frames, rep, skin=None):
+def prepare(frames, rep, skin=None, *, neighbors="exact"):
+    if neighbors not in ("exact", "full"):
+        raise ValueError("neighbors must be exact or full")
     initial = frames[0]
     n = len(initial)
     if not n:
@@ -113,7 +121,7 @@ def prepare(frames, rep, skin=None):
     motion = np.stack(motion)
     margin = 2. * np.linalg.norm(motion, axis=-1).max()
     if skin is None:
-        skin = float(margin)
+        skin = max(float(margin), .3) if neighbors == "full" else float(margin)
     if not np.isfinite(skin) or skin < margin:
         raise ValueError("fixed-CSR skin must cover twice the largest atom displacement")
     if not np.isfinite(motion).all() or not np.isfinite(initial.positions).all():
@@ -122,17 +130,17 @@ def prepare(frames, rep, skin=None):
     pos = initial.get_positions(wrap=True)
     cutoff = float(np.float32(max(rep.cutoff, getattr(rep, "angular_cutoff", 0.))))
     edge, shifts = native_edges(pos, cell, pbc, cutoff + skin, num_threads=1)
-    rows, centers, neighbors, order = build_csr(torch.from_numpy(edge), n, n)
+    rows, centers, neighbor_idx, order = build_csr(torch.from_numpy(edge), n, n)
     if order is not None:
         raise RuntimeError("native_edges must return center-sorted rows")
     if not isinstance(rep, MTP):
         if max(n, len(edge)) > torch.iinfo(torch.int32).max:
             raise ValueError("NEP explicit rows require int32 indices")
-        rows, centers, neighbors = rows.int(), centers.int(), neighbors.int()
+        rows, centers, neighbor_idx = rows.int(), centers.int(), neighbor_idx.int()
     base = pos[edge[:, 1]] - pos[edge[:, 0]] + shifts @ cell
-    return Replay(rows, torch.from_numpy(edge), centers, neighbors, types,
+    return Replay(rows, torch.from_numpy(edge), centers, neighbor_idx, types,
                   torch.from_numpy(base), torch.from_numpy(motion),
-                  abs(float(np.linalg.det(cell))), skin, cutoff)
+                  abs(float(np.linalg.det(cell))), skin, cutoff, neighbors)
 
 
 def bind_native(rep, graph):
@@ -177,7 +185,7 @@ def bind_edge_kernel(rep, n, edge, diff, types):
 
 
 def bind_reference(rep, graph):
-    """Use the same graph and unscaled readout, differentiating only the geometry."""
+    """Keep MTP's envelope and NEP's separate radial and angular cutoffs."""
     if isinstance(rep, MTP):
         evaluate = rep._reference_from_geometry
         args = (rep.linear_coefficients, rep.atomic_bias)
@@ -186,7 +194,7 @@ def bind_reference(rep, graph):
         args = (*nep_backend._weights(rep), rep.avg_num_neighbors)
 
     def run(frame):
-        edge = graph.edge if not graph.skin else torch.stack((frame.centers, frame.neighbors), 1).long()
+        edge = torch.stack((frame.centers, frame.neighbors), 1).long() if graph.compact else graph.edge
         with torch.enable_grad():
             x = frame.diff.detach().requires_grad_()
             energy, _ = evaluate(edge, x, graph.types, len(graph.types), *args)
@@ -194,6 +202,21 @@ def bind_reference(rep, graph):
         return energy.detach(), grad
 
     return run
+
+
+def edge_counts(frame, rep):
+    """Count directed edges outside the timed loop, including strict cutoff checks."""
+    distance = frame.diff.square().sum(1).sqrt()
+
+    def inside(cutoff):
+        return int(((distance > 0) & (distance < cutoff)).sum().item())
+
+    radial = inside(rep.cutoff)
+    counts = {"processed_edges": len(distance), "radial_edges": radial, "active_edges": radial}
+    if hasattr(rep, "angular_cutoff"):
+        angular = inside(rep.angular_cutoff)
+        counts.update(angular_edges=angular, active_edges=max(radial, angular))
+    return counts
 
 
 def outputs(raw, frame, scale, shifts, mode, volume):
@@ -297,7 +320,7 @@ def trial(graph, rep, scale, offsets, backend, modes, warmup, steps):
         values = outputs(run(frame), frame, scale, shifts, "virial", graph.volume)
         snapshots.append(tuple(x.cpu() for x in values[:3]))
         e, f, v = snapshots[-1]
-        summary.append({"active_edges": len(frame.diff), "energy_eV": e.item(),
+        summary.append({**edge_counts(frame, rep), "energy_eV": e.item(),
                         "max_force_eV_per_A": f.norm(dim=1).max().item(), "virial_eV": v.tolist()})
         del values, frame
     timings = {mode: measure(graph, run, scale, shifts, mode, warmup, steps) for mode in modes}
@@ -323,10 +346,12 @@ def benchmark(args):
         scale, offsets = energy_transform(model)
         rep = model.representation
         if backend == backends[0]:
-            graph = prepare(frames, rep, args.skin)
+            graph = prepare(frames, rep, args.skin, neighbors=args.neighbors)
             if "pressure" in modes and graph.volume <= 0.:
                 raise ValueError("pressure requires a positive cell volume")
             metadata = {"model": type(rep).__name__, "species": rep.species, "cutoff_A": graph.cutoff,
+                        "neighbors": graph.neighbor_mode, "radial_cutoff_A": rep.cutoff,
+                        "angular_cutoff_A": getattr(rep, "angular_cutoff", None),
                         "atoms": len(graph.types), "edges": len(graph.centers), "skin_A": graph.skin,
                         "volume_A3": graph.volume, "specorder": args.specorder}
         results[backend], saved = trial(
@@ -349,8 +374,14 @@ def benchmark(args):
             "Preloaded frames and fixed directed CSR. Excludes I/O, graph construction, compilation, "
             "parameter packing, transfers, integration, communication and LAMMPS write-back.",
             "Native uses CDESC edge-only kernels (MTP int64 CSR, NEP int32 explicit rows). "
-            "Nonzero skin includes exact compaction and synchronization for the active edge count. "
             "Atom types are fixed and periodic images use local atom IDs.",
+            ("Geometry includes compaction and synchronization for the exact edge count."
+             if graph.compact else
+             "Geometry reuses the full CSR and updates only displacement vectors. "
+             "Both evaluators apply their own cutoffs."),
+            "The edges field counts directed candidates. Each frame lists processed_edges sent to "
+            "the evaluator and active_edges with positive distances below at least one cutoff. "
+            "These counts are collected outside the timed loops.",
             "Both paths scale FP32 atomic energies and edge gradients before FP64 reductions. "
             "Output includes Torch force scatter and device energy sum on every step. Kokkos "
             "only tallies energy on request and can reduce it to the host.",
@@ -368,7 +399,10 @@ def main():
     parser.add_argument("input", type=Path, help="ASE .traj or atomic LAMMPS .data in metal units")
     parser.add_argument("--specorder", nargs="+", help="LAMMPS species in type-ID order")
     parser.add_argument("--frames", type=int, default=1)
-    parser.add_argument("--skin", type=float, help="fixed-list margin in Å, inferred from frames by default")
+    parser.add_argument("--neighbors", choices=("exact", "full"), default="exact",
+                        help="compact the skin list per step (default) or reuse all candidate edges")
+    parser.add_argument("--skin", type=float,
+                        help="margin in Å. If omitted, infer from motion and use at least 0.3 Å for full")
     parser.add_argument("--backend", choices=("native", "reference", "both"), default="both")
     parser.add_argument("--mode", choices=("ef", "virial", "pressure", "all"), default="all")
     parser.add_argument("--warmup", type=int, default=10)

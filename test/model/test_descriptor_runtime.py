@@ -78,8 +78,8 @@ def test_reference_replay_matches_calibrated_export(kind):
 
 
 @pytest.mark.parametrize("kind", [MTP, NEP])
-@pytest.mark.parametrize("count", [1, 2])
-def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kind, count):
+@pytest.mark.parametrize("count,neighbors", [(1, "exact"), (2, "exact"), (2, "full")])
+def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kind, count, neighbors):
     path = tmp_path / "model.pth"
     trajectory = tmp_path / "atoms.traj"
     output = tmp_path / "times.json"
@@ -135,15 +135,21 @@ def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kin
     else:
         monkeypatch.setattr(runtime.nep_backend, "_support_reason", lambda *_: "")
         monkeypatch.setattr(runtime.nep_backend, "_compile_extension", lambda: kernel)
+    options = ["--neighbors", neighbors] if neighbors == "full" else []
     monkeypatch.setattr(sys, "argv", ["runtime", str(path), str(trajectory), "--steps", "3",
-                                    "--warmup", "1", "--frames", str(count), "--output", str(output)])
+                                    "--warmup", "1", "--frames", str(count), "--output", str(output), *options])
     runtime.main()
     assert len(calls) == count + 3 * (1 + 3)
-    if count == 1:
-        assert len(set(calls)) == 1  # no skin or compaction
+    if count == 1 or neighbors == "full":
+        assert len(set(calls)) == 1  # reuse all three CSR arrays
     report = json.loads(output.read_text())
+    assert report["neighbors"] == neighbors
+    if neighbors == "full":
+        assert report["skin_A"] == .3
     assert not any(report["max_abs_difference"].values())
     for result in report["results"].values():
+        for frame in result["frames"]:
+            assert frame["active_edges"] == frame["processed_edges"] == report["edges"] == 2
         for mode, measurements in result["timings"].items():
             assert measurements["cuda_event_ms"]["step"] == {"median": 3., "p95": 3.}
             assert (measurements["last_configurational_pressure_bar"] is None) == (mode != "pressure")
@@ -192,6 +198,67 @@ def test_exact_compaction_preserves_empty_rows_and_cutoff(kind):
         expected = model({p.Z: torch.tensor([8, 1, 1]), p.edge_idx: current.edge,
                           p.edge_diff: current.base_diff.float(), p.n_atoms: torch.tensor([3])})
         torch.testing.assert_close(force.float(), expected[p.forces])
+
+
+@pytest.mark.parametrize("kind,options", [
+    (MTP, {}), (MTP, {"cutoff_fn": "cosine"}),
+    (NEP, {"angular_cutoff": 2.}), (NEP, {"cutoff": 2., "angular_cutoff": 3.}),
+])
+def test_full_csr_reuses_candidates_across_radial_and_angular_cutoffs(kind, options):
+    # Isolated dimers at the inner cutoff, between cutoffs, at the outer
+    # cutoff, and in the skin. Motion moves two dimers across a cutoff.
+    torch.manual_seed(42)
+    rep = kind(species=["O", "H"], **{"cutoff": 3., **options})
+    pos = [[10. * i + x, 0., 0.] for i, r in enumerate((2., 2.5, 3., 3.125)) for x in (0., r)]
+    first = Atoms("OH" * 4, positions=pos)
+    second = first.copy()
+    second.positions[1::2, 0] -= .125
+    frames = [first, second]
+    full = runtime.prepare(frames, rep, skin=.3, neighbors="full")
+    exact = runtime.prepare(frames, rep, skin=.3)
+    full_run = runtime.bind_reference(rep, full)
+    exact_run = runtime.bind_reference(rep, exact)
+    for step, active in enumerate((4, 6)):
+        frame, compact = full.geometry(step), exact.geometry(step)
+        assert frame.rows is full.rows and frame.centers is full.centers and frame.neighbors is full.neighbors
+        counts = runtime.edge_counts(frame, rep)
+        assert counts["processed_edges"] == 8
+        assert counts["active_edges"] == len(compact.diff) == active
+        assert counts["radial_edges"] == (active if rep.cutoff == 3. else 2 * step)
+        if kind is NEP:
+            assert counts["angular_edges"] == (active if rep.angular_cutoff == 3. else 2 * step)
+        energy, grad = full_run(frame)
+        expected, expected_grad = exact_run(compact)
+        keep = frame.diff.norm(dim=1) < 3.
+        assert not grad[~keep].count_nonzero()
+        assert grad[2:4].abs().sum() > 0  # Contribution from the longer cutoff.
+        torch.testing.assert_close(energy, expected)
+        torch.testing.assert_close(grad[keep], expected_grad)
+        args = torch.tensor(1.5), torch.zeros(8), "virial", 0.
+        torch.testing.assert_close(runtime.outputs((energy, grad), frame, *args),
+                                   runtime.outputs((expected, expected_grad), compact, *args))
+
+
+@pytest.mark.parametrize("kind", [MTP, NEP])
+@pytest.mark.parametrize("distance", [0., 3.1, 4.])
+def test_full_csr_without_active_edges(kind, distance):
+    rep = _model(kind).representation
+    atoms = Atoms("OH", positions=[[0., 0., 0.], [distance, 0., 0.]])
+    # Start with a real edge before bringing the atoms together. The native
+    # neighbor search excludes coincident pairs from the initial graph.
+    first = atoms.copy()
+    if distance == 0.:
+        first.positions[1, 0] = .125
+    full = runtime.prepare([first, atoms], rep, neighbors="full")
+    exact = runtime.prepare([atoms], rep, skin=.3)
+    frame = full.geometry(1)
+    assert len(frame.diff) == (0 if distance == 4. else 2)
+    assert runtime.edge_counts(frame, rep)["active_edges"] == 0
+    energy, grad = runtime.bind_reference(rep, full)(frame)
+    expected, empty = runtime.bind_reference(rep, exact)(exact.geometry(0))
+    torch.testing.assert_close(energy, expected)
+    assert empty.shape == (0, 3)
+    assert grad.shape == frame.diff.shape and not grad.count_nonzero()
 
 
 def test_calibrated_edge_scatter_keeps_small_terms():
