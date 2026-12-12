@@ -244,21 +244,19 @@ class FeatureStatistics:
 
     def _compute_store(self, calculators: List[FeatureCalculator], kernel_names: List[str]) -> None:
         size = len(self.dataset) if hasattr(self.dataset, "__len__") else None
+        # RFF/sketch seeds, pooling and widths also define the feature space.
         identities = []
-        if any(kc.spec.mapping == "nystrom" for calc in calculators for kc in calc.kernels):
-            identities = [
-                [
-                    {
-                        "spec": asdict(kc.spec),
-                        **({
-                            "nystrom_fingerprint": kc.kme.state.fingerprint,
-                            "nystrom_file_sha256": kc.kme.state_file_sha256,
-                        } if kc.spec.mapping == "nystrom" else {}),
-                    }
-                    for kc in calc.kernels
-                ]
-                for calc in calculators
-            ]
+        for calculator in calculators:
+            model_identities = []
+            for kernel in calculator.kernels:
+                identity = {"spec": asdict(kernel.spec)}
+                if kernel.spec.mapping == "nystrom":
+                    identity.update(
+                        nystrom_fingerprint=kernel.kme.state.fingerprint,
+                        nystrom_file_sha256=kernel.kme.state_file_sha256,
+                    )
+                model_identities.append(identity)
+            identities.append(model_identities)
         self.store.ensure(kernel_names, dataset_size=size, feature_identities=identities)
         offsets: List[int] = [0] * len(self.models)
         image_idx = self.store.load_image_idx(kernel_names[0])
