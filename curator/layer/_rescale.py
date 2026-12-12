@@ -253,6 +253,8 @@ class GlobalRescaleShift(nn.Module):
     """
 
     _reduced_outputs: List[Tuple[str, str, str]]
+    energy_derivatives: List[str]
+    _derivatives_before_scale: List[str]
 
     def __init__(
         self,
@@ -267,6 +269,8 @@ class GlobalRescaleShift(nn.Module):
             heads = [HEAD_PRESETS["energy"]]
         # ensure heads are HeadConfig instances (keep explicit HeadConfig overrides)
         self.heads = resolve_heads(heads)
+        self.energy_derivatives = []
+        self._derivatives_before_scale = []
         self._initialize_transforms(scale_trainable=scale_trainable, shift_trainable=shift_trainable)
 
     def _initialize_transforms(
@@ -407,7 +411,7 @@ class GlobalRescaleShift(nn.Module):
 
     def _sync_reduced_outputs(self, data: properties.Type) -> properties.Type:
         for head_key, atomwise_key, reduction in self._reduced_outputs:
-            if atomwise_key not in data:
+            if head_key in self.energy_derivatives or atomwise_key not in data:
                 continue
             if not self._ensure_image_idx(data, atomwise_key):
                 continue
@@ -415,6 +419,29 @@ class GlobalRescaleShift(nn.Module):
                 data[head_key] = scatter_add(data[atomwise_key], data[properties.image_idx], dim=0)
             else:
                 data[head_key] = scatter_mean(data[atomwise_key], data[properties.image_idx], dim=0)
+        return data
+
+    def _scale_energy_derivatives(
+        self, data: properties.Type, keys: List[str], inverse: bool = False,
+    ) -> properties.Type:
+        # A constant offset has zero derivative. Share the actual energy tensor
+        # so a trainable scale and a restored checkpoint always use its live value.
+        for sc, atomic_sc in zip(self.scales, self.atomic_scales):
+            if sc.key == properties.energy:
+                for key in keys:
+                    if key not in data:
+                        continue
+                    if atomic_sc.enabled:
+                        raise ValueError(
+                            "Cannot rescale energy derivatives with per-species energy scales. "
+                            "Use a shared global energy scale for derivative labels."
+                        )
+                    value = data[key]
+                    if not torch.jit.is_scripting() and isinstance(value, list):
+                        # Sampled Hessian rows have one tensor per structure.
+                        data[key] = [v / sc.scale if inverse else v * sc.scale for v in value]
+                    else:
+                        data[key] = value / sc.scale if inverse else value * sc.scale
         return data
 
     def forward(self, data: properties.Type) -> properties.Type:
@@ -430,13 +457,21 @@ class GlobalRescaleShift(nn.Module):
             return data
         # scale then shifts
         for sc in self.scales:
-            data = sc(data)
+            if sc.key not in self.energy_derivatives:
+                data = sc(data)
         for sc in self.atomic_scales:
-            data = sc(data)
+            if sc.key not in self.energy_derivatives:
+                data = sc(data)
         for sh in self.atomic_shifts:
-            data = sh(data)
+            if sh.key not in self.energy_derivatives:
+                data = sh(data)
         for sh in self.shifts:
-            data = sh(data)
+            if sh.key not in self.energy_derivatives:
+                data = sh(data)
+        # Later gradients already differentiate the scaled energy. Training
+        # metrics (force_process) instead receive all outputs in normalized units.
+        keys = self.energy_derivatives if force_process else self._derivatives_before_scale
+        data = self._scale_energy_derivatives(data, keys)
         return self._sync_reduced_outputs(data)
 
     def unscale(
@@ -450,6 +485,8 @@ class GlobalRescaleShift(nn.Module):
 
         # undo shifts (structure + atomwise)
         for sh in self.shifts:
+            if sh.key in self.energy_derivatives:
+                continue
             target_key = sh.data_key if getattr(sh, "data_key", sh.key) in data else sh.key
             if target_key not in data:
                 continue
@@ -463,9 +500,12 @@ class GlobalRescaleShift(nn.Module):
                 data[target_key] = data[target_key] - sh.shift
 
         for sh in self.atomic_shifts:
-            data = sh.apply(data, sign=-1.0)
+            if sh.key not in self.energy_derivatives:
+                data = sh.apply(data, sign=-1.0)
 
         for sc in self.atomic_scales:
+            if sc.key in self.energy_derivatives:
+                continue
             target_key = sc.data_key if getattr(sc, "data_key", sc.key) in data else sc.key
             if not sc.enabled or target_key not in data:
                 continue
@@ -478,12 +518,16 @@ class GlobalRescaleShift(nn.Module):
 
         # undo scale
         for sc in self.scales:
+            if sc.key in self.energy_derivatives:
+                continue
             target_key = sc.data_key if getattr(sc, "data_key", sc.key) in data else sc.key
             if target_key in data:
                 data[target_key] = data[target_key] / sc.scale
 
+        data = self._scale_energy_derivatives(data, self.energy_derivatives, inverse=True)
         return self._sync_reduced_outputs(data)
 
+    @torch.no_grad()
     def setup_from_context(self, ctx: DataContext):
         if self._initialized:
             return

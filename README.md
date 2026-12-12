@@ -121,6 +121,8 @@ runs/evaluate/LiFePO4/
 
 Add `--save-data` to also write `results.npz`, or `--no-plot` for metrics-only evaluation.
 
+**Using an older checkpoint?** Energy-derived forces now share the energy scale in training and inference. Recheck force and stress errors on held-out data and re-export existing TorchScript and ML-IAP models from their original checkpoints. See [energy scaling and checkpoint migration](docs/source/tutorials/training.rst#energy-scaling-and-checkpoint-migration) for a comparison with historical predictions.
+
 ### 3. Run the active-learning stages
 
 The following commands are templates. Supply your own YAML paths, point each stage to the preceding artifacts, and configure the electronic-structure calculator before running the labeling stage.

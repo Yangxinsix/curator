@@ -1,4 +1,5 @@
 import inspect
+import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
@@ -180,6 +181,7 @@ class NeuralNetworkPotential(nn.Module):
         self.output_modules = CallbackModuleList(output_modules, on_register_callback=self.register_callbacks)
         self.heads = heads
         self._initialized: bool = False
+        self.energy_derivative_scaling_version = 1
         self.collect_outputs()
         self.register_callbacks()
 
@@ -228,6 +230,8 @@ class NeuralNetworkPotential(nn.Module):
                 module.setup_from_datamodule(datamodule)
             elif hasattr(module, "datamodule"):
                 module.datamodule(datamodule)
+        # Multi-domain initialization can create new rescale layers.
+        self.bind_energy_derivatives()
         self._initialized = True
 
     def collect_outputs(self) -> None:
@@ -236,6 +240,61 @@ class NeuralNetworkPotential(nn.Module):
             if hasattr(module, "model_outputs") and module.model_outputs is not None:
                 model_outputs.update(module.model_outputs)
         self.model_outputs = list(set(self.model_outputs + list(model_outputs)))
+        self.bind_energy_derivatives()
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # Only migrate old pickles. During deepcopy of an output module the
+        # parent can be restored before its children via a bound callback.
+        if "energy_derivative_scaling_version" not in state:
+            self.set_energy_derivative_scaling(1)
+            if any(getattr(m, "energy_derivatives", None) for m in self.output_modules.modules()):
+                warnings.warn(
+                    "Loaded an unversioned potential. Energy derivatives now share the energy "
+                    "scale. Revalidate predictions before deployment. For historical main "
+                    "outputs, call model.set_energy_derivative_scaling(0).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+    def set_energy_derivative_scaling(self, version: int) -> None:
+        """Select consistent units (1) or reproduce main@c589fa0 inference (0)."""
+        if version not in (0, 1):
+            raise ValueError(f"Unsupported energy derivative scaling version {version}")
+        self.energy_derivative_scaling_version = version
+        self.bind_energy_derivatives()
+
+    def bind_energy_derivatives(self) -> None:
+        """Identify derivative outputs and where they acquire the energy scale."""
+        from curator.layer import EnergyHessianOutput, GlobalRescaleShift, GradientOutput
+
+        producers = {}
+        for index, output in enumerate(self.output_modules):
+            if isinstance(output, GradientOutput):
+                keys = set(output.model_outputs) & {
+                    properties.forces, properties.stress, properties.virial, properties.edge_forces,
+                }
+                if properties.stress in keys:
+                    keys.add(properties.virial)
+            elif isinstance(output, EnergyHessianOutput) and properties.forces in producers:
+                keys = set(output.model_outputs) & {
+                    properties.energy_hessian, properties.energy_hessian_sampled,
+                    properties.energy_hessian_projected,
+                }
+            else:
+                continue
+            producers.update(dict.fromkeys(keys, index))
+
+        if self.energy_derivative_scaling_version == 0:
+            producers.clear()
+
+        for index, output in enumerate(self.output_modules):
+            for module in output.modules():
+                if isinstance(module, GlobalRescaleShift):
+                    module.energy_derivatives = sorted(producers)
+                    module._derivatives_before_scale = sorted(
+                        key for key, position in producers.items() if position < index
+                    )
 
     def extract_outputs(self, data: properties.Type) -> properties.Type:
         if "all" in self.model_outputs:
@@ -261,6 +320,8 @@ class NeuralNetworkPotential(nn.Module):
                 register_module(module)
         else:
             register_module(target_module)
+        if target_module is not None:
+            self.bind_energy_derivatives()
 
     def clone_with_representation(self, representation: nn.Module) -> "NeuralNetworkPotential":
         return self.__class__(
@@ -331,25 +392,30 @@ class CallbackModuleList(nn.ModuleList):
             super().extend(modules)
 
     def append(self, module):
+        super().append(module)
         if self.on_register_callback is not None:
             self.on_register_callback(module)
-        super().append(module)
 
     def extend(self, modules):
         module_list = list(modules)
+        super().extend(module_list)
         if self.on_register_callback is not None:
             self.on_register_callback(module_list)
-        super().extend(module_list)
 
     def insert(self, index, module):
+        super().insert(index, module)
         if self.on_register_callback is not None:
             self.on_register_callback(module)
-        super().insert(index, module)
+
+    def __delitem__(self, idx):
+        super().__delitem__(idx)
+        if self.on_register_callback is not None:
+            self.on_register_callback([])
 
     def __setitem__(self, idx, module):
+        super().__setitem__(idx, module)
         if self.on_register_callback is not None:
             self.on_register_callback(module)
-        super().__setitem__(idx, module)
 
 
 def __getattr__(name: str):

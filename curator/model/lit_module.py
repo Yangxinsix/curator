@@ -89,6 +89,10 @@ class LitNNP(pl.LightningModule):
         if stage == "fit":
             if not self.model._initialized:
                 self.model.initialize_modules(self.trainer.datamodule)
+            # A fine-tuning checkpoint can arrive in eval mode. Its forward
+            # must produce normalized outputs before comparison with labels.
+            self.train()
+        if stage in ("fit", "validate", "test"):
             self.rescale_layers = []
             for layer in self.model.output_modules:
                 if hasattr(layer, "unscale"):
@@ -161,6 +165,8 @@ class LitNNP(pl.LightningModule):
             else:
                 val = float(val) if val is not None else 1.0
             scale_map[str(key)] = val
+        for key in getattr(module, "energy_derivatives", []):
+            scale_map[key] = scale_map.get(properties.energy, 1.0)
         return scale_map
 
     def _get_domain_id(self, batch: Dict) -> str:
@@ -392,9 +398,9 @@ class LitNNP(pl.LightningModule):
         
         # calculate loss, metrics
         # both targets and pred need to be normalized for calculating loss in validation mode
-        unscaled_batch, unscaled_pred = batch, pred
+        unscaled_targets, unscaled_pred = batch, pred
         for layer in self.rescale_layers:
-            unscaled_targets = layer.unscale(unscaled_batch, force_process=True)
+            unscaled_targets = layer.unscale(unscaled_targets, force_process=True)
             unscaled_pred = layer.unscale(unscaled_pred, force_process=True)
         if debug:
             self._log_rescale_debug("test", batch=unscaled_targets, pred=unscaled_pred, note="post-unscale")
@@ -421,7 +427,7 @@ class LitNNP(pl.LightningModule):
             values = self._format_metric_values("test", loss_dict, batch_metrics)
             self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(dataloader_idx), values))
         
-        return loss_dict['test_loss']
+        return loss_dict['test_total_loss']
     
     def on_train_epoch_end(self):
         pass
@@ -538,6 +544,8 @@ class LitNNP(pl.LightningModule):
     def on_save_checkpoint(self, checkpoint):
         checkpoint['data_params'] = self.config.data
         checkpoint['model_params'] = self.config.model
+        if hasattr(self.model, "energy_derivative_scaling_version"):
+            checkpoint["energy_derivative_scaling_version"] = self.model.energy_derivative_scaling_version
         checkpoint['wrapper_config'] = get_model_wrapper_config(self.model).to_dict()
         checkpoint['outputs'] = self.outputs
         checkpoint['optimizer'] = self.optimizer

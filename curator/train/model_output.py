@@ -297,7 +297,10 @@ class DistillOutput(ModelOutput):
                 f"Offline distillation batch is missing '{self.teacher_property}'. "
                 f"Available keys: {sorted(target.keys())}"
             )
-        value = target[self.teacher_property]
+        return self._normalize_teacher_value(target[self.teacher_property], target)
+
+    def _normalize_teacher_value(self, value, target: Dict):
+        """Express a physical teacher prediction in the student's loss units."""
         if self.student_property in {
             properties.energy_hessian,
             properties.energy_hessian_sampled,
@@ -309,7 +312,10 @@ class DistillOutput(ModelOutput):
                     rescale = layer.domain_modules[layer._get_domain(target)]
                 for scale in getattr(rescale, "scales", []):
                     if scale.key == properties.energy:
-                        value = value / scale.scale
+                        if isinstance(value, list):
+                            value = [v / scale.scale for v in value]
+                        else:
+                            value = value / scale.scale
             return value
 
         normalized = target.copy()
@@ -345,9 +351,6 @@ class DistillOutput(ModelOutput):
             for parameter in teacher.parameters():
                 parameter.requires_grad_(False)
             self._teacher_state["model"] = teacher
-            self._teacher_state["rescale_layers"] = [
-                layer for layer in getattr(teacher, "output_modules", []) if hasattr(layer, "unscale")
-            ]
 
         teacher.to(device=reference.device)
         if reference.is_floating_point():
@@ -367,9 +370,8 @@ class DistillOutput(ModelOutput):
             for key, value in target.items()
             if not (isinstance(key, str) and key.startswith("__distill_teacher_cache__"))
         }
+        # Cache physical predictions. Student and teacher scales may differ.
         teacher_pred = teacher(teacher_input)
-        for layer in self._teacher_state.get("rescale_layers", []):
-            teacher_pred = layer.unscale(teacher_pred, force_process=True)
 
         cache[self.cache_key] = teacher_pred
         return teacher_pred
@@ -390,8 +392,13 @@ class DistillOutput(ModelOutput):
                     f"Available keys: {sorted(teacher_pred.keys())}"
                 )
             teacher_value = teacher_pred[self.teacher_output_property]
-        else:
+            if apply_sampling:
+                teacher_value = self._normalize_teacher_value(teacher_value, target)
+        elif apply_sampling:
             teacher_value = self._teacher_target_from_batch(target)
+        else:
+            # Metrics compare physical predictions with physical targets.
+            teacher_value = target[self.teacher_property]
 
         if self.teacher_projection_probe_key is not None:
             if self.teacher_projection_probe_key not in pred:

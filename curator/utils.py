@@ -199,6 +199,8 @@ def load_trained_model(
         {name.replace("model.", "", 1): value for name, value in state_dict.items()},
         strict=False,
     )
+    if "energy_derivative_scaling_version" in obj and hasattr(model, "set_energy_derivative_scaling"):
+        model.set_energy_derivative_scaling(obj["energy_derivative_scaling_version"])
     model.to(device)
     return model
 

@@ -240,6 +240,8 @@ class LAMMPS_MLIAP(MLIAPUnified):
             if isinstance(module, GlobalRescaleShift):
                 LAMMPS_MLIAP._retarget_rescale_module(module)
 
+        model.bind_energy_derivatives()
+
         # LAMMPS unified interface already provides edge index and edge vectors.
         for m in model.input_modules:
             if isinstance(m, PairwiseDistance):

@@ -172,6 +172,52 @@ To resume training from a specific checkpoint:
 
     curator-train model_path=model_path/best_model_epoch=10.ckpt
 
+Energy scaling and checkpoint migration
+---------------------------------------
+
+With the default energy head, ``data.scale_forces=true`` selects the RMS of the
+training force components as the energy scale. Setting it to ``false`` selects
+the energy standard deviation instead. Both choices use the same scale for
+energy derivatives. Energy offsets and constant per-element reference energies
+drop out of differentiation.
+
+Training divides derivative labels by the energy scale. Evaluation returns
+physical units. A gradient taken after energy rescaling already includes the
+factor. A gradient taken before rescaling acquires the factor exactly once
+in ``GlobalRescaleShift``. This applies to forces, edge forces, virials, stress
+and Hessians. Independent prediction heads retain their own transformations.
+Species-dependent multipliers must be applied to atomic energies before
+differentiation. They cannot be inverted on aggregate force labels.
+
+Earlier main checkpoints, including ``c589fa0``, could return normalized
+forces alongside physical energies. Loading an unversioned full potential
+selects scaling version 1 in memory and leaves the file and weights intact.
+Use version 0 only to reproduce historical main predictions. For example,
+compare the same input graph without reference labels in both modes.
+
+.. code-block:: python
+
+    from curator.utils import load_model
+
+    model = load_model("old.ckpt", device="cpu").eval()
+    model.set_energy_derivative_scaling(0)
+    old = model(inputs)
+    model.set_energy_derivative_scaling(1)
+    corrected = model(inputs)
+    for key in ("energy", "forces", "stress", "virial"):
+        if key in corrected:
+            delta = (corrected[key] - old[key]).abs().max().item()
+            print(key, delta)
+
+Re-evaluate against independent labels before deployment. Changing the
+output units cannot undo training with inconsistent labels. Fine-tuning or
+retraining may be necessary. Existing TorchScript graphs retain the original
+computation. Export a fresh artifact from the checkpoint under a new name.
+
+.. code-block:: bash
+
+    curator-deploy old.ckpt --target_path corrected.pt
+
 .. Preprocessing Datasets
 .. ----------------------
 

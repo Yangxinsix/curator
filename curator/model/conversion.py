@@ -779,6 +779,7 @@ def _build_curator_mace_model(
                 module.domain_modules[str(domain)] = GlobalRescaleShift(
                     heads=[build_energy_head(head_idx)]
                 )
+    model.bind_energy_derivatives()
     model.representation._official_mace_template_bytes = template_buffer.getvalue()
     return model
 

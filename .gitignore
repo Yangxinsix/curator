@@ -8,6 +8,8 @@ dist/
 build/
 test/*
 !test/test_native_neighborlist.py
+!test/test_energy_derivative_scaling.py
+!test/check_exported_forces.py
 !test/test_direct_birch_selection.py
 scripts/
 
