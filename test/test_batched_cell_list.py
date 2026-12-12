@@ -234,3 +234,33 @@ def test_ase_reader_can_reuse_verlet_candidates():
         atoms.positions[0, 0] += .02
     assert graph.cache_hits == 2
     assert len(reader.transforms) == 1
+
+
+def test_scripted_torch_with_neighbor_cap_preserves_image_alignment():
+    transform = torch.jit.script(BatchNeighborList(
+        2.1, neighbor_list="Torch", max_neighbors=3, return_cell_displacements=True
+    ))
+    graph = transform({p.positions: torch.zeros(1, 3), p.n_atoms: torch.tensor([1]), p.cell: 2. * torch.eye(3)})
+    assert graph[p.n_pairs].tolist() == [3]
+    torch.testing.assert_close(graph["_cell_shift"].float() * 2, graph[p.edge_diff])
+
+
+def test_custom_edge_order_becomes_valid_csr():
+    class Reversed(NativeNeighborList):
+        def forward(self, data):
+            graph = super().forward(data)
+            for key in (p.edge_idx, p.edge_diff, "_cell_shift"):
+                graph[key] = graph[key].flip(0)
+            return graph
+
+    graph = BatchNeighborList(1., neighbor_list=Reversed(1.))({
+        p.n_atoms: torch.tensor([2]), p.positions: torch.tensor([[0., 0., 0.], [.1, 0., 0.]])
+    })
+    assert graph["_edge_ptr"].tolist() == [0, 1, 2]
+    assert graph[p.edge_idx].tolist() == [[0, 1], [1, 0]]
+    torch.testing.assert_close(graph[p.edge_diff][:, 0], torch.tensor([.1, -.1]))
+
+
+def test_empty_periodic_frame_can_supply_a_zero_cell():
+    _compare({p.n_atoms: torch.tensor([0, 1]), p.positions: torch.zeros(1, 3),
+              p.cell: torch.stack([torch.zeros(3, 3), torch.eye(3)])}, 1.1)

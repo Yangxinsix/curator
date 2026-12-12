@@ -78,7 +78,7 @@ class NeighborListTransform(Transform):
         keep = order[(positions - starts) < self.max_neighbors]
 
         return {
-            key: value[keep] if torch.is_tensor(value) and value.shape[:1] == (num_edges,) else value
+            key: value[keep] if value.dim() and value.shape[0] == num_edges else value
             for key, value in edge_info.items()
         }
     
@@ -592,6 +592,8 @@ class BatchedCellList(NeighborListTransform):
             axes = torch.full((len(counts), 3), cell is not None, device=pos.device, dtype=torch.bool)
         else:
             axes = axes.to(device=pos.device, dtype=torch.bool).reshape(len(counts), 3)
+        # Empty slots do not require an invertible placeholder cell.
+        axes = axes & (counts > 0)[:, None]
         if cell is None:
             if bool(axes.any()):
                 raise ValueError("periodic positions require a cell")
@@ -662,7 +664,7 @@ class BatchedCellList(NeighborListTransform):
 class BatchNeighborList(nn.Module):
     """Batch neighbor list. Select `Batched` for explicit device-side search."""
 
-    __constants__ = ["is_batched"]
+    __constants__ = ["is_batched", "_sort_custom"]
 
     def __init__(
         self, 
@@ -708,22 +710,28 @@ class BatchNeighborList(nn.Module):
             if max_neighbors is not None:
                 raise ValueError("set max_neighbors on the provided transform")
             self.neighbor_list = neighbor_list
+        self._configure_layout()
+
+    def _configure_layout(self):
         self.is_batched = isinstance(self.neighbor_list, BatchedCellList)
+        self._sort_custom = type(self.neighbor_list) not in (
+            MatScipyNeighborList, TorchNeighborList, Asap3NeighborList, NativeNeighborList,
+        )
 
     def __setstate__(self, state):
         super().__setstate__(state)
-        self.is_batched = isinstance(self.neighbor_list, BatchedCellList)
+        self._configure_layout()
 
     def forward(self, data: properties.Type) -> properties.Type:
         if self.is_batched:
             return self.neighbor_list(data)
         counts = data[properties.n_atoms].reshape(-1)
+        if bool((counts < 0).any()) or int(counts.sum()) != data[properties.positions].shape[0]:
+            raise ValueError("n_atoms must partition all positions")
         num_offset = counts.cumsum(0) - counts
         batch_pairs, batch_pair_diff, batch_pair_dist, batch_shifts, batch_offsets = [], [], [], [], []
         if counts.numel() == 0:
             pos = data[properties.positions]
-            if pos.shape[0] != 0:
-                raise ValueError("n_atoms is empty for nonempty positions")
             batch_pairs.append(torch.empty((0, 2), device=pos.device, dtype=torch.long))
             batch_pair_diff.append(pos)
             batch_offsets.append(torch.empty_like(pos, dtype=torch.long))
@@ -755,5 +763,12 @@ class BatchNeighborList(nn.Module):
             data[properties.edge_dist] = torch.cat(batch_pair_dist)
         if self.neighbor_list.return_cell_displacements:
             data[properties.cell_displacements] = torch.cat(batch_shifts)
+        if self._sort_custom:
+            # Third-party transforms may enumerate edges in arbitrary order.
+            order = torch.argsort(data[properties.edge_idx][:, 0], stable=True)
+            for key in (properties.edge_idx, properties.edge_diff, properties.edge_dist,
+                        "_cell_shift", properties.cell_displacements):
+                if key in data:
+                    data[key] = data[key][order]
         _add_edge_counts(data)
         return data
