@@ -71,6 +71,26 @@ compare across domains. Historical `val_total_loss` retains each backend's
 objective reduction. The temporary `curator-tmptrain` command publishes a
 best model only. It cannot resume optimizer state.
 
+## Resume and compare validation results
+
+For Torch use `model_path: {mode: resume, path: /path/to/run}`. For JAX the
+same mapping works, as does `jax.resume=/path/to/run`. Use the original
+configuration and increase the cumulative epoch or step limit. A Torch
+restart between validations uses the latest available restart file.
+After an interruption before a manifest is written, Torch looks for
+`last.ckpt` and Lightning's versioned variants first.
+
+The ordinary single-process Torch loader records the iterator and CPU
+random state. On resume it replays sampler indices, including short domains
+that cycled, without loading skipped frames. This does not capture private
+random state in user-defined worker transforms. Distributed validation masks
+replicas used only to equalize the lengths of the per-rank loaders.
+
+For dense Hessians the two atoms in a matrix entry must belong to the same
+structure. Cross-structure padding no longer lowers the loss or physical
+error in a multi-structure batch. Historical scores that included those
+zeros should be recomputed before comparison.
+
 ## Compare the same weights
 
 Run the following in a fresh checkout with the CPU environment above. The

@@ -45,15 +45,15 @@ def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch, interva
     monkeypatch.setattr(logger, "propagate", False)
     monitor = "val_forces_rmse_global"
 
-    def fit(name, epochs, resume=None):
+    def fit(name, epochs, resume=None, *, cadence=interval, lr=.001):
         run = tmp_path / name
         config = read_user_config({
             "run_path": str(run), "device": "cpu", "deploy_model": False, "monitor": monitor,
             "data": {"datapath": str(dataset), "num_train": 4, "num_val": 2, "batch_size": 2,
                      "train_val_split": "sequential", "bucket_seed": 3407, "max_atoms_per_batch": 4},
             "model": {"representation": {"num_interactions": 1, "num_features": 8, "num_basis": 4}},
-            "task": {"optimizer": {"lr": .001}, "scheduler": {"patience": 0, "factor": .5}},
-            "trainer": {"accelerator": "cpu", "max_epochs": epochs, "val_check_interval": interval,
+            "task": {"optimizer": {"lr": lr}, "scheduler": {"patience": 0, "factor": .5}},
+            "trainer": {"accelerator": "cpu", "max_epochs": epochs, "val_check_interval": cadence,
                         "enable_progress_bar": False,
                         "enable_model_summary": False},
             "model_path": {"mode": "resume", "path": str(resume)} if resume else None,
@@ -109,6 +109,11 @@ def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch, interva
     assert resumed_best.resolve().parent == new_run / "model_path"
     assert resumed_best.read_bytes() == first_best.read_bytes()
 
+    # Integer 1 means every batch, while 1.0 means once per epoch.
+    with pytest.raises(ValueError, match="validation schedule changed"):
+        fit("wrong-cadence", 4, restart, cadence=1)
+    with pytest.raises(ValueError, match="optimizer changed"):
+        fit("wrong-lr", 4, restart, lr=.002)
     # The same indices and file name can refer to different observations.
     write(dataset, frames[::-1])
     with pytest.raises(ValueError, match="dataset changed"):

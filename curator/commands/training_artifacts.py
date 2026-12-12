@@ -52,13 +52,15 @@ def resume_identity(config, dm, inputs):
             key: [(file["sha256"], file.get("slice")) for file in files]
             for key, files in record["sources"].items() if isinstance(files, list)
         }
-        data[name] = dict(sources=sources, splits=record["splits"])
+        data[name] = dict(sources=sources, splits=record["splits"], dtype=str(getattr(module, "default_dtype", None)))
         samplers[name] = {key: getattr(module, key, None) for key in (
             "batch_size", "val_batch_size", "shuffle", "bucket_seed", "bucket_width", "bucket_by_pbc",
             "max_atoms_per_batch", "max_edges_per_batch", "max_neighbors", "cutoff",
         )}
         buckets = getattr(module, "_buckets", None)
-        samplers[name]["buckets"] = OmegaConf.to_container(buckets, resolve=True) if OmegaConf.is_config(buckets) else buckets
+        if OmegaConf.is_config(buckets):
+            buckets = OmegaConf.to_container(buckets, resolve=True)
+        samplers[name]["buckets"] = buckets
     task = OmegaConf.to_container(config.task, resolve=True)
     train = OmegaConf.to_container(config.trainer, resolve=True)
     ema = [entry for entry in train.get("callbacks") or []
@@ -74,6 +76,9 @@ def resume_identity(config, dm, inputs):
         "sampler": fingerprint(dict(order=list(modules), domains=samplers, seed=config.get("seed"),
                                     devices=train.get("devices", 1), nodes=train.get("num_nodes", 1),
                                     accumulation=train.get("accumulate_grad_batches", 1))),
+        "validation schedule": fingerprint({key: train.get(key) for key in (
+            "val_check_interval", "check_val_every_n_epoch", "limit_train_batches", "limit_val_batches",
+        )}),
         "model": fingerprint(dict(model=OmegaConf.to_container(config.model, resolve=True),
                                   finetune=config.get("finetune"))),
         "objective": fingerprint(dict(outputs=task.get("outputs"), normalize=task.get("normalize_domain_loss"),

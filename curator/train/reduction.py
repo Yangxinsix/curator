@@ -12,7 +12,7 @@ from .losses import SpeciesBalancedLoss, StructureBalancedLoss
 from .metrics import LabelWiseMetricBase, SizeIndependentMetricBase
 
 
-def observation_layout(batch, key, value, *, label=None, sample_indices=None, blocks=None, check_stress=True):
+def observation_layout(batch, key, value, *, label=None, sample_indices=None, blocks=None):
     """Map graph weights and availability onto target rows, never onto predictions.
 
     Labels are normally masked per graph. Node padding and non-finite target
@@ -78,7 +78,7 @@ def observation_layout(batch, key, value, *, label=None, sample_indices=None, bl
     valid = valid.expand_as(value)
     if label is not None or key == p.stress:
         valid = valid & torch.isfinite(value)
-    if check_stress and key == p.stress:
+    if key == p.stress:
         # GradientOutput uses zero stress for missing or zero-volume cells.
         # Those placeholders cannot serve as predictions for real labels.
         labeled = valid.flatten(1).any(dim=1) if valid.ndim > 1 else valid
