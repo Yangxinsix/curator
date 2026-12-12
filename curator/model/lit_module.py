@@ -6,7 +6,6 @@ from curator.data import properties
 from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
 from curator.train.reduction import EpochSummary, combine_losses, loss_fn
-from curator.train.train import move_batch
 import warnings
 import pytorch_lightning as pl
 from omegaconf import DictConfig
@@ -73,7 +72,7 @@ class LitNNP(pl.LightningModule):
         logger.debug(" ".join([f'{output.name.capitalize()} loss weight: {output.loss_weight}'for output in self.outputs]))
         self._domain_loss_scales = {}
         self._summaries = {}
-        self._pending_losses = {}
+        self._pending_batches = []
         self._optimizer_updated = True
 
         # metrics related things
@@ -111,13 +110,6 @@ class LitNNP(pl.LightningModule):
     
     def loss_fn(self, pred: Dict, batch: Dict, subset: str):
         return loss_fn(self.outputs, pred, batch, subset, scale_factor=self._loss_scale_factor)
-
-    def transfer_batch_to_device(self, batch, device, dataloader_idx):
-        if self._is_combined_batch(batch):
-            return {key: move_batch(value, device) for key, value in batch.items()}
-        if isinstance(batch, dict) and properties.n_atoms in batch:
-            return move_batch(batch, device)
-        return super().transfer_batch_to_device(batch, device, dataloader_idx)
 
     def on_train_batch_end(self, outputs, batch, batch_idx):
         mark_consumed = getattr(getattr(self.trainer, "datamodule", None), "mark_consumed", None)
@@ -285,29 +277,33 @@ class LitNNP(pl.LightningModule):
     def training_step(self, batch: Dict, batch_idx: int) -> torch.Tensor:
         # Each loader/domain contributes a separate objective. Within a domain
         # normalize the full optimizer step, including short accumulation tails.
-        combined = self._is_combined_batch(batch)
-        batches = enumerate(batch.values()) if combined else [(None, batch)]
         accumulation = self.trainer.accumulate_grad_batches
-        for idx, part in batches:
-            if part is None:
-                continue
-            losses, counts, metrics = self._train_step_single(
-                part, loader_idx=idx, checkpoint=accumulation > 1,
-            )
-            self._log_step("train", idx, batch_idx, losses, counts, metrics)
-            self._pending_losses.setdefault(idx, []).append((losses, counts))
-
+        self._pending_batches.append((batch_idx, batch))
         self._optimizer_updated = False
         if (batch_idx + 1) % accumulation and not self.trainer.is_last_batch:
-            # Lightning expects a scalar even on a DDP no-sync microbatch.
-            # Defer differentiation until all target denominators are known.
+            # Validation can swap EMA weights before this logical step ends.
+            # Buffer inputs, never an autograd graph tied to the old weights.
+            # DDP expects a scalar even on a no-sync microbatch.
             return torch.zeros((), device=self.device, requires_grad=True)
+
+        by_domain = {}
+        for index, microbatch in self._pending_batches:
+            combined = self._is_combined_batch(microbatch)
+            parts = enumerate(microbatch.values()) if combined else [(None, microbatch)]
+            for idx, part in parts:
+                if part is None:
+                    continue
+                losses, counts, metrics = self._train_step_single(
+                    part, loader_idx=idx, checkpoint=accumulation > 1,
+                )
+                self._log_step("train", idx, index, losses, counts, metrics)
+                by_domain.setdefault(idx, []).append((losses, counts))
+        self._pending_batches.clear()
         if accumulation == 1 and self.trainer.world_size == 1:
-            domain_losses = [parts[0] for parts in self._pending_losses.values()]
+            domain_losses = [parts[0] for parts in by_domain.values()]
         else:
             domain_losses = [combine_losses(parts, "train", sync=True)
-                             for parts in self._pending_losses.values()]
-        self._pending_losses.clear()
+                             for parts in by_domain.values()]
         count = sum(counts["train_total_loss"] for _, counts in domain_losses)
         self._optimizer_updated = bool(count > 0)
         total = sum(loss["train_total_loss"] for loss, _ in domain_losses)
@@ -450,6 +446,11 @@ class LitNNP(pl.LightningModule):
     def on_load_checkpoint(self, checkpoint):
         if self._trainer is None or self.trainer.state.fn != "fit":
             return
+        if checkpoint.get("pending_microbatches", 0):
+            raise ValueError(
+                "This checkpoint was written inside an unfinished accumulation window. "
+                "Resume from an optimizer-step boundary or load just the model weights."
+            )
         state_dict = checkpoint.get("state_dict", {})
         for name, module in self.model.named_modules():
             if isinstance(module, PainnUpdate) and (
@@ -464,6 +465,10 @@ class LitNNP(pl.LightningModule):
                 )
         
     def on_save_checkpoint(self, checkpoint):
+        # Never put raw data in model artifacts. A checkpoint taken between
+        # updates remains valid for inference, but cannot replay partial inputs.
+        if getattr(self, "_pending_batches", None):
+            checkpoint["pending_microbatches"] = len(self._pending_batches)
         checkpoint['data_params'] = self.config.data
         checkpoint['model_params'] = self.config.model
         if hasattr(self.model, "energy_derivative_scaling_version"):
