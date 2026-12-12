@@ -65,6 +65,9 @@ class _Errors:
         self.absolute += float(np.abs(residual).sum())
         self.squared += float(np.square(residual).sum())
 
+    def totals(self):
+        return self.absolute, self.squared, self.count
+
     def metrics(self, *, prefix="", suffix=""):
         return {
             prefix + "mae" + suffix: self.absolute / self.count,
@@ -134,17 +137,22 @@ def _unpad(prop, value, graphs, nodes, image):
     return value[graphs]
 
 
-def measure_batches(predict, params, batches, targets, weights, *, save_to=None, torchmetrics=None):
+def measure_batches(predict, params, batches, targets, weights, *, save_to=None, torchmetrics=None,
+                    physical_totals=None):
     """Evaluate already collated batches. Return metrics and mergeable loss totals.
 
     Per-species numerators and counts stay indexed by atomic number until all
     batches have been combined. Physical MAE and RMSE are always unweighted.
+    Supply a fresh physical_totals dict per domain to collect (sum of absolute
+    errors, sum of squared errors, valid component count) by output name.
+    Per-atom and observed species use (name, "pa") and (name, atomic number).
     """
     if not isinstance(weights, Mapping):
         weights = {target.name: weight for target, weight in zip(targets, weights, strict=True)}
     targets = tuple(t for t in targets if not t.only_train)
     selected = {t.name: weights[t.name] for t in targets}
     scores = {t.name: _Score(t.prediction) for t in targets}
+    per_atom = {t.name for t in targets if t.prediction == "energy" or t.per_atom_metrics}
     extra = {
         key: {name: metric.clone() for name, metric in group.items()}
         for key, group in (torchmetrics or {}).items() if key in selected
@@ -177,7 +185,7 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
             residual = np.subtract(pred, true, dtype=np.float64, where=mask, out=np.zeros(pred.shape))
             scores[key].update(
                 residual, mask, n_atoms, numbers if prop in _NODE else None,
-                per_atom=prop == "energy" or target.per_atom_metrics,
+                per_atom=key in per_atom,
             )
             if save_to is not None:
                 record[key + "_pred"] = pred
@@ -197,13 +205,20 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
 
     result = {"num_structures": count, "units": {t.name: _UNITS[t.prediction] for t in targets}}
     for target in targets:
-        score = scores[target.name]
+        key = target.name
+        score = scores[key]
+        per_species = target.per_species_metrics or target.reduction == "per_species"
+        if physical_totals is not None:
+            physical_totals[key] = score.components.totals()
+            if key in per_atom:
+                physical_totals[key, "pa"] = score.per_atom.totals()
+            if per_species:
+                for z, element in score.elements.items():
+                    physical_totals[key, z] = element.components.totals()
         if score.rows:
-            result[target.name] = score.metrics(
-                per_species=target.per_species_metrics or target.reduction == "per_species",
-            )
-            if target.name in extra:
-                result[target.name]["torchmetrics"] = cpu_metrics.compute(extra[target.name], target.name)
+            result[key] = score.metrics(per_species=per_species)
+            if key in extra:
+                result[key]["torchmetrics"] = cpu_metrics.compute(extra[key], key)
     if any(weight and np.any(totals[key + "_count"]) for key, weight in selected.items()):
         result["total_loss"] = float(objectives.reduce_loss(totals, selected))
     return result, totals
