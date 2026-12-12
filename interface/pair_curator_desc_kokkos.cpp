@@ -47,10 +47,16 @@ using namespace LAMMPS_NS;
 namespace {
 
 template <class View>
-torch::Tensor tensor_from_view(const View &view, std::vector<int64_t> shape,
+torch::Tensor tensor_from_view(const View &view, at::IntArrayRef shape,
                                const torch::TensorOptions &options)
 {
-  return torch::from_blob(view.data(), std::move(shape), options);
+#if __has_include(<ATen/ops/from_blob.h>)
+  // Kokkos owns these views on the device checked in compute(). Supply it
+  // explicitly so LibTorch need not query each borrowed pointer's attributes.
+  return at::for_blob(view.data(), shape).options(options).target_device(options.device()).make_tensor();
+#else
+  return torch::from_blob(view.data(), shape, options);
+#endif
 }
 
 size_t tensor_bytes(const torch::Tensor &tensor)
@@ -676,37 +682,12 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   update_geometry_and_types();
   if (profile) cudaEventRecord(profile_events_[2], exec.cuda_stream());
 
+  if (exec.cuda_device() != gpu_)
+    error->all(FLERR, "Curator Kokkos views and model parameters must use the same CUDA device");
   const auto external_stream = at::cuda::getStreamFromExternal(exec.cuda_stream(), gpu_);
   c10::cuda::CUDAStreamGuard stream_guard(external_stream);
-  const auto int_options =
-      torch::TensorOptions().dtype(torch::kInt32).device(torch::Device(torch::kCUDA, gpu_));
-  const auto long_options =
-      torch::TensorOptions().dtype(torch::kInt64).device(torch::Device(torch::kCUDA, gpu_));
-  const auto float_options =
-      torch::TensorOptions().dtype(torch::kFloat32).device(torch::Device(torch::kCUDA, gpu_));
-
-  torch::Tensor row_offsets;
-  torch::Tensor row_centers;
-  torch::Tensor centers;
-  torch::Tensor neighbors;
-  torch::Tensor edge_diff;
-  torch::Tensor atom_types;
-  torch::Tensor row_ptr64;
-  torch::Tensor centers64;
-  torch::Tensor neighbors64;
-  if (nlocal > 0) {
-    row_offsets = tensor_from_view(d_row_offsets_, {nlocal}, int_options);
-    row_centers = tensor_from_view(d_row_centers_, {nlocal}, int_options);
-    centers = tensor_from_view(d_centers_, {num_edges_}, int_options);
-    neighbors = tensor_from_view(d_neighbors_, {num_edges_}, int_options);
-    edge_diff = tensor_from_view(d_edge_diff_, {num_edges_, 3}, float_options);
-    atom_types = tensor_from_view(d_atom_types_, {nall}, long_options);
-    if (model_kind_ != ModelKind::NEP) {
-      row_ptr64 = tensor_from_view(d_row_ptr64_, {nlocal + 1}, long_options);
-      centers64 = tensor_from_view(d_centers64_, {num_edges_}, long_options);
-      neighbors64 = tensor_from_view(d_neighbors64_, {num_edges_}, long_options);
-    }
-  }
+  const auto options = torch::TensorOptions().device(torch::Device(torch::kCUDA, gpu_));
+  const auto float_options = options.dtype(torch::kFloat32);
 
   std::vector<torch::Tensor> output;
   if (nlocal == 0) {
@@ -717,13 +698,24 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
               torch::empty({0, 3}, float_options)};
   } else {
     const auto &w = params_->tensors;
+    const auto long_options = options.dtype(torch::kInt64);
+    const auto edge_diff = tensor_from_view(d_edge_diff_, {num_edges_, 3}, float_options);
+    const auto atom_types = tensor_from_view(d_atom_types_, {nall}, long_options);
     if (model_kind_ == ModelKind::NEP) {
+      const auto int_options = options.dtype(torch::kInt32);
+      const auto row_offsets = tensor_from_view(d_row_offsets_, {nlocal}, int_options);
+      const auto row_centers = tensor_from_view(d_row_centers_, {nlocal}, int_options);
+      const auto centers = tensor_from_view(d_centers_, {num_edges_}, int_options);
+      const auto neighbors = tensor_from_view(d_neighbors_, {num_edges_}, int_options);
       output = nep_forward_cuda(
           row_offsets, row_centers, centers, neighbors, edge_diff, atom_types,
           w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], nlocal,
           cutoff_, angular_cutoff_, average_neighbors_, l_max_,
           include_q_222_, include_q_1111_, typewise_network_, true);
     } else {
+      const auto row_ptr64 = tensor_from_view(d_row_ptr64_, {nlocal + 1}, long_options);
+      const auto centers64 = tensor_from_view(d_centers64_, {num_edges_}, long_options);
+      const auto neighbors64 = tensor_from_view(d_neighbors64_, {num_edges_}, long_options);
       output = mtp_forward_cuda(
           row_ptr64, centers64, neighbors64, edge_diff, atom_types, w[0], w[1],
           w[2], w[3], w[4], nlocal, cutoff_, radial_prefactor_, cutoff_power_,
