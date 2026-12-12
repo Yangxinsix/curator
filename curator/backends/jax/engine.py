@@ -116,9 +116,18 @@ def train(cfg, *, devices=1):
 
 def _train(cfg, devices):
     seed, dtype = cfg.get("seed", 3407), cfg["jax"]["dtype"]
-    domains, streams = pipeline.prepare(cfg, seed)
-    model, spec, calibration, initial = models.transfer(cfg, domains, pipeline.calibration(domains), seed, dtype)
+    resume = cfg["jax"].get("resume")
+    path = checkpoint.resolve(resume, name="last") if resume else None
+    saved = checkpoint.metadata(path) if resume else None
     targets, weights = objectives.from_config(cfg)
+    domains, streams = pipeline.prepare(cfg, seed, targets)
+    model, spec, calibration, initial = models.transfer(
+        cfg, domains, pipeline.calibration(domains), seed, dtype, saved=saved,
+    )
+    for t in targets:
+        if weights[t.name] and not t.is_penalty and not t.label.startswith("teacher_"):
+            if not any(t.label in f.targets for d in domains.values() for f in d.train):
+                logging.getLogger(__name__).warning("No training labels for %s. Its loss will be zero.", t.label)
     validation = tuple(t for t in targets if not t.only_train)
     settings = _settings(cfg)
     groups = settings["optimizer_groups"]
@@ -141,11 +150,8 @@ def _train(cfg, devices):
     root = ensure_dir(cfg.get("run_path", "."))
     directory = ensure_dir(root / "checkpoints")
     best, last = directory / "best.npz", directory / "last.npz"
-    resume = cfg["jax"].get("resume")
     prior = None
     if resume:
-        path = checkpoint.resolve(resume, name="last")
-        saved = checkpoint.metadata(path)
         checkpoint.verify_resume(saved, identity)
         params, ema, state = checkpoint.restore(path, model, dtype, tx)
         progress = saved["progress"]
@@ -160,7 +166,9 @@ def _train(cfg, devices):
         )
     del initial
     info = dict(
-        **identity, progress=progress, statistics=field("statistics"), backend="jax", commit=git_revision(),
+        **identity, pretrained_model=(saved.get("pretrained_model", False) if saved else
+                                      (cfg.get("model_path") or {}).get("mode") == "model"),
+        progress=progress, statistics=field("statistics"), backend="jax", commit=git_revision(),
         units={"energy": "eV", "forces": "eV/Angstrom", "stress": "eV/Angstrom^3", "virial": "eV"},
         jax_version=jax.__version__, optax_version=optax.__version__,
         device=str(jax.config.jax_default_device), fallback=None,
@@ -257,7 +265,7 @@ def evaluate(cfg):
     with models.enable_x64(dtype == "float64"):
         frames, _ = read_frames(cfg["datapath"], **topology, domain_id=names.index(domain))
         frames = frames["evaluation"]
-        models.check_species(info["model"], frames)
+        models.check_frames(info["model"], frames)
         size = options.get("batch_size", 8)
         buckets = capacities(frames, size, cfg["jax"]["buckets"])
         batches = (pipeline.collate([frames[i] for i in ids], buckets, dtype, targets)

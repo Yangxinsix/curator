@@ -98,6 +98,7 @@ def _task(cfg, name):
             "torch.optim.lr_scheduler.ExponentialLR")
     _require(0 < scheduler.get("factor", 0.5) < 1 and scheduler.get("mode", "min") == "min"
              and scheduler.get("gamma", 1.) > 0, "task.scheduler", "requires min mode and valid decay rates")
+    _require(_positive(task.get("hessian_num_samples", 4)), "task.hessian_num_samples", "must be positive")
     _require(task.get("warmup_steps", 0) >= 0, "task.warmup_steps", "must be nonnegative")
     targets, weights = objectives.from_config(cfg)
     if any(t.prediction in ("residual_forces", "atomic_charge") for t in targets):
@@ -162,8 +163,8 @@ def validate_config(config, *, evaluate=False):
     if cfg.get("model_path"):
         source = cfg["model_path"]
         if not isinstance(source, dict):
-            source = {"mode": "weights", "path": source}
-        mode = source.get("mode", "weights")
+            source = {"mode": "model", "path": source}
+        mode = source.get("mode", "model")
         _require(mode in ("resume", "model", "weights") and not source.get("transform")
                  and not options.get("resume"), "model_path",
                  "requires a single JAX source without Torch transforms or jax.resume")

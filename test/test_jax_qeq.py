@@ -140,9 +140,9 @@ def test_periodic_virial_includes_change_of_reciprocal_lattice(batch):
 
 def test_invalid_boundary_conditions_rejected_before_compilation():
     from types import SimpleNamespace
-    from curator.backends.jax.models import check_species
+    from curator.backends.jax.models import check_frames
 
     for pbc, cell in (([True, False, True], np.eye(3)), ([True] * 3, np.zeros((3, 3)))):
         frame = SimpleNamespace(pbc=np.asarray(pbc), cell=cell)
         with pytest.raises(ValueError, match="3D periodic"):
-            check_species({"name": "qeq"}, [frame])
+            check_frames({"name": "qeq"}, [frame])

@@ -82,7 +82,7 @@ def verify_resume(saved, identity):
             "settings": dict(saved["settings"], warmup_steps=0, gamma=None, devices=1,
                              accumulation=1, optimizer_groups=None, amsgrad=False),
             "sampler": dict(saved["sampler"], bucket_width=None, bucket_by_pbc=False,
-                            weight=1., distillation=None),
+                            weight=1., distillation=None, sampling=None),
         }
     for key, value in to_jsonable(identity).items():
         if saved.get(key) != value:

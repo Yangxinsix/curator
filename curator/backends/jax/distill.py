@@ -144,7 +144,7 @@ def _probes(batch, settings, seed, step):
     return probes
 
 
-def _sample_rows(batch, count, mask_key, seed, step):
+def sample_rows(batch, count, mask_key, seed, step):
     indices = np.full((len(batch["n_atoms"]), count, 2), -1, dtype=np.int32)
     mask = batch["node_mask"]
     if mask_key:
@@ -239,7 +239,7 @@ class Distillation:
         seed = self.identity["seed"]
         sequence = int(step) if training else 0
         if any(t.student == SAMPLED for t in active):
-            batch[INDICES] = _sample_rows(batch, self.identity["samples"], self.identity["mask_key"], seed, sequence)
+            batch[INDICES] = sample_rows(batch, self.identity["samples"], self.identity["mask_key"], seed, sequence)
         dynamic = any(t.dynamic for t in active)
         if dynamic or (self.teacher and any(t.source == PROJECTED for t in active)):
             batch[PROBES] = _probes(batch, self.identity["probes"], seed, sequence if dynamic else 0)

@@ -95,7 +95,7 @@ def model_from_spec(spec):
     return finetune.prepare_model(base, spec)
 
 
-def check_species(spec, frames):
+def check_frames(spec, frames):
     if spec.get("name") == "qeq":
         for frame in frames:
             if frame.pbc.any() and (not frame.pbc.all() or abs(np.linalg.det(frame.cell)) < 1e-10):
@@ -120,8 +120,8 @@ def build_model(cfg, domains):
     spec = dict(name=name, representation=rep, species=species, avg_num_neighbors=avg or 1.,
                 domains=list(domains), finetune=cfg.get("finetune", "full"), wrapper=cfg.get("wrapper"))
     for domain in domains.values():
-        check_species(spec, domain.train)
-        check_species(spec, domain.validation)
+        check_frames(spec, domain.train)
+        check_frames(spec, domain.validation)
         cutoff = max(rep["cutoff"], rep.get("angular_cutoff") or 0)
         if cutoff > domain.topology["cutoff"]:
             raise ValueError(f"data.cutoff for {domain.name} must cover the model cutoff {cutoff}")
@@ -154,9 +154,14 @@ def save_weights(path, model, params, calibration, dtype):
     return path
 
 
-def transfer(cfg, domains, calibration, seed, dtype):
+def transfer(cfg, domains, calibration, seed, dtype, *, saved=None):
     """Initialize a run from weights, or retain a pretrained model's calibration."""
     source = cfg.get("model_path")
+    if saved and saved.get("pretrained_model"):
+        # A resumed fine-tune must not need access to the original teacher.
+        spec = dict(saved["model"], domains=list(domains), finetune=cfg.get("finetune"),
+                    wrapper=cfg.get("wrapper"))
+        return model_from_spec(spec), spec, Calibration(**saved["calibration"]), None
     if not source:
         model, spec = build_model(cfg, domains)
         return model, spec, calibration, None
@@ -172,8 +177,8 @@ def transfer(cfg, domains, calibration, seed, dtype):
         spec.update(domains=list(domains), finetune=cfg.get("finetune"), wrapper=cfg.get("wrapper"))
         model = model_from_spec(spec)
         for domain in domains.values():
-            check_species(spec, domain.train)
-            check_species(spec, domain.validation)
+            check_frames(spec, domain.train)
+            check_frames(spec, domain.validation)
             cutoff = max(model.cutoff, spec["representation"].get("angular_cutoff") or 0)
             if cutoff > domain.topology["cutoff"]:
                 raise ValueError("data.cutoff must cover the pretrained model's cutoff")

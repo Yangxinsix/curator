@@ -44,10 +44,11 @@ class Stream:
     budgets: dict
     teacher: object
     num_probes: int | None
+    sampling: dict | None
 
     def identity(self):
         cfg = self.domain.config
-        return dict(shuffle_seed=self.seed, batch_size=self.size,
+        return dict(shuffle_seed=self.seed, batch_size=self.size, sampling=self.sampling,
                     buckets=[asdict(b) for b in self.buckets], **self.budgets,
                     bucket_width=cfg.get("bucket_width"), bucket_by_pbc=cfg.get("bucket_by_pbc", False),
                     weight=self.domain.weight, distillation=self.teacher.identity if self.teacher else None)
@@ -64,6 +65,10 @@ class Stream:
                         self.num_probes, self.teacher)
         if self.teacher:
             batch = self.teacher.apply(batch, step=step, training=training)
+        if self.sampling and distill.INDICES not in batch and any(
+            t.prediction == distill.SAMPLED for t in targets
+        ):
+            batch[distill.INDICES] = distill.sample_rows(batch, step=step if training else 0, **self.sampling)
         return batch
 
     def validation(self, targets, step):
@@ -71,10 +76,14 @@ class Stream:
             yield self.batch(ids, targets, step, training=False)
 
 
-def prepare(cfg, seed):
+def prepare(cfg, seed, targets):
     domains = training_domains(cfg["data"], seed=seed)
     if not any(d.weight for d in domains.values()):
         raise ValueError("At least one data domain needs a positive weight")
+    sampling = None
+    if any(t.prediction == distill.SAMPLED for t in targets):
+        sampling = dict(count=cfg["task"].get("hessian_num_samples", 4),
+                        mask_key=cfg["task"].get("hessian_mask_key"), seed=seed)
     streams = {}
     for name, domain in domains.items():
         config = domain.config
@@ -88,7 +97,7 @@ def prepare(cfg, seed):
         )
         probes = (cfg["task"].get("projected_hessian") or {}).get("num_probes")
         shuffle = seed if config.get("shuffle", True) else None
-        streams[name] = Stream(domain, buckets, cfg["jax"]["dtype"], size, shuffle, budgets, teacher, probes)
+        streams[name] = Stream(domain, buckets, cfg["jax"]["dtype"], size, shuffle, budgets, teacher, probes, sampling)
     return domains, streams
 
 
