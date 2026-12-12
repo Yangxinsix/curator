@@ -56,6 +56,9 @@ def test_micro_padding_reserves_a_safe_dummy_endpoint_and_pads_labels():
     for key in batch:
         if torch.is_tensor(batch[key]):
             assert torch.equal(batch[key], original[key]), key
+    # The model may replace a top-level target with its prediction.
+    prediction = dict(padded, energy=padded[p.energy] + 5)
+    torch.testing.assert_close(physical_batch(prediction)[p.energy], batch[p.energy] + 5)
     exact = micro_pad(batch, atom_multiple=8, edge_multiple=26)
     assert "node_mask" not in exact
     with pytest.raises(ValueError, match="already"):
@@ -84,7 +87,10 @@ def test_integer_shifts_and_replica_isolation():
     padded = micro_pad(batch, atom_multiple=4, edge_multiple=8)
     torch.testing.assert_close(padded[p.edge_diff][:len(diff)], diff)
     batch["graph_mask"] = torch.tensor([False])
+    batch[p.positions][1] = batch[p.positions][0] - batch[p.positions].new_tensor([6.0, 0.0, 0.0])
     replica = micro_pad(batch, atom_multiple=4, edge_multiple=8)
+    rebuilt = PairwiseDistance(compute_distance_from_R=True)(replica.copy())
+    torch.testing.assert_close(replica[p.edge_diff], rebuilt[p.edge_diff])
     for name in ("graph_mask", "node_mask", "edge_mask"):
         assert not replica[name].any()
     assert replica[p.edge_diff].norm(dim=-1).min() > 5
