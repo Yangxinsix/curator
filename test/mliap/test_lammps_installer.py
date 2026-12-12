@@ -103,14 +103,67 @@ def test_spack_patch_matches_manual_install(trees, tmp_path):
     _install(root, expected)
     recipe = spack / "package.py"
     _write(recipe, 'patch("test.patch", sha256="' + "0" * 64 + '")\n')
-    subprocess.run([
+    build = [
         "bash", INTERFACE / "spack/rebuild_curator_pytorch_patch.sh",
         "--python-exe", sys.executable, "--lammps-tarball", archive, "--spack-package-dir", spack,
         "--curator-root", root, "--patch-name", "test.patch",
-    ], check=True)
+    ]
+    subprocess.run(build, check=True)
     patch = spack / "test.patch"
-    assert hashlib.sha256(patch.read_bytes()).hexdigest() in recipe.read_text()
+    original = patch.read_bytes()
+    assert hashlib.sha256(original).hexdigest() in recipe.read_text()
+    # Both release archives and archives made from inside the source tree work.
+    with tarfile.open(archive, "w") as tar:
+        tar.add(target, arcname=".")
+    subprocess.run(build, check=True)
+    assert patch.read_bytes() == original
     subprocess.run(["patch", "--batch", "-p1", "-i", patch], cwd=target, check=True)
     for source in expected.rglob("*"):
         if source.is_file():
             assert (target / source.relative_to(expected)).read_bytes() == source.read_bytes()
+
+
+def test_spack_rejects_a_patched_tarball_before_overwriting_outputs(trees, tmp_path):
+    root, target = trees
+    _install(root, target)
+    archive = tmp_path / "installed.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(target, arcname="lammps")
+    existing = tmp_path / "spack/curator_pytorch.patch"
+    _write(existing, "existing patch\n")
+    result = subprocess.run([
+        sys.executable, INTERFACE / "build_patch.py", "--lammps-tarball", archive,
+        "--spack-package-dir", existing.parent, "--curator-root", root,
+    ], capture_output=True, text=True)
+    assert result.returncode and "clean upstream tarball" in result.stderr
+    assert existing.read_text() == "existing patch\n"
+
+
+def test_sdist_installs_the_same_sources_as_a_checkout(tmp_path):
+    pytest.importorskip("setuptools")
+    repo = INTERFACE.parent
+    source = tmp_path / "source"
+    required = {entry["source"] for entry in MANIFEST["files"]}
+    required.update(MANIFEST["patches"])
+    required.update({
+        "interface/sources.json", "interface/build_patch.py", "interface/install_lammps.py",
+        "interface/patch_lammps.sh", "interface/spack/rebuild_curator_pytorch_patch.sh",
+    })
+    for name in required | {"MANIFEST.in", "README.md", "setup.py", "setup.cfg", "pyproject.toml", "LICENSE"}:
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / name, source / name)
+    for name in ("local.yaml", "spack/package.py", "examples/model.pt", "ML-IAP/mliap_unified_couple.cpp"):
+        _write(source / "interface" / name, "local files must stay out of the source release\n")
+
+    subprocess.run([sys.executable, "setup.py", "-q", "sdist"], cwd=source, check=True)
+    with tarfile.open(next((source / "dist").glob("*.tar.gz"))) as archive:
+        archive.extractall(tmp_path / "unpacked", filter="data")
+    (unpacked,) = (tmp_path / "unpacked").iterdir()
+    shipped = {str(p.relative_to(unpacked)) for p in (unpacked / "interface").rglob("*") if p.is_file()}
+    assert shipped == {p for p in required if p.startswith("interface/")}
+    for name in required:
+        assert (unpacked / name).read_bytes() == (repo / name).read_bytes()
+    subprocess.run(
+        [sys.executable, unpacked / "interface/build_patch.py", "--help"],
+        cwd=tmp_path, env={**os.environ, "PYTHONSAFEPATH": "1", "PYTHONPATH": ""}, check=True,
+    )

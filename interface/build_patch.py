@@ -8,10 +8,16 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
-from install_lammps import install
+if __package__:
+    from .install_lammps import install
+else:
+    # The Spack helper also runs as a standalone script with Python -P.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from install_lammps import install
 
 
 def _generate_patch(tarball: Path, root: Path, overrides: Path | None) -> bytes:
@@ -21,10 +27,12 @@ def _generate_patch(tarball: Path, root: Path, overrides: Path | None) -> bytes:
         base_dir.mkdir()
         with tarfile.open(tarball) as archive:
             archive.extractall(base_dir, filter="data")
-        trees = [p for p in base_dir.iterdir() if (p / "src/pair.h").is_file()]
+        trees = [p for p in (base_dir, *base_dir.iterdir()) if (p / "src/pair.h").is_file()]
         if len(trees) != 1:
             raise ValueError("Expected one LAMMPS source tree in the tarball.")
         base = trees[0]
+        if (base / "src/CURATOR").exists() or (base / "cmake/Modules/Packages/Curator.cmake").exists():
+            raise ValueError("The Spack patch requires a clean upstream tarball without Curator.")
         modified = work / "modified"
         shutil.copytree(base, modified, symlinks=True)
         targets = set(install(root, modified))
@@ -51,6 +59,8 @@ def _generate_patch(tarball: Path, root: Path, overrides: Path | None) -> bytes:
                 result.check_returncode()
             chunks.append(result.stdout)
         patch = b"".join(chunks)
+        if not patch:
+            raise ValueError("Refusing to replace a Spack patch with an empty diff.")
         # Check the Spack result against the manual install on a clean tree.
         cmd = ["patch", "--batch", "--forward", "--fuzz=0", "-p1"]
         subprocess.run(cmd, cwd=base, input=patch, check=True, stdout=subprocess.DEVNULL)
