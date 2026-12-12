@@ -28,6 +28,7 @@ def write_lammps_data(
     specorder: Sequence[str],
     masses: bool = True,
     atom_style: str = "atomic",
+    velocities: bool = False,
 ) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -38,6 +39,7 @@ def write_lammps_data(
         specorder=list(specorder),
         masses=bool(masses),
         atom_style=atom_style,
+        velocities=velocities,
     )
     return path
 

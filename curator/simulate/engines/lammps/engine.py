@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import zipfile
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Optional
 
@@ -190,8 +191,17 @@ class LammpsEngine(BaseEngine):
             raise ValueError("Direct LAMMPS model usage requires a single model_path.")
         return single_path
 
+    @property
+    def _use_default_input(self) -> bool:
+        return not self.input and not self.input_text
+
     def _build_template_variables(self, steps: int) -> dict[str, Any]:
+        if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
+            raise ValueError("LAMMPS steps must be a non-negative integer.")
         variables = dict(self.input_variables)
+        if self._use_default_input:
+            # In metal units 0.001 ps is 1 fs. A single point needs no integrator.
+            variables["integration"] = "timestep 0.001\nfix curator_nve all nve" if steps else ""
         variables.update(
             {
                 "steps": int(steps),
@@ -262,6 +272,7 @@ class LammpsEngine(BaseEngine):
             specorder=self._resolved_specorder,
             masses=True,
             atom_style="atomic",
+            velocities=self._use_default_input and self.atoms.has("momenta"),
         )
 
         self._materialize_input(steps=0)

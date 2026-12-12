@@ -11,4 +11,5 @@ thermo_style custom step temp pe pxx pyy pzz pxy pxz pyz vol
 thermo 1
 dump curator_all all custom 1 {dump_file} id type x y z fx fy fz
 dump_modify curator_all sort id
+{integration}
 run {steps}
