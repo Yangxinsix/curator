@@ -26,6 +26,7 @@ from .core.artifacts import (
     normalize_string_list, path_status, read_json, safe_label, single_or_list, to_jsonable,
     utc_now, write_json, write_text,
 )
+from .core.splits import split_list
 
 
 def save_npz(path: Union[str, Path], **payload: Any) -> Path:
@@ -34,21 +35,6 @@ def save_npz(path: Union[str, Path], **payload: Any) -> Path:
     np.savez_compressed(path, **payload)
     return path
 
-def split_list(lst, chunk_or_num, by_chunk_size=False):
-    if by_chunk_size:
-        num_chunks, remainder = divmod(len(lst), chunk_or_num)
-    else:
-        chunk_or_num, remainder = divmod(len(lst), chunk_or_num)
-    if by_chunk_size:
-        return [
-            lst[i * chunk_or_num + min(i, remainder):(i + 1) * chunk_or_num + min(i + 1, remainder)]
-            for i in range(num_chunks)
-        ]
-    else:
-        return [
-            lst[i * (chunk_or_num + (1 if i < remainder else 0)):(i + 1) * (chunk_or_num + (1 if i < remainder else 0))]
-            for i in range(chunk_or_num)
-        ]
 
 def model_state_dict(state_dict):
     """Remove the Lightning prefix while preserving nested layers named model."""

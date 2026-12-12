@@ -1,4 +1,4 @@
-"""Portable train/validation/test ids. Never import a training framework here."""
+"""Portable train/validation/test ids and ordered job partitions."""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,28 @@ import numpy as np
 
 
 SPLITS = ("train", "validation", "test")
+
+
+def split_list(lst, chunk_or_num, by_chunk_size=False):
+    """Partition in order by capacity or by an exact number of jobs.
+
+    Jobs may be scheduled before the number of structures is known. Keep
+    trailing empty jobs when the requested job count exceeds that number.
+    """
+    if isinstance(chunk_or_num, bool) or not isinstance(chunk_or_num, Integral) or chunk_or_num < 1:
+        raise ValueError("Job count or chunk size must be a positive integer")
+    count = int(chunk_or_num)
+    if by_chunk_size:
+        return [lst[i:i + count] for i in range(0, len(lst), count)]
+
+    size, remainder = divmod(len(lst), count)
+    jobs = []
+    start = 0
+    for i in range(count):
+        stop = start + size + (i < remainder)
+        jobs.append(lst[start:stop])
+        start = stop
+    return jobs
 
 
 def _count(value, size):

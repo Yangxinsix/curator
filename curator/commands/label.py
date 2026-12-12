@@ -6,7 +6,22 @@ from shutil import copy
 
 from omegaconf import DictConfig, OmegaConf
 
+from ..core.splits import split_list
 from .common import configure_cli_logger, ensure_resolvers, log, log_logo, prepare_cli_environment, prepare_run_path
+
+
+def _job_images(images, *, split_jobs, imgs_per_job, job_order):
+    if split_jobs is not None and imgs_per_job is not None:
+        raise ValueError("split_jobs and imgs_per_job are mutually exclusive")
+    if split_jobs is None and imgs_per_job is None:
+        return images
+    if split_jobs is not None:
+        jobs = split_list(images, split_jobs)
+    else:
+        jobs = split_list(images, imgs_per_job, by_chunk_size=True)
+    if type(job_order) is not int or not 0 <= job_order < len(jobs):
+        raise ValueError(f"job_order must be an integer in [0, {len(jobs)}), got {job_order!r}")
+    return jobs[job_order]
 
 
 def run_label_config(config: DictConfig):
@@ -46,14 +61,9 @@ def run_label_config(config: DictConfig):
     else:
         raise RuntimeError("Valid configarations for DFT calculation should be provided!")
 
-    if config.split_jobs or config.imgs_per_job:
-        from ..utils import split_list
-
-        if config.split_jobs:
-            images = split_list(images, config.split_jobs)
-        if config.imgs_per_job:
-            images = split_list(images, config.imgs_per_job, by_chunk_size=True)
-        images = images[config.job_order]
+    if config.split_jobs is not None or config.imgs_per_job is not None:
+        images = _job_images(images, split_jobs=config.split_jobs, imgs_per_job=config.imgs_per_job,
+                             job_order=config.get("job_order"))
         log.debug(f"Rank {config.job_order}. Total structures: {len(images)}")
 
     db = connect(config.run_path + "/dft_structures.db")
