@@ -102,6 +102,7 @@ class ThermoWithUncertainty(MDThermoLogger):
 
         # Compute uncertainties (if backend is provided)
         if self._unc_backend is not None:
+            ctx.state["uncertainty_step"] = ctx.step
             if not self._logged_uncertainty:
                 self.log.info(f"uncertainty backend state: {self._unc_backend}")
             try:

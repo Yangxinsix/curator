@@ -34,21 +34,25 @@ def _load_single_source(
         raise FileNotFoundError(f"init_traj not found: {source}")
 
     images = read_trajectory(source, index=":")
-    if not images:
-        raise RuntimeError(f"No frames in {source}")
+    try:
+        if not images:
+            raise RuntimeError(f"No frames in {source}")
 
-    start_seq = _as_sequence(start)
-    if start_seq is not None:
-        return [images[int(idx)].copy() for idx in start_seq]
+        start_seq = _as_sequence(start)
+        if start_seq is not None:
+            return [images[int(idx)].copy() for idx in start_seq]
 
-    if start is not None and all_frames:
-        return [images[int(start)].copy()]
+        if start is not None and all_frames:
+            return [images[int(start)].copy()]
 
-    if all_frames:
-        return [img.copy() for img in images]
+        if all_frames:
+            return [img.copy() for img in images]
 
-    idx = np.random.randint(len(images)) if start is None else int(start)
-    return images[idx].copy()
+        idx = np.random.randint(len(images)) if start is None else int(start)
+        return images[idx].copy()
+    finally:
+        if hasattr(images, "close"):
+            images.close()
 
 
 def load_atoms_or_traj(

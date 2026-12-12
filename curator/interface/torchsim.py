@@ -61,7 +61,7 @@ class CuratorTorchSimAdapter(ModelInterface):
         forces_scale: float = 1.0,
         stress_scale: float = 1.0,
         detach: bool = True,
-        dtype: Optional[torch.dtype] = None,
+        dtype: Optional[Union[str, torch.dtype]] = None,
     ) -> None:
         if not _HAS_TORCHSIM:
             raise ImportError("torch-sim is required for CuratorTorchSimAdapter. Install `torch-sim` to use this feature.")
@@ -77,7 +77,9 @@ class CuratorTorchSimAdapter(ModelInterface):
         self.model = EnsembleModel(models) if len(models) > 1 else models[0]
         self.model.eval()
         self._device = next(self.model.parameters()).device
-        self._dtype = dtype or next(self.model.parameters()).dtype or torch.get_default_dtype()
+        self._dtype = self._resolve_dtype(dtype) or next(self.model.parameters()).dtype or torch.get_default_dtype()
+        if dtype is not None:
+            self.model.to(dtype=self._dtype)
         self._compute_stress = outputs is None or properties.stress in (outputs or []) or properties.virial in (outputs or [])
         self._compute_forces = True
 
@@ -99,7 +101,7 @@ class CuratorTorchSimAdapter(ModelInterface):
             for t in self.transforms:
                 if hasattr(t, "requires_grad") and self._compute_forces:
                     t.requires_grad = True
-            if not any(isinstance(t, NeighborListTransform) for t in self.transforms):
+            if not any(isinstance(t, (NeighborListTransform, BatchNeighborList)) for t in self.transforms):
                 # BatchNeighborList handles both single and multi-system inputs
                 self.transforms.append(
                     BatchNeighborList(
@@ -116,13 +118,14 @@ class CuratorTorchSimAdapter(ModelInterface):
 
         self._ase_reader = AseDataReader(
             cutoff=self.cutoff,
-            compute_neighbor_list=self.compute_neighbor_list,
+            compute_neighbor_list=False,  # self.transforms already includes the chosen neighbor list
             transforms=list(self.transforms),
             return_cell_displacements=return_cell_displacements,
             default_dtype=self._dtype,
         )
         self._move_transforms_to_device(self._device)
 
+    @torch.enable_grad()
     def forward(
         self,
         inputs: Union["Atoms", TensorDict, SimState],
@@ -246,6 +249,8 @@ class CuratorTorchSimAdapter(ModelInterface):
             properties.positions: state.positions.requires_grad_() if self._compute_forces else state.positions,
             properties.Z: state.atomic_numbers,
             properties.cell: cell_row,
+            properties.pbc: torch.as_tensor(state.pbc, dtype=torch.bool, device=cell_row.device)
+                .reshape(-1, 3).expand(state.cell.reshape(-1, 3, 3).shape[0], 3),
             properties.image_idx: state.system_idx,
             properties.n_atoms: state.n_atoms_per_system if hasattr(state, "n_atoms_per_system") else torch.tensor([state.n_atoms], device=state.device),
         }
@@ -290,8 +295,13 @@ class CuratorTorchSimAdapter(ModelInterface):
         ):
             virial = outputs[properties.virial]
             if isinstance(virial, torch.Tensor) and properties.cell in inputs:
-                volume = torch.det(inputs[properties.cell])
-                stress = -(virial / volume).detach() if should_detach else -virial / volume
+                volume = torch.det(inputs[properties.cell].reshape(-1, 3, 3)).abs()
+                if torch.any(volume <= 0):
+                    raise ValueError("Converting virial to stress requires nonzero cell volumes.")
+                volume = volume.reshape((-1,) + (1,) * (virial.ndim - 1))
+                stress = -self.stress_scale * virial / volume
+                if should_detach:
+                    stress = stress.detach()
                 result[properties.stress] = self._voigt6_to_full(stress, to_cpu=to_cpu)
 
         # Ensure shapes for TorchSim (energy: [n_systems], forces: [n_atoms, 3], stress: [n_systems, 3, 3])
@@ -305,8 +315,8 @@ class CuratorTorchSimAdapter(ModelInterface):
             s = result[properties.stress]
             if s.ndim == 2 and s.shape[-1] == 6:
                 s = self._voigt6_to_full(s, to_cpu=to_cpu)
-            if s.ndim == 2 and s.shape[0] == 9:
-                s = s.view(1, 3, 3)
+            if s.ndim == 2 and s.shape[-1] == 9:
+                s = s.reshape(-1, 3, 3)
             result[properties.stress] = s
 
         return result
@@ -340,6 +350,28 @@ class CuratorTorchSimAdapter(ModelInterface):
                 warnings.warn(f"CUDA device '{dev}' unavailable ({exc}); falling back to CPU.")
                 dev = torch.device("cpu")
         return dev
+
+    @staticmethod
+    def _resolve_dtype(dtype_like: Optional[Union[str, torch.dtype]]) -> Optional[torch.dtype]:
+        if dtype_like is None or isinstance(dtype_like, torch.dtype):
+            return dtype_like
+        normalized = str(dtype_like).replace("torch.", "").strip().lower()
+        aliases = {
+            "float": torch.float32,
+            "float32": torch.float32,
+            "fp32": torch.float32,
+            "float64": torch.float64,
+            "double": torch.float64,
+            "fp64": torch.float64,
+            "float16": torch.float16,
+            "half": torch.float16,
+            "fp16": torch.float16,
+            "bfloat16": torch.bfloat16,
+            "bf16": torch.bfloat16,
+        }
+        if normalized not in aliases:
+            raise ValueError(f"Unsupported torch dtype {dtype_like!r}.")
+        return aliases[normalized]
 
     def _move_transforms_to_device(self, device: torch.device) -> None:
         for t in getattr(self, "transforms", []):
