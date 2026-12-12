@@ -350,3 +350,167 @@ def test_teacher_matmul_precision_reuses_complete_resume_but_prevents_mixed_rows
             assert json.loads(str(archive["metadata"]))[key] == "highest"
     with jax.default_matmul_precision(None), pytest.raises(ValueError, match=f"{key} changed"):
         distill.prepare(_config(tmp_path), _frames(), load_teacher=no_teacher)
+
+
+class _Bond:
+    cutoff = 2.
+
+    @staticmethod
+    def energy(params, batch, positions):
+        from curator.backends.jax.ops import edge_vectors
+
+        i, _, vectors = edge_vectors(batch, positions)
+        # Around equilibrium even casting an already wrapped FP32 position
+        # back to FP64 changes a small but representable force.
+        residual = abs(vectors[:, 0]) - .81
+        edges = .25 * residual ** 2 * batch["edge_mask"]
+        return jax.ops.segment_sum(edges, batch["_image_index"][i], len(batch["n_atoms"]))
+
+
+def _periodic_pairs():
+    frames = []
+    for index, distance in enumerate((.810000017, .95)):
+        x = [.42 + 10000 * 3.7, .42 + distance - 9999 * 3.7]
+        atoms = Atoms("HH", positions=[[r, 0., 0.] for r in x], cell=[3.7, 10., 10.], pbc=True)
+        frames.append(Frame.from_atoms(atoms, 2., index=index))
+    return frames
+
+
+def _bond_teacher(dtype):
+    from curator.backends.jax.tasks.calibration import Calibration
+
+    return lambda _: (_Bond(), {}, Calibration(), {"dtype": dtype})
+
+
+@pytest.mark.parametrize("student, teacher", [("float32", "float64"), ("float64", "float32")])
+def test_mixed_teacher_geometry_preserves_order_padding_and_probe_dtype(tmp_path, monkeypatch, student, teacher):
+    import json
+    import curator.native
+    from curator.backends.jax.train.pipeline import Stream
+    from curator.backends.jax.tasks.objectives import from_config
+    from curator.core.batching import Bucket
+
+    def config(mode):
+        cfg = _config(tmp_path, mode, "energy", "forces", PROJECTED)
+        cfg["jax"] = {"dtype": student}
+        return cfg
+
+    online, offline = _periodic_pairs(), _periodic_pairs()
+    monkeypatch.setattr(curator.native, "neighbor_pairs", lambda *a, **kw: pytest.fail("rebuilt topology"))
+    buckets = [Bucket(4, 8, 12)]
+    group = online[::-1]
+    original = collate(group, buckets, student)
+    cfg = config("online")
+    plan = distill.prepare(cfg, {"train": online}, load_teacher=_bond_teacher(teacher))
+    graph = plan._teacher_batch(original, group, True)
+    expected = collate(group, buckets, teacher)
+    for key in ("positions", "cell", "_cell_shift", "total_charge"):
+        np.testing.assert_array_equal(graph[key], expected[key])
+        assert graph[key].dtype == expected[key].dtype
+    for key in ("_edge_index", "_image_index", "frame_index", "graph_mask", "node_mask", "edge_mask"):
+        assert graph[key] is original[key]
+
+    stream = Stream(SimpleNamespace(train=online), buckets, student, 2, None, {}, plan, 2, None)
+    targets, _ = from_config(cfg)
+    actual = stream.batch([1, 0], targets, 3)
+    direct = plan.apply(original, 3)
+    distill.prepare(config("offline"), {"train": offline}, load_teacher=_bond_teacher(teacher))
+    cached = collate(offline[::-1], buckets, student)
+    for key in ("positions", "cell", "_cell_shift", "total_charge"):
+        np.testing.assert_array_equal(actual[key], original[key])
+    for key in ("teacher_energy", "teacher_forces", "teacher_" + PROJECTED):
+        assert actual["targets"][key].dtype == np.dtype(student)
+        np.testing.assert_array_equal(actual["masks"][key], [True, True, False, False])
+        for other in (direct, cached):
+            np.testing.assert_allclose(actual["targets"][key], other["targets"][key], atol=0., rtol=1.e-6)
+            np.testing.assert_array_equal(actual[PROBES], other[PROBES])
+    assert actual[PROBES].dtype == np.dtype(student)
+    force = actual["targets"]["teacher_forces"][2, 0]
+    if teacher == "float32":
+        assert force == 0.
+    else:
+        assert force == pytest.approx(1.7e-8, abs=2.e-11)
+
+    path = tmp_path / "distill_dataset" / "dataset.npz"
+    with np.load(path, allow_pickle=False) as archive:
+        metadata = json.loads(str(archive["metadata"]))
+    assert metadata["dtype"] == student and metadata["teacher_dtype"] == teacher
+    assert metadata.get("periodic_packing") == (2 if teacher == "float32" else None)
+    distill.prepare(config("offline"), {"train": offline}, load_teacher=lambda _: pytest.fail("cache miss"))
+
+
+def test_legacy_mixed_teacher_geometry_is_not_silently_reused(tmp_path):
+    import json
+    from curator.backends.jax import checkpoint
+
+    cfg = dict(_config(tmp_path), jax={"dtype": "float64"})
+    path = tmp_path / "distill_dataset" / "dataset.npz"
+    # The real teacher's metadata suffices for an old cache hit. No parameters
+    # are needed to reject stale labels or retain a hash-pinned resumed file.
+    header = dict(format=checkpoint.FORMAT, dtype="float32", calibration={"version": 1})
+    np.savez(tmp_path / "teacher.npz", metadata=json.dumps(header))
+    distill.prepare(cfg, {"train": _periodic_pairs()}, load_teacher=_bond_teacher("float32"))
+    with np.load(path, allow_pickle=False) as archive:
+        saved = dict(archive)
+    metadata = json.loads(str(saved["metadata"]))
+    metadata.pop("teacher_dtype")
+    metadata.pop("periodic_packing")
+    saved["metadata"] = json.dumps(metadata)
+    saved["teacher_energy"][:] = [2., 3.]
+    np.savez(path, **saved)
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="teacher geometry precision.*overwrite"):
+        distill.prepare(cfg, {"train": _periodic_pairs()})
+    cfg["jax"]["resume"] = "last.npz"
+    frames = _periodic_pairs()
+    with pytest.warns(RuntimeWarning, match="cached teacher labels"):
+        distill.prepare(cfg, {"train": frames})
+    assert frames[0].targets["teacher_energy"] == 2.
+    frames[0].index = 25
+    cfg["task"]["distill"]["resume"] = True
+    with pytest.raises(ValueError, match="teacher geometry precision"):
+        distill.prepare(cfg, {"train": frames})
+
+    cfg["task"]["distill"] = {"teacher_labels_path": str(path)}
+    fixed = _periodic_pairs()
+    distill.prepare(cfg, {"train": fixed})
+    assert fixed[1].targets["teacher_energy"] == 3.
+    assert path.read_bytes() == original
+
+
+def test_teacher_reuses_equal_precision_batch_and_checks_fp32_edges(tmp_path):
+    frames = _periodic_pairs()
+    online = _config(tmp_path, "online")
+    teacher = _bond_teacher("float32")
+    plan = distill.prepare(online, {"train": frames}, load_teacher=teacher)
+    original = collate(frames, capacities(frames, 2, []), "float32")
+    assert plan._teacher_batch(original, frames, True) is original
+
+    atoms = Atoms("HH", positions=[[1.e8, 0., 0.], [1.e8 + .8, 0., 0.]])
+    frames = [Frame.from_atoms(atoms, 2., index=0)]
+    batch = collate(frames, capacities(frames, 1, []), "float64")
+    for mode in ("offline", "online"):
+        cfg = dict(_config(tmp_path, mode), jax={"dtype": "float64"})
+        with pytest.raises(ValueError, match="Cannot resolve edge vectors in FP32"):
+            plan = distill.prepare(cfg, {"train": frames}, load_teacher=teacher)
+            plan.apply(batch, step=0)
+
+
+def test_mixed_online_resume_reports_teacher_geometry_once(tmp_path):
+    import warnings
+    from curator.backends.jax.train.engine import _record_precision
+
+    frames = _periodic_pairs()
+    cfg = dict(_config(tmp_path, "online"), jax={"dtype": "float64"})
+    teacher = distill.prepare(cfg, {"train": frames}, load_teacher=_bond_teacher("float32"))
+    streams = {"replay": SimpleNamespace(teacher=teacher)}
+    domains = {"replay": SimpleNamespace(train=frames, validation=[])}
+    progress = {}
+    with pytest.warns(RuntimeWarning, match="mixed-precision geometry") as notices:
+        _record_precision(progress, domains, "float64", resuming=True, streams=streams)
+    assert len(notices) == 1
+    assert progress["teacher_geometry"] == {"replay": "float32"}
+    assert progress["periodic_packing"] == 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _record_precision(progress, domains, "float64", resuming=True, streams=streams)

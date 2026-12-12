@@ -101,7 +101,40 @@ def _check_fp32_edges(frame, positions, cell, shifts):
     squared = (vectors ** 2).sum(axis=1)
     valid = np.isfinite(squared) & (squared >= fp32.tiny)
     if not np.all(valid & (error <= tolerance * np.linalg.norm(exact, axis=1))):
-        raise ValueError("Cannot resolve edge vectors in FP32. Use jax.dtype=float64.")
+        raise ValueError("Cannot resolve edge vectors in FP32. Use jax.dtype=float64 "
+                         "or a float64 checkpoint for teacher inference.")
+
+
+def _put_geometry(batch, k, frame, nodes, edges):
+    positions, shifts = frame.positions, frame.shifts
+    if batch["positions"].dtype == np.float32 and frame.pbc.any():
+        positions, shifts = _periodic_geometry(frame)
+    batch["positions"][nodes] = positions
+    batch["cell"][k] = frame.cell
+    batch["_cell_shift"][edges] = shifts
+    batch["total_charge"][k] = frame.total_charge
+    if batch["positions"].dtype == np.float32:
+        _check_fp32_edges(frame, batch["positions"][nodes], batch["cell"][k], shifts)
+
+
+def repack_geometry(batch, frames, dtype):
+    """Reuse an ordered batch's topology and padding at a different precision."""
+    if len(frames) != batch["graph_mask"].sum():
+        raise ValueError("Expected one source frame per unpadded graph")
+    graph = dict(batch)
+    for key in ("positions", "cell", "total_charge"):
+        graph[key] = np.zeros_like(batch[key], dtype=dtype)
+    graph["_cell_shift"] = np.zeros_like(batch["_cell_shift"])
+    i = j = 0
+    for k, frame in enumerate(frames):
+        if (frame.index != batch["frame_index"][k] or len(frame.numbers) != batch["n_atoms"][k]
+                or len(frame.edges) != batch["_n_pairs"][k]):
+            raise ValueError("Source frame order or topology differs from the packed batch")
+        nodes = slice(i, i + len(frame.numbers))
+        edges = slice(j, j + len(frame.edges))
+        _put_geometry(graph, k, frame, nodes, edges)
+        i, j = nodes.stop, edges.stop
+    return graph
 
 
 def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_extra_labels=True):
@@ -136,23 +169,15 @@ def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_
         nodes = slice(i, i + len(frame.numbers))
         edges = slice(j, j + len(frame.edges))
         batch["atomic_numbers"][nodes] = frame.numbers
-        positions, shifts = frame.positions, frame.shifts
-        if batch["positions"].dtype == np.float32 and frame.pbc.any():
-            positions, shifts = _periodic_geometry(frame)
-        batch["positions"][nodes] = positions
-        batch["cell"][k] = frame.cell
+        _put_geometry(batch, k, frame, nodes, edges)
         batch["pbc"][k] = frame.pbc
         batch["n_atoms"][k] = len(frame.numbers)
         batch["_n_pairs"][k] = len(frame.edges)
         batch["_image_index"][nodes] = k
         batch["_edge_index"][edges] = frame.edges + i
-        batch["_cell_shift"][edges] = shifts
-        if batch["positions"].dtype == np.float32:
-            _check_fp32_edges(frame, batch["positions"][nodes], batch["cell"][k], shifts)
         batch["weight"][k] = frame.weight
         batch["_domain"][k] = frame.domain_id
         batch["domain_weight"][k] = frame.domain_weight
-        batch["total_charge"][k] = frame.total_charge
         batch["frame_index"][k] = frame.index
         i, j = nodes.stop, edges.stop
     return batch

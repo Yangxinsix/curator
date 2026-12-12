@@ -6,7 +6,8 @@ before the student update. Both paths use the same masks and probe vectors.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import partial
 import json
 import os
@@ -18,6 +19,7 @@ import numpy as np
 
 from curator.core.index import file_fingerprint
 
+from ..data.batching import repack_geometry
 from ..data.frames import PERIODIC_PACKING_VERSION
 from ..data.labels import ATOM_SHAPES, GRAPH_SHAPES, HESSIAN, PROBES, PROJECTED, SUPPORTED
 
@@ -131,9 +133,9 @@ def _rng(batch, i, seed, step, stream):
     return np.random.default_rng([seed, step, stream, domain, index if index >= 0 else i])
 
 
-def _probes(batch, settings, seed, step):
+def _probes(batch, settings, seed, step, *, dtype=None):
     count = settings.get("num_probes", 4)
-    probes = np.zeros((count, *batch["positions"].shape), batch["positions"].dtype)
+    probes = np.zeros((count, *batch["positions"].shape), dtype or batch["positions"].dtype)
     for i, nodes in _blocks(batch):
         rng = _rng(batch, i, seed, step, 0)
         vectors = probes[:, nodes]
@@ -169,6 +171,15 @@ def _project(batch, hessian):
     return values
 
 
+@dataclass(frozen=True)
+class _Teacher:
+    dtype: str
+    predict: Callable
+
+    def __call__(self, batch, outputs):
+        return self.predict(batch, outputs)
+
+
 def _predictor(load_teacher, path, cfg, domain):
     import jax
     from .observables import physical, predict
@@ -200,7 +211,12 @@ def _predictor(load_teacher, path, cfg, domain):
     def infer(parameters, graph, outputs):
         return physical(predict(model, parameters, graph, outputs), graph, calibration)
 
+    student_dtype = cfg.get("jax", {}).get("dtype", "float32")
+    dtype = metadata.get("dtype", student_dtype)
+
     def labels(batch, outputs):
+        if batch["positions"].dtype != np.dtype(dtype):
+            raise ValueError("Pack teacher geometry in the teacher checkpoint dtype")
         graph = {k: v for k, v in batch.items() if k not in ("targets", "masks")}
         if spec.get("name") == "qeq" and graph["pbc"].any():
             raise ValueError("JAX QEq teacher requires nonperiodic frames")
@@ -209,30 +225,48 @@ def _predictor(load_teacher, path, cfg, domain):
             if unseen:
                 raise ValueError(f"Unknown JAX teacher species {sorted(unseen)}")
         graph["_domain"] = np.full_like(graph["_domain"], teacher_id)
-        dtype = metadata.get("dtype", batch["positions"].dtype)
-        for key in ("positions", "cell", "total_charge", PROBES):
-            if key in graph:
-                graph[key] = graph[key].astype(dtype, copy=False)
+        if PROBES in graph:
+            graph[PROBES] = graph[PROBES].astype(dtype, copy=False)
         with enable_x64(np.dtype(dtype) == np.dtype("float64")):
             result = jax.device_get(infer(params, graph, outputs))
         arrays = {}
         for key, value in result.items():
-            values = np.asarray(value, dtype=batch["positions"].dtype)
+            values = np.asarray(value, dtype=student_dtype)
             if not np.isfinite(values).all():
                 raise FloatingPointError(f"Non-finite JAX teacher output {key}")
             arrays[key] = values
         return arrays
 
-    return labels
+    return _Teacher(dtype, labels)
 
 
 @dataclass
 class Distillation:
     targets: tuple
     identity: dict
-    teacher: object = None
+    teacher: _Teacher | None = None
+    sources: dict = field(default_factory=dict, repr=False)
 
-    def apply(self, batch, step, training=True):
+    @property
+    def mixed_teacher_dtype(self):
+        if self.teacher and self.teacher.dtype != self.identity["dtype"]:
+            return self.teacher.dtype
+
+    def _teacher_batch(self, batch, frames, training):
+        if self.teacher.dtype == batch["positions"].dtype:
+            return batch
+        if frames is None:
+            # Direct apply() callers may supply a subset in any order. Stream
+            # already has the original ordered frames and avoids this lookup.
+            source = self.sources.get("train" if training else "validation", self.sources.get("train", ()))
+            by_id = {frame.index: frame for frame in source}
+            ids = batch["frame_index"][batch["graph_mask"]]
+            if len(by_id) != len(source) or any(i not in by_id for i in ids):
+                raise ValueError("Pass ordered source frames for mixed-precision teacher inference")
+            frames = [by_id[i] for i in ids]
+        return repack_geometry(batch, frames, self.teacher.dtype)
+
+    def apply(self, batch, step, training=True, *, frames=None):
         """Return a fresh host batch. Random choices replay by source ID and update."""
         active = [target for target in self.targets if training or not target.only_train]
         if not active:
@@ -251,7 +285,8 @@ class Distillation:
             keys = {t.student for t in active}
             if HESSIAN in keys:
                 keys.discard(SAMPLED)  # objectives.reference selects from the full matrix
-            for key, values in self.teacher(batch, tuple(sorted(keys))).items():
+            graph = self._teacher_batch(batch, frames, training)
+            for key, values in self.teacher(graph, tuple(sorted(keys))).items():
                 column = "teacher_" + (HESSIAN if key == SAMPLED else key)
                 batch["targets"][column] = values
                 batch["masks"][column] = batch["graph_mask"].copy()
@@ -267,8 +302,7 @@ class Distillation:
         return batch
 
 
-def _generate(frames, plan, predict, batch_size, dtype):
-    from dataclasses import replace
+def _generate(frames, plan, teacher, batch_size):
     from ..data import capacities, collate
 
     # Avoid carrying observed or cached (potentially dense Hessian) labels
@@ -277,10 +311,12 @@ def _generate(frames, plan, predict, batch_size, dtype):
     keys = tuple(sorted({t.source for t in plan.targets}))
     for start in range(0, len(frames), batch_size):
         group = frames[start:start + batch_size]
-        batch = collate([replace(f, targets={}, probes=None) for f in group], buckets, dtype)
+        batch = collate(group, buckets, teacher.dtype, include_extra_labels=False)
         if PROJECTED in keys:
-            batch[PROBES] = _probes(batch, plan.identity["probes"], plan.identity["seed"], 0)
-        predictions = predict(batch, keys)
+            # Keep exactly the same tangent vectors as the student and online path.
+            batch[PROBES] = _probes(batch, plan.identity["probes"], plan.identity["seed"], 0,
+                                    dtype=plan.identity["dtype"])
+        predictions = teacher(batch, keys)
         for i, nodes in _blocks(batch):
             frame = group[i]
             for key, values in predictions.items():
@@ -337,7 +373,7 @@ def _read_npz(path, columns, expected):
         if expected is not None:
             saved = json.loads(str(archive["metadata"])) if "metadata" in archive else None
             if isinstance(saved, dict):
-                for key in ("periodic_packing", "jax_default_matmul_precision"):
+                for key in ("teacher_dtype", "periodic_packing", "jax_default_matmul_precision"):
                     if key in saved:
                         policy[key] = saved.pop(key)
             if saved != expected:
@@ -405,10 +441,10 @@ def _write_npz(path, rows, columns, metadata, *, replace):
             temp.unlink(missing_ok=True)
 
 
-def _offline(path, frames, plan, generate, options, *, split, resuming=False):
+def _offline(path, frames, plan, get_teacher, options, *, split, resuming=False, checkpoint_path=None):
     columns = sorted({target.column for target in plan.targets})
     if path.suffix == ".sqlite":
-        if generate:
+        if get_teacher:
             raise ValueError("JAX teacher generation requires an .npz destination. SQLite labels are read-only.")
         _read_sqlite(path, frames, columns, split)
         return
@@ -421,22 +457,38 @@ def _offline(path, frames, plan, generate, options, *, split, resuming=False):
     metadata.update(format=_SCHEMA, columns=columns)
     if PROBES in columns:
         metadata.update(seed=plan.identity["seed"], probes=plan.identity["probes"])
-    replace = bool(generate and options.get("overwrite"))
-    rows = {}
-    policy = {}
-    if generate:
+    replace = bool(get_teacher and options.get("overwrite"))
+    rows, previous = {}, {}
+    if path.exists() and not replace:
+        rows, previous = _read_npz(path, columns, metadata if get_teacher else None)
+    elif not get_teacher:
+        raise FileNotFoundError(path)
+
+    if get_teacher:
         import jax
 
-        # Inference uses the teacher's dtype, which may differ from the student's.
-        policy["jax_default_matmul_precision"] = jax.config.jax_default_matmul_precision
-        if metadata["dtype"] == "float32":
-            policy["periodic_packing"] = PERIODIC_PACKING_VERSION
-    if path.exists() and not replace:
-        rows, previous = _read_npz(path, columns, metadata if generate else None)
-        packing_changed = previous.get("periodic_packing") != policy.get("periodic_packing")
-        periodic = packing_changed and any(f.pbc.any() for f in frames)
-        changes = ["FP32 periodic packing"] if periodic else []
-        if previous.get("jax_default_matmul_precision") != policy.get("jax_default_matmul_precision"):
+        # The teacher hash pins its dtype. Old caches packed student coordinates
+        # before casting. Inspect only the checkpoint header on a legacy hit.
+        dtype = previous.get("teacher_dtype")
+        if dtype is None:
+            if rows and checkpoint_path is not None:
+                from ..checkpoint import metadata as checkpoint_metadata
+                dtype = checkpoint_metadata(checkpoint_path)["dtype"]
+            else:
+                dtype = get_teacher().dtype
+        metadata["teacher_dtype"] = dtype
+        metadata["jax_default_matmul_precision"] = jax.config.jax_default_matmul_precision
+        if dtype == "float32":
+            metadata["periodic_packing"] = PERIODIC_PACKING_VERSION
+    if rows and get_teacher:
+        packing_changed = previous.get("periodic_packing") != metadata.get("periodic_packing")
+        changes = []
+        if previous.get("teacher_dtype", metadata["dtype"]) != metadata["teacher_dtype"]:
+            changes.append("teacher geometry precision")
+        if packing_changed and any(f.pbc.any() for f in frames):
+            changes.append("FP32 periodic packing")
+        geometry_changed = bool(changes)
+        if previous.get("jax_default_matmul_precision") != metadata["jax_default_matmul_precision"]:
             changes.append("jax_default_matmul_precision")
         # A resumed checkpoint pins a complete teacher file by hash. Never
         # append new rows across policies. Training reports matmul changes once.
@@ -445,15 +497,13 @@ def _offline(path, frames, plan, generate, options, *, split, resuming=False):
                 f"Stale teacher metadata in {path} because {' and '.join(changes)} changed. "
                 "Use task.distill.overwrite=true to regenerate."
             )
-        if periodic:
-            warnings.warn("Resuming with cached teacher labels from a different FP32 periodic "
-                          f"packing policy in {path}.", RuntimeWarning, stacklevel=2)
+        if geometry_changed:
+            warnings.warn(f"Resuming with cached teacher labels from a different geometry policy in {path}.",
+                          RuntimeWarning, stacklevel=2)
         # Appending isolated frames must preserve the policy of existing rows.
         if packing_changed:
-            policy = previous
-    elif not generate:
-        raise FileNotFoundError(path)
-    metadata.update(policy)
+            metadata.pop("periodic_packing", None)
+            metadata.update(previous)
 
     missing = {}
     for frame in frames:
@@ -469,10 +519,13 @@ def _offline(path, frames, plan, generate, options, *, split, resuming=False):
         else:
             missing.setdefault(frame.index, []).append(frame)
     if missing:
-        if not generate or (rows and not options.get("resume")):
+        if not get_teacher or (rows and not options.get("resume")):
             raise ValueError(f"Missing teacher frame {next(iter(missing))} in {path}. "
                              "Generate with task.distill.resume=true to append missing frames.")
-        generate([group[0] for group in missing.values()])
+        predictor = get_teacher()
+        if predictor.dtype != metadata["teacher_dtype"]:
+            raise ValueError(f"Teacher dtype differs from cached labels in {path}")
+        _generate([group[0] for group in missing.values()], plan, predictor, options.get("batch_size") or 1)
         for frame_id, group in missing.items():
             first = group[0]
             labels = {k: first.probes if k == PROBES else first.targets[k] for k in columns}
@@ -530,17 +583,19 @@ def prepare(cfg, frames, *, load_teacher=None, domain=None):
         identity["topology"] = {key: cfg.get("data", {}).get(key) for key in ("cutoff", "max_neighbors")}
     if mode == "online":
         plan.teacher = _predictor(load_teacher, teacher, cfg, domain)
+        if plan.mixed_teacher_dtype:
+            plan.sources = frames
         return plan
 
     active = {k: v for k, v in frames.items() if k == "train" or any(not t.only_train for t in targets)}
     if teacher or options.get("teacher_labels_path"):
         predictor = None
 
-        def generate(group):
+        def get_teacher():
             nonlocal predictor
             if predictor is None:
                 predictor = _predictor(load_teacher, teacher, cfg, domain)
-            _generate(group, plan, predictor, options.get("batch_size") or 1, identity["dtype"])
+            return predictor
 
         identity["files"] = []
         for path, group, split in _paths(cfg, active, options, domain):
@@ -552,8 +607,9 @@ def prepare(cfg, frames, *, load_teacher=None, domain=None):
                 raise ValueError("Teacher labels must not overwrite the teacher checkpoint")
             if any(frame.index < 0 for frame in group):
                 raise ValueError("Offline JAX label files require nonnegative source frame indices")
-            _offline(path, group, plan, generate if teacher else None, options, split=split,
-                     resuming=bool(cfg.get("jax", {}).get("resume")))
+            _offline(path, group, plan, get_teacher if teacher else None, options, split=split,
+                     resuming=bool(cfg.get("jax", {}).get("resume")),
+                     checkpoint_path=resolve(teacher) if teacher and load_teacher is None else None)
             identity["files"].append(file_fingerprint(path)[0]["sha256"])
 
     for target in targets:

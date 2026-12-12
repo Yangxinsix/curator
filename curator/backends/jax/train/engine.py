@@ -34,18 +34,24 @@ def _count_usage(usage, batch):
         counts[name] += int(mask.sum())
 
 
-def _record_precision(progress, domains, dtype, *, resuming):
+def _record_precision(progress, domains, dtype, *, resuming, streams=None):
     """Record runtime policy without changing JAX settings or checkpoint identity."""
     precision = jax.config.jax_default_matmul_precision
     previous = progress.get("jax_default_matmul_precision")
     progress["jax_default_matmul_precision"] = precision
-    if dtype != "float32":
+    mixed = {name: stream.teacher.mixed_teacher_dtype for name, stream in (streams or {}).items()
+             if stream.teacher and stream.teacher.mixed_teacher_dtype}
+    if dtype != "float32" and not mixed:
         return
     changes = []
+    if mixed:
+        if progress.get("teacher_geometry") != mixed:
+            changes.append("mixed-precision geometry packed in the teacher dtype")
+        progress["teacher_geometry"] = mixed
     if previous != precision:
         changes.append(f"jax_default_matmul_precision={precision!r} (previously {previous!r})")
-    frames = (frame for domain in domains.values() for split in (domain.train, domain.validation)
-              for frame in split)
+    frames = (frame for name, domain in domains.items() if dtype == "float32" or name in mixed
+              for split in (domain.train, domain.validation) for frame in split)
     if any(frame.pbc.any() for frame in frames):
         if progress.get("periodic_packing") != PERIODIC_PACKING_VERSION:
             changes.append(f"FP32 periodic packing v{PERIODIC_PACKING_VERSION}")
@@ -153,7 +159,7 @@ def _train(cfg, devices):
             train_totals={}, bucket_usage={},
         )
     del initial
-    _record_precision(progress, domains, dtype, resuming=bool(resume))
+    _record_precision(progress, domains, dtype, resuming=bool(resume), streams=streams)
     info = dict(
         **identity, pretrained_model=(saved.get("pretrained_model", False) if saved else
                                       (cfg.get("model_path") or {}).get("mode") == "model"),

@@ -61,11 +61,11 @@ class Stream:
                          bucket_by_pbc=cfg.get("bucket_by_pbc", False), **self.budgets)
 
     def batch(self, indices, targets, step, training=True):
-        frames = self.domain.train if training else self.domain.validation
-        batch = collate([frames[i] for i in indices], self.buckets, self.dtype, targets,
-                        self.num_probes, self.teacher)
+        source = self.domain.train if training else self.domain.validation
+        frames = [source[i] for i in indices]
+        batch = collate(frames, self.buckets, self.dtype, targets, self.num_probes, self.teacher)
         if self.teacher:
-            batch = self.teacher.apply(batch, step=step, training=training)
+            batch = self.teacher.apply(batch, step=step, training=training, frames=frames)
         if self.sampling and distill.INDICES not in batch and any(
             t.prediction == distill.SAMPLED for t in targets
         ):
