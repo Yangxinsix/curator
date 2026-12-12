@@ -9,11 +9,13 @@ include interface/install_lammps.py interface/build_patch.py interface/sources.j
 include interface/README.md interface/SPACK_INSTALL_LAMMPS_CURATOR*.md interface/spack/README.md
 include interface/patch_lammps.sh interface/spack/rebuild_curator_pytorch_patch.sh
 include interface/cmake/Curator.cmake interface/patches/lammps-kokkos.patch
-include interface/curator_cdesc.cpp interface/curator_cdesc.h interface/curator_cuda.h
+include interface/curator_cuda.h
+include interface/native/curator_cdesc.cpp interface/native/curator_cdesc.h
 include interface/curator_model_manifest.cpp interface/curator_model_manifest.h
 include interface/pair_curator.cpp interface/pair_curator.h interface/pair_curator_kokkos.h
 include interface/pair_curator_torch.cpp interface/pair_curator_torch.h
-include interface/pair_curator_desc_kokkos.cpp interface/pair_curator_desc_kokkos.h
+include interface/native/pair_curator_desc_kokkos.cpp interface/native/pair_curator_desc_kokkos.h
+include interface/native/descriptor_neighbors.cpp
 include interface/compute_uncertainty.cpp interface/compute_uncertainty.h
 include interface/compute_uncertainty_atom.cpp interface/compute_uncertainty_atom.h
 include interface/ML-IAP/mliap_data.cpp interface/ML-IAP/mliap_data.h

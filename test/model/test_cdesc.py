@@ -181,7 +181,7 @@ def cdesc_reader(tmp_path_factory):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("Native CDESC tests require a C++ compiler")
-    interface = Path(__file__).resolve().parents[2] / "interface"
+    interface = Path(__file__).resolve().parents[2] / "interface" / "native"
     binary = tmp_path_factory.mktemp("cdesc") / "reader"
     probe = """
     #include "curator_cdesc.h"
