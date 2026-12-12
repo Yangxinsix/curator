@@ -1,6 +1,6 @@
 """Sparse, device-resident cell search over a batch of flat atom arrays.
 
-The half-list and its ordering follow native/neighbors.cpp. A frame ID forms
+The half-list and its ordering follow native/neighbors/neighbors.cpp. A frame ID forms
 part of every occupied bin key. Images and candidate pairs use ragged prefix
 sums; no dense table scales with the box volume or the largest frame size.
 """

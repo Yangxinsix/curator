@@ -4,61 +4,12 @@
 #include <cmath>
 #include <cstdint>
 
-#ifdef __CUDACC__
-#define MTP_INLINE __device__ __forceinline__
-#else
-#define MTP_INLINE inline
-#endif
+#include "../dual.h"
 
 namespace mtp {
+using namespace curator::dual;
 constexpr int kMomentSize = 13;
 constexpr int kMaxRadial = 32;
-
-struct Dual {
-  float value, tangent;
-  MTP_INLINE Dual() = default;
-  MTP_INLINE Dual(float v, float d = 0.0f) : value(v), tangent(d) {}
-  MTP_INLINE Dual& operator+=(Dual b) {
-    value += b.value;
-    tangent += b.tangent;
-    return *this;
-  }
-};
-static_assert(sizeof(Dual) == 2 * sizeof(float));
-
-MTP_INLINE Dual operator+(Dual a, Dual b) {
-  return {a.value + b.value, a.tangent + b.tangent};
-}
-MTP_INLINE Dual operator-(Dual a, Dual b) {
-  return {a.value - b.value, a.tangent - b.tangent};
-}
-MTP_INLINE Dual operator*(Dual a, Dual b) {
-  return {a.value * b.value, a.tangent * b.value + a.value * b.tangent};
-}
-MTP_INLINE Dual operator/(Dual a, Dual b) {
-  const float ratio = a.value / b.value;
-  return {ratio, (a.tangent - ratio * b.tangent) / b.value};
-}
-
-MTP_INLINE float primal(float x) { return x; }
-MTP_INLINE float primal(Dual x) { return x.value; }
-MTP_INLINE float root(float x) { return sqrtf(x); }
-MTP_INLINE Dual root(Dual x) {
-  const float s = sqrtf(x.value);
-  return {s, 0.5f * x.tangent / s};
-}
-MTP_INLINE float sine(float x) { return sinf(x); }
-MTP_INLINE Dual sine(Dual x) {
-  return {sinf(x.value), cosf(x.value) * x.tangent};
-}
-MTP_INLINE float cosine(float x) { return cosf(x); }
-MTP_INLINE Dual cosine(Dual x) {
-  return {cosf(x.value), -sinf(x.value) * x.tangent};
-}
-MTP_INLINE float power(float x, float p) { return powf(x, p); }
-MTP_INLINE Dual power(Dual x, float p) {
-  return {powf(x.value, p), p * powf(x.value, p - 1.0f) * x.tangent};
-}
 
 struct Basis {
   const float* weights;
@@ -68,7 +19,7 @@ struct Basis {
 };
 
 template <typename T>
-MTP_INLINE void envelope(const Basis& basis, T r, T& value, T& derivative) {
+CURATOR_INLINE void envelope(const Basis& basis, T r, T& value, T& derivative) {
   if (basis.cosine_cutoff) {
     const float freq = 3.14159265358979323846f / basis.cutoff;
     value = 0.5f * (cosine(freq * r) + 1.0f);
@@ -91,7 +42,7 @@ MTP_INLINE void envelope(const Basis& basis, T r, T& value, T& derivative) {
 }
 
 template <typename T>
-MTP_INLINE void radial(const Basis& basis, int n, T r, T env, T denv,
+CURATOR_INLINE void radial(const Basis& basis, int n, T r, T env, T denv,
                        T& value, T& derivative) {
   const float w = basis.weights[n];
   const float scale = basis.prefactor * w;
@@ -113,7 +64,7 @@ MTP_INLINE void radial(const Basis& basis, int n, T r, T env, T denv,
 // In the backward pass d is dL/dF_i - dL/dF_j + dL/d(edge_gradient).
 // Differentiate moments M_0, M_1 and M_2 once in that direction.
 template <typename T>
-MTP_INLINE void add_edge(const Basis& basis, const T* v, int species, T* moments) {
+CURATOR_INLINE void add_edge(const Basis& basis, const T* v, int species, T* moments) {
   const T r2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
   if (primal(r2) <= 0.0f) return;
   const T r = root(r2);
@@ -134,49 +85,49 @@ MTP_INLINE void add_edge(const Basis& basis, const T* v, int species, T* moments
 }
 
 template <typename T>
-MTP_INLINE T m0(const T* moments, int channel) {
+CURATOR_INLINE T m0(const T* moments, int channel) {
   return moments[channel * kMomentSize];
 }
 
 template <typename T>
-MTP_INLINE T m1(
+CURATOR_INLINE T m1(
     const T* moments, int channel, int i) {
   return moments[channel * kMomentSize + 1 + i];
 }
 
 template <typename T>
-MTP_INLINE T m2(
+CURATOR_INLINE T m2(
     const T* moments, int channel, int i, int j) {
   return moments[channel * kMomentSize + 4 + 3 * i + j];
 }
 
 template <typename T>
-MTP_INLINE T trace2(
+CURATOR_INLINE T trace2(
     const T* moments, int channel) {
   return m2(moments, channel, 0, 0) + m2(moments, channel, 1, 1)
       + m2(moments, channel, 2, 2);
 }
 
 template <typename T>
-MTP_INLINE void add_m0(
+CURATOR_INLINE void add_m0(
     T* adjoint, int channel, T value) {
   if (adjoint) adjoint[channel * kMomentSize] += value;
 }
 
 template <typename T>
-MTP_INLINE void add_m1(
+CURATOR_INLINE void add_m1(
     T* adjoint, int channel, int i, T value) {
   if (adjoint) adjoint[channel * kMomentSize + 1 + i] += value;
 }
 
 template <typename T>
-MTP_INLINE void add_m2(
+CURATOR_INLINE void add_m2(
     T* adjoint, int channel, int i, int j, T value) {
   if (adjoint) adjoint[channel * kMomentSize + 4 + 3 * i + j] += value;
 }
 
 template <typename T>
-MTP_INLINE void add_trace(
+CURATOR_INLINE void add_trace(
     T* adjoint, int channel, T value) {
   add_m2(adjoint, channel, 0, 0, value);
   add_m2(adjoint, channel, 1, 1, value);
@@ -187,7 +138,7 @@ MTP_INLINE void add_trace(
 // One implementation for inference, parameter gradients and edge Hessian
 // products. Family indices follow the order in model.mtp._FAMILIES.
 template <typename T>
-MTP_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
+CURATOR_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
                        int family, const int64_t* index, T weight) {
   const int a = index[0];
   const int b = index[1];
@@ -337,7 +288,7 @@ MTP_INLINE T invariant(const T* atom_moments, T* atom_adjoint,
 // Pull the moment adjoint back to a single directed edge. With Dual inputs
 // the tangent is the edge gradient of the complete energy and force loss.
 template <typename T>
-MTP_INLINE void edge_adjoint(const Basis& basis, const T* position, int species,
+CURATOR_INLINE void edge_adjoint(const Basis& basis, const T* position, int species,
                              const T* atom_adjoint, T* gradient) {
   const T r2 = position[0] * position[0] + position[1] * position[1]
       + position[2] * position[2];
@@ -371,4 +322,3 @@ MTP_INLINE void edge_adjoint(const Basis& basis, const T* position, int species,
 }
 
 }  // namespace mtp
-#undef MTP_INLINE

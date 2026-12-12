@@ -1,4 +1,4 @@
-"""Safety checks for the two explicitly enabled, single-device CUDA suites."""
+"""Safety checks for explicitly enabled, single-device CUDA suites."""
 import gc
 import os
 import subprocess

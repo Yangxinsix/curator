@@ -63,7 +63,7 @@ setup(
     ext_modules=[
         Extension(
             "curator.native._neighbors",
-            sources=["curator/native/neighbors.cpp"],
+            sources=["curator/native/neighbors/neighbors.cpp"],
             language="c++",
         )
     ],

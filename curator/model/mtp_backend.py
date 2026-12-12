@@ -9,8 +9,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 import logging
-from pathlib import Path
-from threading import Lock
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 from weakref import WeakKeyDictionary
 
@@ -132,42 +130,17 @@ def _reference_backward(model, centers, neighbors, diff, types, coeff, bias, num
 
 
 class _NativeMTPBackend:
-    _extension = None
-    _extension_lock = Lock()
-    _load_failure = ""
-
     def __init__(self) -> None:
         self._topologies: Dict[Tuple[object, ...], tuple] = {}
         self._packed_basis: "WeakKeyDictionary[MTP, tuple]" = WeakKeyDictionary()
         self._atom_type_cache: "WeakKeyDictionary[MTP, tuple]" = WeakKeyDictionary()
         self._average_cache: "WeakKeyDictionary[MTP, tuple]" = WeakKeyDictionary()
 
-    @classmethod
-    def _load_extension(cls):
-        if cls._extension is not None:
-            return cls._extension
-        with cls._extension_lock:
-            if cls._extension is None:
-                if cls._load_failure:
-                    raise RuntimeError(cls._load_failure)
-                try:
-                    cls._extension = cls._compile_extension()
-                except (ImportError, OSError, RuntimeError) as exc:
-                    cls._load_failure = str(exc)
-                    raise
-        return cls._extension
-
     @staticmethod
-    def _compile_extension():
-        from torch.utils.cpp_extension import load
+    def _load_extension():
+        from curator.native.extension import load_cuda_extension
 
-        source_dir = Path(__file__).parents[1] / "native"
-        return load(
-            name="curator_mtp_cuda_v2",
-            sources=[str(source_dir / "mtp.cpp"), str(source_dir / "mtp_cuda.cu")],
-            extra_cflags=["-O3"], extra_cuda_cflags=["-O3"],
-            with_cuda=True, verbose=False,
-        )
+        return load_cuda_extension("mtp", version=3)
 
     def support_reason(
         self, model: "MTP", data: properties.Type, n_local: Optional[int]

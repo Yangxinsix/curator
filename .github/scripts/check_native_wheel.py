@@ -17,8 +17,13 @@ from curator.native import neighbor_pairs
 for package in ("curator.core", "curator.backends.jax", "curator_mcp"):
     importlib.import_module(package)
 assert not {"torch", "jax", "lightning", "mcp"}.intersection(sys.modules)
-for resource in ("configs/train.yaml", "configs/evaluate.yaml", "native/mtp_math.h",
-                 "native/mtp_cuda.cu", "native/mtp.cpp", "_revision.txt"):
+for resource in (
+    "configs/train.yaml", "configs/evaluate.yaml", "_revision.txt",
+    "simulate/engines/lammps/templates/default.in",
+    "native/dual.h", "native/mtp/mtp_math.h", "native/mtp/mtp_cuda.cu", "native/mtp/mtp.cpp",
+    "native/nep/nep_math.h", "native/nep/nep_cuda.cu", "native/nep/nep.cpp",
+    "native/nep/e3nn_LICENSE.txt",
+):
     assert files("curator").joinpath(resource).is_file(), resource
 
 native_module = importlib.import_module("curator.native._neighbors")
