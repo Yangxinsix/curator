@@ -17,7 +17,7 @@ from .. import checkpoint, models
 from ..data import capacities, datasets, plan, read_frames
 from ..models import finetune
 from ..tasks import objectives, torchmetrics
-from ..tasks.metrics import evaluator, measure_batches
+from ..tasks.metrics import evaluator, measure_batches, reported_loss
 from . import callbacks, loggers, optim, pipeline
 from .updates import make_update
 
@@ -56,7 +56,7 @@ def _validate(predict, ema, streams, targets, weights, step, metric_specs):
     else:
         if not any(w and np.any(totals[k + "_count"]) for k, w in active.items()):
             raise ValueError("Validation requires labeled data")
-        result = dict(domains=results, total_loss=float(objectives.reduce_loss(totals, active)),
+        result = dict(domains=results, total_loss=reported_loss(totals, active),
                       num_structures=sum(d["num_structures"] for d in results.values()))
     if "total_loss" not in result or not math.isfinite(result["total_loss"]):
         raise ValueError("Validation requires a finite loss on labeled data")
@@ -172,13 +172,16 @@ def _train(cfg, devices):
                 params, ema, state, loss, parts, used = update(
                     params, ema, state, batches, rate, progress["step"]
                 )
-                if not bool(used):
+                # Queue all small transfers together before inspecting the step.
+                # Skip and non-finite checks must precede the next update.
+                used, loss, parts = jax.device_get((used, loss, parts))
+                if not used:
                     continue
-                if not math.isfinite(float(loss)):
+                if not math.isfinite(loss):
                     raise FloatingPointError("Non-finite JAX training loss")
                 for batch in batches:
                     _count_usage(progress["bucket_usage"], batch)
-                _accumulate(totals, jax.device_get(parts))
+                _accumulate(totals, parts)
                 progress["step"] += 1
                 if logger and progress["step"] % interval == 0:
                     values = dict(epoch=progress["epoch"], train_total_loss_step=float(loss))
@@ -198,7 +201,7 @@ def _train(cfg, devices):
             control, decision = decide(policy, control, event)
             progress.update(asdict(control))
             row = dict(epoch=progress["epoch"], step=progress["step"], lr=rate, complete=complete,
-                       train_total_loss=float(objectives.reduce_loss(totals, weights)),
+                       train_total_loss=reported_loss(totals, weights),
                        val_total_loss=metrics["total_loss"],
                        **{k: int(np.sum(v)) for k, v in totals.items() if k.endswith("_count")})
             scalars.update(epoch=row["epoch"], train_total_loss=row["train_total_loss"])

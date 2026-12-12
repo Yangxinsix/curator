@@ -34,8 +34,8 @@ def evaluator(model, calibration, targets=None):
     return predict
 
 
-@partial(jax.jit, static_argnums=(0, 3))
-def _evaluate(predict, params, batch, targets):
+@partial(jax.jit, static_argnums=(0, 3, 4))
+def _evaluate(predict, params, batch, targets, host_labels=()):
     """Use the same graph, label and finite-component masks as the objective."""
     estimates, parts = predict(params, batch)
     if not isinstance(estimates, Mapping):
@@ -44,8 +44,39 @@ def _evaluate(predict, params, batch, targets):
     for target in targets:
         truth = objectives.reference(batch, target)
         mask = objectives.valid_mask(batch, target, truth=truth)
-        observed[target.name] = estimates[target.prediction], truth, mask
+        device_truth = None if target.name in host_labels else truth
+        observed[target.name] = estimates[target.prediction], device_truth, mask
     return observed, parts
+
+
+def _host_labels(batch, targets):
+    """Reuse unmodified host observations. Generated or cast labels stay in the JIT output."""
+    labels = batch.get("targets", {})
+    host = {}
+    for target in targets:
+        if target.is_penalty or target.prediction == "energy_hessian_sampled":
+            continue
+        value = labels.get(target.label)
+        if isinstance(value, np.ndarray) and value.dtype == jax.dtypes.canonicalize_dtype(value.dtype):
+            host[target.name] = value
+    return host
+
+
+def reported_loss(totals, weights):
+    """Reduce scalar totals in model precision without sending them back to JAX."""
+    dtype = np.float64 if jax.config.x64_enabled else np.float32
+    # Keep XLA's reduction order for species vectors and its handling of
+    # subnormals if either factor of a weighted mean can underflow.
+    limit = float(np.sqrt(np.finfo(dtype).tiny))
+    for key, weight in weights.items():
+        count, total = totals[key + "_count"], totals[key + "_sum"]
+        if np.ndim(count) or 0 < total < limit * max(count, 1) or 0 < weight < limit:
+            return float(objectives.reduce_loss(totals, weights))
+    parts = {key: dtype(value) for key, value in totals.items()}
+    result = sum(objectives.loss_terms(parts, weights, np).values(), dtype(0))
+    if result.dtype != dtype:  # NumPy 1.x may promote float32 scalars.
+        return float(objectives.reduce_loss(totals, weights))
+    return float(result)
 
 
 @dataclass
@@ -79,21 +110,35 @@ class _Score:
     norms: _Errors = field(default_factory=_Errors)
     elements: dict = field(default_factory=dict)
 
-    def update(self, residual, valid, n_atoms, numbers=None, *, per_atom=False):
-        self.rows += int(_row_mask(valid).sum())
+    def update(self, residual, valid, n_atoms, numbers=None, *, per_atom=False, per_species=False):
+        rows = _row_mask(valid)
+        self.rows += int(rows.sum())
         self.components.update(residual[valid])
         if per_atom:
             # Normalize each extensive component by its own graph size before
             # masking, without treating missing Voigt components as zeros.
             size = n_atoms.reshape((-1,) + (1,) * (residual.ndim - 1))
             self.per_atom.update((residual / np.maximum(size, 1))[valid])
-        if self.prop in ("forces", "residual_forces"):
-            self.norms.update(np.linalg.norm(residual[valid.all(axis=1)], axis=1))
-        if numbers is not None:
-            for z in np.unique(numbers[_row_mask(valid)]):
+        forces = self.prop in ("forces", "residual_forces")
+        if numbers is None or not (forces or per_species):
+            return
+        if forces:
+            complete = valid.all(axis=1)
+            norms = np.linalg.norm(residual[complete], axis=1)
+            self.norms.update(norms)
+            elements = numbers[complete]
+        # Include partially labelled atoms in component scores, but only
+        # complete vectors in the force norms (also reported by default).
+        for z in np.unique(numbers[rows]):
+            if z not in self.elements:
+                self.elements[int(z)] = _Score(self.prop)
+            score = self.elements[z]
+            if forces:
+                score.norms.update(norms[elements == z])
+            if per_species:
                 keep = numbers == z
-                score = self.elements.setdefault(int(z), _Score(self.prop))
-                score.update(residual[keep], valid[keep], n_atoms)
+                score.rows += int(rows[keep].sum())
+                score.components.update(residual[keep][valid[keep]])
 
     def metrics(self, per_species=False):
         result = {"count": self.rows, **self.components.metrics()}
@@ -148,6 +193,7 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
     scores = {t.name: _Score(t.prediction) for t in targets}
     per_atom = {t.name for t in targets if t.prediction == "energy" or t.per_atom_metrics
                 or (t.per_atom and t.prediction in ("stress", "virial"))}
+    species = {t.name for t in targets if t.per_species_metrics or t.reduction == "per_species"}
     extra = {
         key: {name: metric.clone() for name, metric in group.items()}
         for key, group in (torchmetrics or {}).items() if key in selected
@@ -155,7 +201,8 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
     totals, records = {}, []
     count = 0
     for batch in batches:
-        observations, parts = jax.device_get(_evaluate(predict, params, batch, targets))
+        host = _host_labels(batch, targets)
+        observations, parts = jax.device_get(_evaluate(predict, params, batch, targets, tuple(host)))
         for key, value in parts.items():
             # Species-balanced objectives have one sum and count per element.
             value = value.astype(np.float64 if key.endswith("_sum") else np.int64)
@@ -172,15 +219,16 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
                 record[key] = np.asarray(batch[key])[graphs]
         for target in targets:
             key, prop = target.name, target.prediction
+            pred, true, mask = observations[key]
             pred, true, mask = (
-                _unpad(prop, array, graphs, nodes, image) for array in observations[key]
+                _unpad(prop, array, graphs, nodes, image) for array in (pred, host.get(key, true), mask)
             )
             if key in extra and mask.any():
                 cpu_metrics.update(extra[key], key, pred[mask], true[mask])
             residual = np.subtract(pred, true, dtype=np.float64, where=mask, out=np.zeros(pred.shape))
             scores[key].update(
                 residual, mask, n_atoms, numbers if prop in _NODE else None,
-                per_atom=key in per_atom,
+                per_atom=key in per_atom, per_species=key in species,
             )
             if save_to is not None:
                 record[key + "_pred"] = pred
@@ -202,7 +250,7 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
     for target in targets:
         key = target.name
         score = scores[key]
-        per_species = target.per_species_metrics or target.reduction == "per_species"
+        per_species = key in species
         if physical_totals is not None:
             physical_totals[key] = score.components.totals()
             if key in per_atom:
@@ -215,7 +263,7 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
             if key in extra:
                 result[key]["torchmetrics"] = cpu_metrics.compute(extra[key], key)
     if any(weight and np.any(totals[key + "_count"]) for key, weight in selected.items()):
-        result["total_loss"] = float(objectives.reduce_loss(totals, selected))
+        result["total_loss"] = reported_loss(totals, selected)
     return result, totals
 
 
