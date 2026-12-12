@@ -117,3 +117,58 @@ def test_zero_volume_without_valid_stress_does_not_block_physical_metrics(mask):
     summary = EpochSummary([out], "val")
     out.calculate_metrics({p.stress: torch.zeros(2, 6)}, batch, "val", physical=summary.physical)
     assert summary.physical_totals()[p.stress] == (6., 6., 6)
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_sampled_hessian_validation_reuses_student_rows_in_physical_units(online):
+    from curator.data import collate_atoms_data
+    from curator.layer import EnergyHessianOutput, GlobalRescaleShift
+    from curator.layer._energy_hessian import EnergyHessianSample
+    from curator.model.lit_module import LitNNP
+    from curator.train.model_output import DistillOutput
+
+    # The first graph samples four of six allowed Cartesian rows. The
+    # second is missing its offline teacher, and the last has just three rows.
+    def label(n):
+        return 4. * torch.eye(n * 3).reshape(n, 3, n, 3)
+
+    key = "teacher_energy_hessian"
+    batch = collate_atoms_data([
+        {p.n_atoms: torch.tensor([3]), key: label(3)},
+        {p.n_atoms: torch.tensor([2])},
+        {p.n_atoms: torch.tensor([1]), key: label(1)},
+    ])
+    batch["keep"] = torch.tensor([True, False, True, True, True, True])
+    x = torch.arange(18.).reshape(6, 3).requires_grad_()
+    student = EnergyHessianOutput(
+        num_samples=4, mask_key="keep", vectorize=False,
+        model_outputs=[p.energy_hessian_sampled, p.energy_hessian_sample_indices],
+    ).eval()
+    pred = student({p.positions: x, p.forces: -6. * x, p.n_atoms: batch[p.n_atoms], "keep": batch["keep"]})
+    out = DistillOutput(
+        "sampled", "in_memory" if online else None,
+        student_property=p.energy_hessian_sampled, teacher_property=key, teacher_output_property=p.energy_hessian,
+        sample_index_key=p.energy_hessian_sample_indices, sample_fn=EnergyHessianSample(mask_key="keep"),
+        metrics={"mae": MeanAbsoluteError()}, only_train=False,
+    )
+    task = LitNNP(nn.Linear(1, 1), [out], torch.optim.Adam).eval()
+    if online:
+        class Teacher(nn.Module):
+            def forward(self, data):
+                return {p.energy_hessian: label(6)}
+        out._teacher_state["model"] = Teacher()
+        task.rescale_layers = []
+    else:
+        scale = GlobalRescaleShift([p.HeadConfig(key=p.energy, scale_by=2.)])
+        scale.energy_derivatives = [p.energy_hessian_sampled]
+        task.rescale_layers = [scale]
+        out.bind_rescale_layers(task.rescale_layers)
+    rng = torch.get_rng_state()
+    losses, counts, metrics = task._step(pred, batch, "val", None)
+    assert torch.equal(torch.get_rng_state(), rng)
+    count = 57 if online else 33
+    rows = 11 if online else 7
+    assert counts["val_sampled_loss"] == count
+    assert losses["val_sampled_loss"].item() == pytest.approx(rows * (4 if online else 1) / count)
+    assert metrics["val_sampled_mae"].item() == pytest.approx(2 * rows / count)
+    assert task._summary("val", None).physical_totals()["sampled"] == (2 * rows, 4 * rows, count)

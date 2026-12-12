@@ -456,6 +456,17 @@ class DistillOutput(ModelOutput):
 
         target[self.target_property] = teacher_value
         if not apply_sampling:
+            # The sampled Hessian head only emits the selected physical rows.
+            # Gather the matching teacher entries without drawing new indices
+            # or applying the student's loss normalization.
+            if (self.student_property == properties.energy_hessian_sampled
+                    and torch.is_tensor(teacher_value) and teacher_value.ndim == 4):
+                indices = self.sampler.resolve_sample_indices(pred, self.student_property, peer=target)
+                if indices is None:
+                    raise ValueError("Sampled Hessian metrics require the student's row indices.")
+                target[self.target_property], _ = self.sampler.sample(
+                    target, self.target_property, indices=indices,
+                )
             return pred, target
         return self.sampler.resolve_inputs(
             pred,
