@@ -1,31 +1,96 @@
 # Training PaiNN with JAX
 
-Install the optional backend from the checkout root with `python -m pip install '.[jax]'`. The distribution retains its Torch dependencies. JAX training uses the native NumPy neighbor builder, JAX autodiff and Optax. It runs on CPU by default and supports a single energy head, one domain and one device.
+Use `training_backend: jax` in the input YAML or `training_backend=jax` on the
+training command line. Torch remains the default. The JAX backend trains
+single-domain PaiNN on energies and conservative forces using JAX autodiff
+and Optax. It supports one device and one energy head. CURATOR retains its
+Torch dependency, and JAX training runs independently of Lightning.
 
-## Reproduce a short run
+## First run on CPU
 
-From the checkout root, run the following commands in the same shell. The example selects 16 structures for training and four for validation. It stops in the second epoch and then resumes to a total of 20 optimizer updates.
+Start at the checkout root in your Python environment. The JAX extra is
+installed separately from `.[all]`.
 
 ```bash
+python -m pip install -e '.[jax]'
+export CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu
 cd example/train
-export JAX_PLATFORMS=cpu
-run="$PWD/../../runs/jax-painn"
-curator-train cfg=config.yaml training_backend=jax "run_path=$run" \
-    trainer.max_epochs=3 trainer.max_steps=10 \
-    'jax.buckets=[{graphs:3,atoms:64,edges:2560}]'
-curator-train cfg=config.yaml training_backend=jax "run_path=$run" \
-    trainer.max_epochs=3 trainer.max_steps=20 "jax.resume=$run" \
-    'jax.buckets=[{graphs:3,atoms:64,edges:2560}]'
+curator-train cfg=jax.yaml
+run=../../runs/jax-painn
+cat "$run/train.log"
 ```
 
-To compare backends on identical data, pass the same `data.split_file=/absolute/path/split.json` to both. The JSON fields `train`, `validation` and `test` hold disjoint zero-based frame IDs. Torch and JAX can draw different permutations from a shared seed. JAX shuffles the training IDs using the seed and epoch. To compare graphs near a cutoff or a neighbor tie, use the same coordinate precision in the two builders. JAX builds the graph with the original ASE coordinates before casting the batch to the model dtype. Checkpoints record the seed, split, epoch and next batch index.
+The [example YAML](../example/train/jax.yaml) selects [16 training and four
+validation structures](../benchmarks/lifepo4_split.json) from LiFePO₄. The
+last log entry should show `"step": 8` and `"complete": true`. Check
+`manifest.json` for `"backend": "jax"`, the actual device and the batch
+shapes. Run the remaining commands from `example/train`. Relative paths use
+your working directory. Give each fresh run a new directory to avoid
+replacing logs and checkpoints.
 
-The supplied run directory selects the best completed validation epoch for inference. Use an explicit `checkpoints/last.npz` to evaluate the latest step. This example evaluates the entire input trajectory, which includes training frames. For held-out metrics supply a separate test trajectory.
+## Choose a configuration
+
+| Goal | Input YAML | Settings to change |
+|---|---|---|
+| Reproduce the included example | [jax.yaml](../example/train/jax.yaml) | Leave the fixed frame IDs and bucket in place. |
+| Train on another trajectory | [jax_custom.yaml](../example/train/jax_custom.yaml) | Supply `data.datapath` and a fresh `run_path`. The template selects a random 90/10 split and infers one bucket. |
+| Compare with Torch | Either backend with the same `data.split_file` | Share the actual IDs. Torch and JAX can draw different permutations from the same seed. |
+
+For example, replace the input path below with an ASE trajectory containing
+energy and force labels.
 
 ```bash
-curator-evaluate --training-backend jax --model "$run" \
-    --data ../LiFePO4.traj --batch-size 2 --save-data --out "$run/evaluate"
+curator-train cfg=jax_custom.yaml data.datapath=/absolute/path/to/train.traj \
+    run_path=../../runs/my-painn trainer.max_epochs=100
 ```
+
+Both splits need usable labels. For small datasets use integer counts, for
+example `data.num_train=16 data.num_val=4`. A non-null `data.split_file`
+overrides the counts. Its `train`, `validation` and optional `test` lists
+must contain disjoint zero-based frame IDs. If adapting the LiFePO₄ example
+directly, reset both `data.split_file=null` and `'jax.buckets=[]'` for the
+new trajectory.
+
+## Resume a run
+
+This example uses a separate output directory. It trains to step 10 and
+then resumes to **20 total optimizer updates**. Each epoch has eight
+updates. Raise the epoch limit above the example default of one for both
+commands.
+
+```bash
+resume_run=../../runs/jax-resume
+curator-train cfg=jax.yaml "run_path=$resume_run" \
+    trainer.max_epochs=3 trainer.max_steps=10
+curator-train cfg=jax.yaml "run_path=$resume_run" "jax.resume=$resume_run" \
+    trainer.max_epochs=3 trainer.max_steps=20
+tail -1 "$resume_run/train.log"
+```
+
+A directory supplied to `jax.resume` selects `checkpoints/last.npz`. Use
+your original input YAML and CLI overrides, keeping the split, seed,
+model, dtype, optimizer, loss weights and batch settings fixed. Set
+`trainer.max_steps=-1` to use only the epoch limit. Keep `best.npz` next
+to `last.npz` to retain the best previous validation checkpoint.
+
+## Evaluate
+
+Use `--training-backend jax` for evaluation. A run directory selects
+`checkpoints/best.npz`. To evaluate the latest state, pass the full path
+to `checkpoints/last.npz`. Both use exponential moving average (EMA)
+weights. Use a separate output folder to protect training metrics.
+
+```bash
+run=../../runs/jax-painn
+curator-evaluate --training-backend jax --device cpu --model "$run" \
+    --data ../LiFePO4.traj --batch-size 2 --save-data --out "$run/eval-all"
+```
+
+Evaluation reads every frame of its input. The command above includes
+training frames. For held-out metrics, pass a separate test trajectory or
+follow the [four-frame validation example](source/tutorials/jax.rst#evaluate-saved-weights).
+That tutorial also shows how to match the training bucket to avoid small
+floating-point differences from a change in padded shape.
 
 ## Data and objectives
 
@@ -42,7 +107,7 @@ By default the per-atom energy shift and force RMS are computed on training labe
 - `checkpoints/last.npz` stores raw and EMA weights, optimizer moments, plateau and early-stop state, and partial epoch totals. Resume with the same data, split, model, optimization and batching settings. Increase the epoch or step limit. Keep `best.npz` alongside it to carry forward the previous best model. A mid-epoch step limit saves progress without advancing validation callbacks.
 - Evaluation writes `metrics.json` and `evaluation.json`. With `--save-data`, `results.npz` keeps predictions in input order. `energy_mask` indexes graphs and `forces_mask` indexes atoms. Use `forces_component_mask` when individual Cartesian labels are missing. Force norm metrics use complete vectors only. Interpret zero-filled targets only where their masks are true.
 
-Use `training_backend=torch` for deployment, adapters, distillation, distributed training, stress prediction, or other representations. JAX checkpoints have their own format. For controlled comparisons, `PaiNN.from_torch` and `Calibration.from_torch` accept matching state dictionaries from the single-head Curator model with version-1 global calibration. The scalar linear weights already have input-by-output layout. No Torch checkpoint is loaded automatically.
+Use `training_backend=torch` with a Torch model for deployment, adapters, distillation, distributed training, stress prediction, or other representations. JAX checkpoints have their own format. For controlled comparisons, `PaiNN.from_torch` and `Calibration.from_torch` accept matching state dictionaries from the single-head Curator model with version-1 global calibration. The scalar linear weights already have input-by-output layout. No Torch checkpoint is loaded automatically.
 
 Run `python -m pytest -q test/test_jax_painn.py test/test_jax_training.py` from the checkout root to check FP32/FP64 forces, parameter gradients, AdamW updates, masking, independent evaluation and restart equivalence.
 

@@ -87,8 +87,22 @@ The current development branch requires Python 3.10 or newer.
 
 For the source checkout, see [training, data and deployment checks](docs/integration.md)
 for shared frame IDs, checkpoint compatibility and reproducible comparisons.
-Use `python -m pip install -e '.[jax]'` for JAX PaiNN, `.[selection]` for DIRECT
-and `.[mcp]` for the MCP server.
+Use `.[selection]` for DIRECT and `.[mcp]` for the MCP server.
+
+### Optional JAX training
+
+For single-device PaiNN energy and force training, install the JAX extra
+and run [the CPU example](example/train/jax.yaml) from a source checkout.
+
+```bash
+python -m pip install -e '.[jax]'
+(cd example/train && JAX_PLATFORMS=cpu curator-train cfg=jax.yaml)
+```
+
+The eight-step example writes NPZ checkpoints to `runs/jax-painn/checkpoints/`.
+See [the JAX guide](docs/jax.md) for evaluation, resume and
+[a template for your own data](example/train/jax_custom.yaml).
+The quick start below uses the default Torch backend.
 
 ## Quick start
 
@@ -207,6 +221,7 @@ curator/configs/
 
 - [Documentation](https://curator-gnn.readthedocs.io/en/latest/)
 - [Training tutorial](https://curator-gnn.readthedocs.io/en/latest/tutorials/training.html)
+- [Training PaiNN with JAX](docs/jax.md)
 - [Fine-tuning and knowledge distillation](https://curator-gnn.readthedocs.io/en/latest/tutorials/fine_tuning_and_distillation.html)
 - [LAMMPS interface guide](interface/README.md)
 - [LAMMPS ML-IAP documentation](docs/source/interface/lammps_mliap.rst)

@@ -6,7 +6,7 @@ This guide explains how to install **CURATOR** and its optional acceleration too
 Requirements
 ------------
 
-- `Python <https://www.python.org/>`_ >= 3.8  
+- `Python <https://www.python.org/>`_ >= 3.10
 - `PyTorch <https://pytorch.org/get-started/locally/>`_ >= 1.9  
 
 Install via pip
@@ -47,6 +47,20 @@ To include all acceleration tools:
 .. code-block:: bash
 
     pip install .[all]
+
+Optional JAX backend
+--------------------
+
+For single-device PaiNN training, install the JAX and Optax extra explicitly
+from a checkout that includes ``example/train/jax.yaml``. The ``all`` extra
+does not include JAX.
+
+.. code-block:: bash
+
+    python -m pip install -e '.[jax]'
+
+See :doc:`tutorials/jax` for the CPU example, custom trajectories,
+checkpoint recovery and evaluation.
 
 Installing PyTorch with CUDA
 ----------------------------

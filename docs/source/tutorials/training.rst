@@ -68,7 +68,7 @@ Pass the file to the training command.
 
 The files in ``curator/configs/`` document the available options. Training
 writes the effective configuration to ``config.yaml`` in the run directory.
-You can reuse it or edit it for another run.
+Keep the original input YAML and overrides to reproduce a run.
 
 The defaults list also controls outputs, losses, metrics and logging.
 This example selects energy and force outputs and the Weights & Biases
