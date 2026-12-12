@@ -40,9 +40,9 @@ def test_replay_wrap_and_skin(tmp_path):
     graph = runtime.prepare(frames, rep)
     assert graph.skin == pytest.approx(.2)
     assert graph.rows.tolist() == [0, 1, 2]
-    assert graph.geometry(0)[0, 0] == pytest.approx(1.05)
-    assert graph.geometry(1)[0, 0] == pytest.approx(.95)
-    torch.testing.assert_close(graph.geometry(0), graph.geometry(2))
+    assert graph.geometry(0).diff[0, 0] == pytest.approx(1.05)
+    assert graph.geometry(1).diff[0, 0] == pytest.approx(.95)
+    torch.testing.assert_close(graph.geometry(0).diff, graph.geometry(2).diff)
     with pytest.raises(ValueError, match="skin"):
         runtime.prepare(frames, rep, .05)
     frames[1].cell *= 1.01
@@ -61,23 +61,25 @@ def test_reference_replay_matches_calibrated_export(kind):
     rep = model.representation
     graph = runtime.prepare(_frames(), rep)
     scale, shifts = runtime.energy_transform(model)
-    diff = graph.geometry(1)
-    raw = runtime.bind_reference(rep, graph)(diff)
+    frame = graph.geometry(1)
+    raw = runtime.bind_reference(rep, graph)(frame)
     energy, force, virial, pressure = runtime.outputs(
-        raw, diff, scale, shifts[graph.types], "pressure", graph.volume,
+        raw, frame, scale, shifts[graph.types], "pressure", graph.volume,
     )
     expected = model({
-        p.Z: torch.tensor([8, 1]), p.edge_idx: graph.edge, p.edge_diff: diff,
+        p.Z: torch.tensor([8, 1]), p.edge_idx: graph.edge, p.edge_diff: frame.diff,
         p.n_atoms: torch.tensor([2]),
     })
-    torch.testing.assert_close(energy, expected[p.energy].squeeze())
-    torch.testing.assert_close(force, expected[p.forces])
-    torch.testing.assert_close(virial.flatten()[[0, 4, 8, 5, 2, 1]], expected[p.virial].squeeze())
+    assert energy.dtype == force.dtype == virial.dtype == torch.float64
+    torch.testing.assert_close(energy.float(), expected[p.energy].squeeze())
+    torch.testing.assert_close(force.float(), expected[p.forces])
+    torch.testing.assert_close(virial.float().flatten()[[0, 4, 8, 5, 2, 1]], expected[p.virial].squeeze())
     assert pressure == pytest.approx(expected[p.virial][0, :3].mean().item() / graph.volume / units.bar)
 
 
 @pytest.mark.parametrize("kind", [MTP, NEP])
-def test_cli_reuses_native_arguments_and_times_all_modes(monkeypatch, tmp_path, kind):
+@pytest.mark.parametrize("count", [1, 2])
+def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kind, count):
     path = tmp_path / "model.pth"
     trajectory = tmp_path / "atoms.traj"
     output = tmp_path / "times.json"
@@ -107,14 +109,25 @@ def test_cli_reuses_native_arguments_and_times_all_modes(monkeypatch, tmp_path, 
     reference = runtime.bind_reference(model.representation, runtime.prepare(_frames(), model.representation))
     calls = []
 
-    def evaluate(ptr, centers, neighbors, diff, types, *args):
-        assert args[-2:] == ((), True)
-        assert types.tolist() == [1, 0]
-        assert len(args) == (14 if kind is MTP else 11)
+    def evaluate_edges(*args):
+        if kind is MTP:
+            assert len(args) == 19 and args[-2:] == ((), True)
+            ptr, centers, neighbors, diff, types = args[:5]
+            assert ptr.tolist() == [0, 1, 2]
+            assert ptr.dtype == centers.dtype == neighbors.dtype == torch.int64
+        else:
+            assert len(args) == 23 and args[-1] is True
+            ptr, rows, centers, neighbors, diff, types = args[:6]
+            assert ptr.tolist() == [0, 1] and rows.tolist() == [0, 1]
+            assert ptr.dtype == rows.dtype == centers.dtype == neighbors.dtype == torch.int32
+            assert args[12].shape == (1,)
+        assert types.tolist() == [1, 0] and types.dtype == torch.int64
+        assert diff.dtype == torch.float32
         calls.append((ptr.data_ptr(), centers.data_ptr(), neighbors.data_ptr()))
-        return reference(diff)
+        energy, grad = reference(runtime.Frame(ptr, centers, neighbors, diff))
+        return [energy, grad] if kind is MTP else [energy, grad, None, None, None, None]
 
-    kernel = SimpleNamespace(evaluate=evaluate)
+    kernel = SimpleNamespace(evaluate_edges=evaluate_edges)
     if kind is MTP:
         backend = runtime.mtp_backend._NATIVE_BACKEND
         monkeypatch.setattr(backend, "_load_extension", lambda: kernel)
@@ -123,9 +136,11 @@ def test_cli_reuses_native_arguments_and_times_all_modes(monkeypatch, tmp_path, 
         monkeypatch.setattr(runtime.nep_backend, "_support_reason", lambda *_: "")
         monkeypatch.setattr(runtime.nep_backend, "_compile_extension", lambda: kernel)
     monkeypatch.setattr(sys, "argv", ["runtime", str(path), str(trajectory), "--steps", "3",
-                                    "--warmup", "1", "--frames", "2", "--output", str(output)])
+                                    "--warmup", "1", "--frames", str(count), "--output", str(output)])
     runtime.main()
-    assert len(calls) == 2 + 3 * (1 + 3) and len(set(calls)) == 1
+    assert len(calls) == count + 3 * (1 + 3)
+    if count == 1:
+        assert len(set(calls)) == 1  # no skin or compaction
     report = json.loads(output.read_text())
     assert not any(report["max_abs_difference"].values())
     for result in report["results"].values():
@@ -152,3 +167,39 @@ def test_guard_respects_idle_device_and_memory_headroom(monkeypatch):
     monkeypatch.setenv("CURATOR_GPU_FRACTION", ".6")
     with pytest.raises(ValueError, match="0.55"):
         runtime.guard()
+
+
+@pytest.mark.parametrize("kind", [MTP, NEP])
+def test_exact_compaction_preserves_empty_rows_and_cutoff(kind):
+    first = Atoms("OHH", positions=[[0., 0., 0.], [3., 0., 0.], [4.25, 0., 0.]],
+                  cell=[15., 15., 15.], pbc=True)
+    second = first.copy()
+    second.positions[1, 0] -= .1
+    model = _model(kind)
+    rep = model.representation
+    graph = runtime.prepare([first, second], rep)
+    scale, shifts = runtime.energy_transform(model)
+    reference = runtime.bind_reference(rep, graph)
+    for i, rows in enumerate(([0, 0, 1, 2], [0, 1, 3, 4])):
+        frame = graph.geometry(i)
+        assert frame.rows.tolist() == rows
+        assert frame.diff.shape == (rows[-1], 3)
+        assert frame.diff.norm(dim=1).max() < rep.cutoff
+        raw = reference(frame)
+        _, force, _, _ = runtime.outputs(raw, frame, scale, shifts[graph.types], "ef", graph.volume)
+        # Independently build an exact graph directly for each frame.
+        current = runtime.prepare([(first, second)[i]], rep)
+        expected = model({p.Z: torch.tensor([8, 1, 1]), p.edge_idx: current.edge,
+                          p.edge_diff: current.base_diff.float(), p.n_atoms: torch.tensor([3])})
+        torch.testing.assert_close(force.float(), expected[p.forces])
+
+
+def test_calibrated_edge_scatter_keeps_small_terms():
+    frame = runtime.Frame(torch.tensor([0, 3, 3, 3]), torch.tensor([0, 0, 0]), torch.tensor([1, 1, 1]),
+                          torch.tensor([[1., 0., 0.]]).expand(3, -1))
+    values = torch.tensor([2. ** 24, 1., -(2. ** 24)])
+    raw = values, values[:, None].expand(-1, 3)
+    energy, force, virial, _ = runtime.outputs(raw, frame, torch.tensor(1.5), torch.zeros(3), "virial", 1.)
+    assert energy.item() == 1.5
+    assert force[:, 0].tolist() == [1.5, -1.5, 0.]
+    assert virial[0].tolist() == [-1.5, -1.5, -1.5]

@@ -55,6 +55,14 @@ def read_frames(path, count, specorder):
 
 
 @dataclass
+class Frame:
+    rows: torch.Tensor
+    centers: torch.Tensor
+    neighbors: torch.Tensor
+    diff: torch.Tensor
+
+
+@dataclass
 class Replay:
     rows: torch.Tensor
     edge: torch.Tensor
@@ -65,13 +73,23 @@ class Replay:
     motion: torch.Tensor
     volume: float
     skin: float
+    cutoff: float
 
     def to(self, device):
         return Replay(**{k: v.to(device) if torch.is_tensor(v) else v for k, v in vars(self).items()})
 
     def geometry(self, step):
         displacement = self.motion[step % len(self.motion)]
-        return self.base_diff + (displacement[self.neighbors] - displacement[self.centers])
+        # Kokkos computes differences before rounding the vector to FP32.
+        diff = (self.base_diff + (displacement[self.neighbors] - displacement[self.centers])).float()
+        if not self.skin:
+            return Frame(self.rows, self.centers, self.neighbors, diff)
+        # The fixed skin list is a superset. Compact the exact rows on every
+        # force call, preserving empty centers and the original neighbor order.
+        active = diff.square().sum(1).sqrt() < self.cutoff
+        prefix = torch.cat((self.rows[:1], active.cumsum(0, dtype=self.rows.dtype)))
+        keep = active.nonzero(as_tuple=True)[0]
+        return Frame(prefix[self.rows], self.centers[keep], self.neighbors[keep], diff[keep])
 
 
 def prepare(frames, rep, skin=None):
@@ -102,44 +120,53 @@ def prepare(frames, rep, skin=None):
         raise ValueError("replay requires finite coordinates")
 
     pos = initial.get_positions(wrap=True)
-    cutoff = max(rep.cutoff, getattr(rep, "angular_cutoff", 0.))
+    cutoff = float(np.float32(max(rep.cutoff, getattr(rep, "angular_cutoff", 0.))))
     edge, shifts = native_edges(pos, cell, pbc, cutoff + skin, num_threads=1)
     rows, centers, neighbors, order = build_csr(torch.from_numpy(edge), n, n)
     if order is not None:
         raise RuntimeError("native_edges must return center-sorted rows")
+    if not isinstance(rep, MTP):
+        if max(n, len(edge)) > torch.iinfo(torch.int32).max:
+            raise ValueError("NEP explicit rows require int32 indices")
+        rows, centers, neighbors = rows.int(), centers.int(), neighbors.int()
     base = pos[edge[:, 1]] - pos[edge[:, 0]] + shifts @ cell
     return Replay(rows, torch.from_numpy(edge), centers, neighbors, types,
-                  torch.from_numpy(base).float(), torch.from_numpy(motion).float(),
-                  abs(float(np.linalg.det(cell))), skin)
+                  torch.from_numpy(base), torch.from_numpy(motion),
+                  abs(float(np.linalg.det(cell))), skin, cutoff)
 
 
 def bind_native(rep, graph):
     """Bind contiguous data and scalar settings before the measured loop."""
-    data = {p.edge_idx: graph.edge, p.edge_diff: graph.base_diff, p.atomic_types: graph.types}
+    data = {p.edge_idx: graph.edge, p.edge_diff: graph.base_diff.float(), p.atomic_types: graph.types}
     n = len(graph.types)
     if isinstance(rep, MTP):
         backend = mtp_backend._NATIVE_BACKEND
         reason = backend.support_reason(rep, data, n)
         if reason:
             raise ValueError(reason)
-        kernel = backend._load_extension().evaluate
+        kernel = backend._load_extension().evaluate_edges
         basis = rep.embeddings["radial"].basis
         args = (basis.bessel_weights.contiguous(), rep.linear_coefficients.contiguous(),
                 rep.atomic_bias.contiguous(), *backend._packed(rep), n, rep.cutoff,
                 basis.prefactor, rep.cutoff_power, rep.avg_num_neighbors.item(), rep.n_max,
-                rep.cutoff_fn_name == "cosine")
+                rep.cutoff_fn_name == "cosine", (), True)
+
+        def run(frame):
+            return kernel(frame.rows, frame.centers, frame.neighbors, frame.diff, graph.types, *args)
     else:
         reason = nep_backend._support_reason(rep, data)
         if reason:
             raise ValueError(reason)
-        kernel = nep_backend._compile_extension().evaluate
+        kernel = nep_backend._compile_extension().evaluate_edges
+        rows = torch.arange(n, device=graph.types.device, dtype=torch.int32)
         weights = [v.contiguous() for v in nep_backend._weights(rep)]
-        args = (weights, n, rep.cutoff, rep.angular_cutoff, rep.avg_num_neighbors.item(),
-                rep.l_max, rep.include_q_222, rep.include_q_1111, rep.typewise_network)
+        weights[6] = weights[6].reshape(1)  # CDESC atomic bias
+        args = (*weights, n, rep.cutoff, rep.angular_cutoff, rep.avg_num_neighbors.item(),
+                rep.l_max, rep.include_q_222, rep.include_q_1111, rep.typewise_network, True)
 
-    def run(diff):
-        return kernel(graph.rows, graph.centers, graph.neighbors, diff, graph.types,
-                      *args, (), True)[:3]
+        def run(frame):
+            return kernel(frame.rows[:-1], rows, frame.centers, frame.neighbors,
+                          frame.diff, graph.types, *args)[:2]
 
     return run
 
@@ -153,26 +180,29 @@ def bind_reference(rep, graph):
         evaluate = rep._reference_atomic_outputs
         args = (*nep_backend._weights(rep), rep.avg_num_neighbors)
 
-    def run(diff):
+    def run(frame):
+        edge = graph.edge if not graph.skin else torch.stack((frame.centers, frame.neighbors), 1).long()
         with torch.enable_grad():
-            x = diff.detach().requires_grad_()
-            energy, _ = evaluate(graph.edge, x, graph.types, len(graph.types), *args)
+            x = frame.diff.detach().requires_grad_()
+            energy, _ = evaluate(edge, x, graph.types, len(graph.types), *args)
             grad, = torch.autograd.grad(energy.sum(), x)
-        force = diff.new_zeros(len(graph.types), 3)
-        force.index_add_(0, graph.centers, grad)
-        force.index_add_(0, graph.neighbors, -grad)
-        return energy.detach(), grad, force
+        return energy.detach(), grad
 
     return run
 
 
-def outputs(raw, diff, scale, shifts, mode, volume):
-    atomic, grad, force = raw
-    energy = (scale * atomic + shifts).sum()
-    force = scale * force
+def outputs(raw, frame, scale, shifts, mode, volume):
+    # Match pair_curator_desc_kokkos: calibrate each atom and edge in
+    # float32 before the double-precision scatter and global reductions.
+    atomic, grad = raw
+    energy = (scale * atomic + shifts).sum(dtype=torch.float64)
+    grad = (scale * grad).double()
+    force = grad.new_zeros(len(shifts), 3)
+    force.index_add_(0, frame.centers, grad)
+    force.index_add_(0, frame.neighbors, grad, alpha=-1)
     virial = pressure = None
     if mode != "ef":
-        virial = -(diff.T @ (scale * grad))
+        virial = -(frame.diff.double().T @ grad)
         if mode == "pressure":
             if volume <= 0.:
                 raise ValueError("pressure requires a positive cell volume")
@@ -188,8 +218,8 @@ def stats(samples):
 
 def measure(graph, kernel, scale, shifts, mode, warmup, steps):
     for i in range(warmup):
-        diff = graph.geometry(i)
-        outputs(kernel(diff), diff, scale, shifts, mode, graph.volume)
+        frame = graph.geometry(i)
+        outputs(kernel(frame), frame, scale, shifts, mode, graph.volume)
     stamps = [[torch.cuda.Event(enable_timing=True) for _ in range(4)] for _ in range(steps)]
     for row in stamps:
         for event in row:
@@ -205,11 +235,11 @@ def measure(graph, kernel, scale, shifts, mode, warmup, steps):
     for i, (begin, geometry, descriptor, end) in enumerate(stamps):
         t = perf_counter()
         begin.record()
-        diff = graph.geometry(i)
+        frame = graph.geometry(i)
         geometry.record()
-        raw = kernel(diff)
+        raw = kernel(frame)
         descriptor.record()
-        _, _, _, pressure = outputs(raw, diff, scale, shifts, mode, graph.volume)
+        _, _, _, pressure = outputs(raw, frame, scale, shifts, mode, graph.volume)
         del raw
         end.record()
         host.append((perf_counter() - t) * 1.e3)
@@ -255,19 +285,16 @@ def guard():
 def trial(graph, rep, scale, offsets, backend, modes, warmup, steps):
     shifts = offsets[graph.types]
     run = bind_native(rep, graph) if backend == "native" else bind_reference(rep, graph)
-    # Keep comparison data on the host. No read-back during timing except for
-    # the scalar explicitly requested by pressure mode.
-    snapshots = []
+    # Copy comparison outputs to the host outside the measured loops.
+    snapshots, summary = [], []
     for step in range(len(graph.motion)):
-        diff = graph.geometry(step)
-        values = outputs(run(diff), diff, scale, shifts, "virial", graph.volume)
+        frame = graph.geometry(step)
+        values = outputs(run(frame), frame, scale, shifts, "virial", graph.volume)
         snapshots.append(tuple(x.cpu() for x in values[:3]))
-        del values
-    summary = [
-        {"energy_eV": e.item(), "max_force_eV_per_A": f.norm(dim=1).max().item(),
-         "virial_eV": v.tolist()}
-        for e, f, v in snapshots
-    ]
+        e, f, v = snapshots[-1]
+        summary.append({"active_edges": len(frame.diff), "energy_eV": e.item(),
+                        "max_force_eV_per_A": f.norm(dim=1).max().item(), "virial_eV": v.tolist()})
+        del values, frame
     timings = {mode: measure(graph, run, scale, shifts, mode, warmup, steps) for mode in modes}
     return {"frames": summary, "timings": timings}, snapshots
 
@@ -294,7 +321,7 @@ def benchmark(args):
             graph = prepare(frames, rep, args.skin)
             if "pressure" in modes and graph.volume <= 0.:
                 raise ValueError("pressure requires a positive cell volume")
-            metadata = {"model": type(rep).__name__, "species": rep.species, "cutoff_A": rep.cutoff,
+            metadata = {"model": type(rep).__name__, "species": rep.species, "cutoff_A": graph.cutoff,
                         "atoms": len(graph.types), "edges": len(graph.centers), "skin_A": graph.skin,
                         "volume_A3": graph.volume, "specorder": args.specorder}
         results[backend], saved = trial(
@@ -310,17 +337,22 @@ def benchmark(args):
         **metadata, "revision": git_revision(), "torch": str(torch.__version__),
         "cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name(),
         "inputs": file_fingerprint([args.model, args.input]), "dtype": "float32",
+        "reduction_dtype": "float64",
         "warmup_per_mode": args.warmup, "steps_per_mode": args.steps,
         "results": results, "max_abs_difference": comparison(*snapshots) if len(snapshots) == 2 else None,
         "timing_scope": [
             "Preloaded frames and fixed directed CSR. Excludes I/O, graph construction, compilation, "
             "parameter packing, transfers, integration, communication and LAMMPS write-back.",
-            "Native calls use the Torch int64 CSR extensions with force scatter. The reference uses "
-            "the Torch descriptor, autograd and force scatter on the identical geometry.",
+            "Native uses CDESC edge-only kernels (MTP int64 CSR, NEP int32 explicit rows). "
+            "Nonzero skin includes exact compaction and synchronization for the active edge count. "
+            "Atom types are fixed and periodic images use local atom IDs.",
+            "Both paths scale FP32 atomic energies and edge gradients before FP64 reductions. "
+            "Output includes Torch force scatter and device energy sum on every step. Kokkos "
+            "only tallies energy on request and can reduce it to the host.",
             "CUDA events measure stream intervals including launch gaps, not isolated kernel execution. "
             "Host submission includes Python and instrumentation. Wall time includes final synchronization.",
-            "Output includes physical calibration. Pressure adds a blocking scalar read each step "
-            "and omits kinetic pressure.",
+            "Torch forms a full virial matrix. Pressure reads one scalar per step and omits kinetic "
+            "pressure. Kokkos reduces six components for the host when global virial is requested.",
         ],
     }
 
