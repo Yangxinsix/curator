@@ -8,6 +8,10 @@ from . import properties
 from .atoms_data import AtomsData, atoms_data_from_dict, is_atomwise_target
 
 
+_PROJECTION_FIELDS = (properties.energy_hessian_projected, properties.energy_hessian_probe_vectors)
+_HESSIAN_FIELDS = (properties.energy_hessian, *_PROJECTION_FIELDS)
+
+
 def cat_tensors(tensors: List[torch.Tensor]) -> torch.Tensor:
     if tensors[0].shape:
         return torch.cat(tensors)
@@ -31,9 +35,7 @@ def _missing_atoms_value(key: str, atoms: Dict[str, torch.Tensor]) -> torch.Tens
 
 
 def _collate_tensor_property(key: str, tensors: List[torch.Tensor]) -> torch.Tensor:
-    if key.endswith(properties.energy_hessian_projected) or key.endswith(
-        properties.energy_hessian_probe_vectors
-    ):
+    if key.endswith(_PROJECTION_FIELDS):
         num_probes = tensors[0].shape[0]
         if any(value.dim() != 3 or value.shape[0] != num_probes for value in tensors):
             raise ValueError(
@@ -122,6 +124,14 @@ def collate_atoms_data(samples: List[Any], pin_memory: bool = False) -> Dict[str
 
     atoms_list = [s.atoms for s in atoms_data]
     targets_list = [s.normalized_targets() for s in atoms_data]
+    # Flat records and SQLite readers may store these labels in the atoms
+    # mapping. Route them through the same masked collation without mutating samples.
+    for i, atoms in enumerate(atoms_list):
+        fields = [key for key in atoms if key.endswith(_HESSIAN_FIELDS)]
+        if fields:
+            atoms_list[i] = atoms.copy()
+            for key in fields:
+                targets_list[i].setdefault(key, atoms_list[i].pop(key))
     tasks = [s.task for s in atoms_data]
     weights = torch.tensor([float(s.weight) for s in atoms_data], dtype=torch.float)
     metas = [s.meta for s in atoms_data]
@@ -140,14 +150,17 @@ def collate_atoms_data(samples: List[Any], pin_memory: bool = False) -> Dict[str
         if ref is None:
             continue
 
-        is_atomwise = is_atomwise_target(key)
         values: List[torch.Tensor] = []
         mask_vals: List[bool] = []
         for i, t in enumerate(targets_list):
             val = t.get(key)
             if val is None:
-                if is_atomwise:
-                    n_atoms = int(atoms_list[i][properties.n_atoms].item())
+                n_atoms = int(atoms_list[i][properties.n_atoms].item())
+                if key.endswith(properties.energy_hessian):
+                    shape = (n_atoms, 3, n_atoms, 3)
+                elif key.endswith(_PROJECTION_FIELDS):
+                    shape = (ref.shape[0], n_atoms, 3)
+                elif is_atomwise_target(key):
                     shape = (n_atoms,) + tuple(ref.shape[1:])
                 else:
                     shape = tuple(ref.shape)
