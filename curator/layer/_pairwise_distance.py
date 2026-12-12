@@ -6,11 +6,11 @@ def get_pair_distance(data: properties.Type, force_process: bool=False) -> prope
     if properties.edge_dist not in data or force_process:
         pos = data[properties.positions]
         edge = data[properties.edge_idx]
-        if "_cell_shift" in data and properties.cell in data and properties.cell_displacements not in data:
+        if properties.cell_shift in data and properties.cell in data:
             # Integer images remain valid when the cell changes. Keep the
             # large cancelling terms in FP64 for far unwrapped positions.
             cells = data[properties.cell].reshape(-1, 3, 3).double()
-            offsets = data["_cell_shift"].double()
+            offsets = data[properties.cell_shift].double()
             if cells.shape[0] == 1:
                 shifts = offsets @ cells[0]
             else:
@@ -25,6 +25,10 @@ def get_pair_distance(data: properties.Type, force_process: bool=False) -> prope
             edge_diff = pos[edge[:, 1]] - pos[edge[:, 0]]
             if properties.cell_displacements in data:
                 edge_diff = edge_diff + data[properties.cell_displacements]
+        if "edge_mask" in data:
+            # Padded self-loops have zero physical image. Retain the finite
+            # placeholder direction supplied by micro_pad before taking norms.
+            edge_diff = torch.where(data["edge_mask"][:, None], edge_diff, data[properties.edge_diff])
         data[properties.edge_diff] = edge_diff
         data[properties.edge_dist] = torch.linalg.norm(edge_diff, dim=1)
     
