@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Install Curator into a LAMMPS stable_22Jul2025_update3 source tree."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+def _configure(text: str) -> str:
+    if "set(CURATOR_SOURCES" in text:
+        raise ValueError("Use a fresh LAMMPS tree without the legacy Curator patch.")
+    # Upstream registers all top-level .cpp and style headers in src/CURATOR.
+    # Register optional styles after Kokkos setup, before generating headers.
+    packages = "set(STANDARD_PACKAGES\n"
+    styles = "GenerateStyleHeaders(${LAMMPS_STYLE_HEADERS_DIR})"
+    for anchor, replacement in (
+        (packages, packages + "  CURATOR\n"),
+        (styles, "include(Packages/Curator)\n" + styles),
+    ):
+        if text.count(anchor) != 1:
+            raise ValueError("Unsupported LAMMPS CMake package layout.")
+        if replacement not in text:
+            text = text.replace(anchor, replacement)
+    return text
+
+
+def _apply_patch(patch: Path, target: Path) -> list[str]:
+    """Allow a pristine or already-patched tree, reject a partial patch."""
+    text = patch.read_text()
+    old = re.findall(r"^--- a/(src/[^\s]+)", text, re.MULTILINE)
+    paths = re.findall(r"^\+\+\+ b/(src/[^\s]+)", text, re.MULTILINE)
+    if not paths or old != paths or any(not (target / p).resolve().is_relative_to(target) for p in paths):
+        raise ValueError(f"Invalid source paths in {patch}")
+    cmd = ["patch", "-p1", "--force", "--fuzz=0", "--no-backup-if-mismatch", "-i", str(patch)]
+    # Check the reverse first. An insert-only hunk can still match a second time.
+    if subprocess.run([*cmd, "--dry-run", "--reverse"], cwd=target, capture_output=True).returncode:
+        forward = subprocess.run([*cmd, "--dry-run"], cwd=target, capture_output=True, text=True)
+        if forward.returncode:
+            raise ValueError(f"{patch} does not match this LAMMPS tree.\n{forward.stdout}{forward.stderr}")
+        subprocess.run(cmd, cwd=target, check=True)
+    return paths
+
+
+def install(root: Path, target: Path, symlink: bool = False) -> list[str]:
+    root, target = root.resolve(), target.resolve()
+    cmake = target / "cmake/CMakeLists.txt"
+    if not cmake.is_file() or not (target / "src/pair.h").is_file():
+        raise ValueError("Target is not a LAMMPS source tree.")
+    version = (target / "src/version.h").read_text()
+    if '#define LAMMPS_VERSION "22 Jul 2025"' not in version or '#define LAMMPS_UPDATE "Update 3"' not in version:
+        raise ValueError("Curator requires LAMMPS stable_22Jul2025_update3.")
+    if not cmake.resolve().is_relative_to(target):
+        raise ValueError("CMakeLists.txt must be inside the LAMMPS tree.")
+    configured = _configure(cmake.read_text())
+
+    manifest = json.loads((root / "interface/sources.json").read_text())
+    files = manifest["files"]
+    sources = [entry["source"] for entry in files] + manifest["patches"]
+    missing = [source for source in sources if not (root / source).is_file()]
+    if missing:
+        raise FileNotFoundError("Missing Curator sources: " + ", ".join(missing))
+    for entry in files:
+        dest = target / entry["destination"]
+        if not dest.parent.resolve().is_relative_to(target):
+            raise ValueError(f"Destination outside the LAMMPS tree: {dest}")
+
+    installed = ["cmake/CMakeLists.txt"]
+    for patch in manifest["patches"]:
+        installed.extend(_apply_patch(root / patch, target))
+    for entry in files:
+        source, dest = root / entry["source"], target / entry["destination"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() or (symlink and dest.is_file()):
+            dest.unlink()
+        if symlink:
+            dest.symlink_to(source)
+        else:
+            shutil.copy2(source, dest)
+        installed.append(entry["destination"])
+    if configured != cmake.read_text():
+        cmake.write_text(configured)
+    return installed
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("lammps_source", type=Path)
+    parser.add_argument("--curator-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("-e", "--symlink", action="store_true", help="Link Curator sources instead of copying them")
+    args = parser.parse_args()
+    installed = install(args.curator_root, args.lammps_source, args.symlink)
+    print(f"Installed {len(installed)} source and build files. Configure with -D PKG_CURATOR=on.")
