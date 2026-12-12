@@ -376,7 +376,6 @@ def _run(config: DictConfig, *, temporary: bool):
     if config.get("training_backend") == "jax":
         from ..backends.jax import runner
 
-        runner.validate_config(config)
         return runner.train(config)
     return _torch_train(config, temporary=temporary)
 
@@ -422,6 +421,8 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
         log.info("Enabled task.normalize_domain_loss=True by default for multi-domain training.")
     if getattr(datamodule, "uses_bucket_sampler", False):
         config.trainer.use_distributed_sampler = False
+        # Dynamic budgets can change the number of batches after each shuffle.
+        config.trainer.reload_dataloaders_every_n_epochs = 1
     OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
     data_dtype = _resolve_data_dtype(datamodule)
 
@@ -487,13 +488,26 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
 def _temporary_loop(config, model, datamodule):
     from hydra.utils import instantiate
     from ..train import train as train_loop
+    import torch
 
     train_loader = datamodule.train_dataloader()
     val_loader = datamodule.val_dataloader()
     test_loader = datamodule.test_dataloader()
     outputs = instantiate(config.task.outputs)
     optimizer = instantiate(config.task.optimizer)(model.parameters())
-    scheduler = instantiate(config.task.scheduler)(optimizer=optimizer)
+    scheduler = instantiate(config.task.scheduler)(optimizer=optimizer) if config.task.scheduler else None
+    best = float("inf")
+    best_path = Path(config.run_path) / "best_model.pth"
+
+    def save_best(current, epoch, losses):
+        nonlocal best
+        score = float(losses["Total_loss"])
+        if score < best:
+            torch.save({"model": current, "epoch": epoch, "val_total_loss": score,
+                        "energy_derivative_scaling_version": current.energy_derivative_scaling_version},
+                       best_path)
+            best = score
+
 
     model = train_loop(
         model=model,
@@ -506,18 +520,15 @@ def _temporary_loop(config, model, datamodule):
         device=config.device,
         num_epochs=config.trainer.max_epochs,
         log_frequency=config.trainer.log_every_n_steps,
+        on_validation_end=save_best,
     )
 
     if config.deploy_model:
-        model_path = [str(f) for f in Path(f"{config.run_path}").rglob("best_model.pth*")]
-        if not model_path:
-            log.warning("Skipping deploy because no best_model.pth checkpoint was written to <%s>.", config.run_path)
+        if best == float("inf"):
+            log.warning("Skipping deployment because validation produced no finite score.")
             return
-        if len(model_path) > 1:
-            log.warning("Multiple best models found, using the last one.")
-        model_path = model_path[-1]
         deploy(
-            model_path,
+            str(best_path),
             f"{config.run_path}/compiled_model.pt",
             uncertainty_spec=OmegaConf.select(config, "deploy.uncertainty", default=None),
         )

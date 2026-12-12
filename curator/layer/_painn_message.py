@@ -4,7 +4,7 @@ from ._ops import ScalarLinear
 from ._interaction import Interaction
 from .cutoff import CosineCutoff
 from .radial_basis import SineBasis
-from typing import Optional, Any, Union
+from typing import Optional, Any, Tuple
 from curator.data import properties
 try:
     from torch_scatter import scatter_add
@@ -44,7 +44,15 @@ class PainnMessage(Interaction):
         
         self.filter_layer = ScalarLinear(num_basis, num_features * 3, bias=True)
         
-    # def forward(self, node_scalar, node_vector, edge, edge_diff, edge_dist):
+    def geometry(
+        self, edge_dist: torch.Tensor, edge_diff: torch.Tensor,
+        edge_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        envelope = self.cutoff_fn(edge_dist)
+        if edge_mask is not None:
+            envelope = torch.where(edge_mask & (edge_dist < self.cutoff), envelope, 0.0)
+        return self.radial_basis(edge_dist), envelope.unsqueeze(-1), edge_diff / edge_dist.unsqueeze(-1)
+
     def forward(
         self, 
         node_feat,
@@ -54,10 +62,13 @@ class PainnMessage(Interaction):
         lammps_data: Optional[Any] = None,
         n_local: Optional[int] = None,
         n_ghost: Optional[int] = None,
+        geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        edge_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # edge distance embedding
-        filter_weight = self.filter_layer(self.radial_basis(edge_dist))
-        filter_weight = filter_weight * self.cutoff_fn(edge_dist).unsqueeze(-1)
+        if geometry is None:
+            geometry = self.geometry(edge_dist, edge_diff, edge_mask)
+        basis, envelope, direction = geometry
+        filter_weight = self.filter_layer(basis) * envelope
 
         node_scalar, node_vector = torch.split(node_feat, [self.num_features * 1, self.num_features * 3], dim=-1)
         node_scalar = node_scalar.clone()
@@ -77,7 +88,7 @@ class PainnMessage(Interaction):
         
         # num_pairs * 3 * num_features, num_pairs * num_features
         message_vector = node_vector[edge_idx[:, 1]].reshape(-1, 3, self.num_features) * gate_state_vector.unsqueeze(1) 
-        edge_vector = gate_edge_vector.unsqueeze(1) * (edge_diff / edge_dist.unsqueeze(-1)).unsqueeze(-1)
+        edge_vector = gate_edge_vector.unsqueeze(1) * direction.unsqueeze(-1)
         message_vector = (message_vector + edge_vector).reshape(-1, self.num_features * 3)
         
         # sum message

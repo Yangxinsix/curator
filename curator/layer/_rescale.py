@@ -415,10 +415,30 @@ class GlobalRescaleShift(nn.Module):
                 continue
             if not self._ensure_image_idx(data, atomwise_key):
                 continue
+            value = data[atomwise_key]
+            if "node_mask" in data:
+                mask = data["node_mask"]
+                while mask.dim() < value.dim():
+                    mask = mask.unsqueeze(-1)
+                value = torch.where(mask, value, 0.0)
+                data[atomwise_key] = value
+            buffer: Optional[torch.Tensor] = None
+            if properties.n_atoms in data:
+                shape = list(value.shape)
+                shape[0] = data[properties.n_atoms].numel()
+                buffer = value.new_zeros(shape)
             if reduction == "sum":
-                data[head_key] = scatter_add(data[atomwise_key], data[properties.image_idx], dim=0)
+                data[head_key] = scatter_add(value, data[properties.image_idx], dim=0, out=buffer)
             else:
-                data[head_key] = scatter_mean(data[atomwise_key], data[properties.image_idx], dim=0)
+                data[head_key] = scatter_mean(value, data[properties.image_idx], dim=0, out=buffer)
+        # A per-structure bias (or n_atoms * bias) can otherwise revive a
+        # padded graph after the readout has correctly zeroed its atoms.
+        if "graph_mask" in data and properties.energy in data:
+            energy = data[properties.energy]
+            valid = data["graph_mask"]
+            while valid.dim() < energy.dim():
+                valid = valid.unsqueeze(-1)
+            data[properties.energy] = torch.where(valid, energy, 0.0)
         return data
 
     def _scale_energy_derivatives(

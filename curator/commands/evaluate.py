@@ -28,7 +28,6 @@ def run_evaluate_config(config: DictConfig):
     if config.get("training_backend") == "jax":
         from ..backends.jax import runner
 
-        runner.validate_config(config, evaluate=True)
         return runner.evaluate(config)
 
     import torch
