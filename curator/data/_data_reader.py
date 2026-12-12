@@ -179,13 +179,9 @@ class AseDataReader(DataReader):
             properties.pbc: torch.tensor(atoms.pbc, dtype=torch.bool).view(1, 3),
             properties.image_idx: torch.zeros((n_atoms,), dtype=torch.long),                 # used for scatter add
         }
-        if atoms.pbc.any():
+        if atoms.pbc.any() or atoms.cell.rank:
             cell = atoms.cell[:]
             atoms_data[properties.cell] = torch.tensor(cell, dtype=self.default_dtype)
-        
-        # transform
-        for t in self.transforms:
-            atoms_data = t(atoms_data)
         
         try:
             energy = torch.tensor([atoms.get_potential_energy()], dtype=self.default_dtype)
@@ -202,14 +198,21 @@ class AseDataReader(DataReader):
         try: 
             stress = torch.tensor(atoms.get_stress(apply_constraint=False), dtype=self.default_dtype).unsqueeze(0)
             atoms_data[properties.stress] = stress
-            atoms_data[properties.virial] = - stress * atoms.get_volume()
         except (AttributeError, RuntimeError):
             pass
         
         if atoms.info.get('virial') is not None:
-            virial = atoms.info.get('virial')
-            if virial.ndim == 2:
-                virial = virial.flatten()
-            atoms_data[properties.virial] = torch.tensor(virial[[0, 4, 8, 5, 2, 1]], dtype=self.default_dtype).unsqueeze(0)
-        
+            virial = torch.as_tensor(atoms.info["virial"], dtype=self.default_dtype).reshape(-1)
+            if virial.numel() == 9:
+                virial = virial[[0, 4, 8, 5, 2, 1]]
+            atoms_data[properties.virial] = virial.reshape(1, 6)
+
+        # Apply unit conversion to both coordinates and all decoded labels.
+        for transform in self.transforms:
+            atoms_data = transform(atoms_data)
+        if properties.stress in atoms_data and properties.virial not in atoms_data and atoms.cell.rank == 3:
+            # Compute derived labels in the same units as the transformed cell.
+            a, b, c = atoms_data[properties.cell]
+            volume = a.dot(torch.linalg.cross(b, c)).abs()
+            atoms_data[properties.virial] = -atoms_data[properties.stress] * volume
         return atoms_data
