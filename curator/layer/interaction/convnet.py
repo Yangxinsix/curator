@@ -1,8 +1,8 @@
 import torch
 from typing import Optional, Dict, Callable, Any
 from curator.data import properties
-from ._interaction import Interaction
-from ._ops import (
+from .base import Interaction
+from .._ops import (
     build_convnet_radial_mlp,
     FullyConnectedTensorProduct,
     Linear,
