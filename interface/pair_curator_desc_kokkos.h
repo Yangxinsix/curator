@@ -95,9 +95,9 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   int64_t atom_capacity_ = 0;
   int64_t row_capacity_ = 0;
   int num_full_edges_ = 0;
-  int num_edges_ = 0;
-  int min_exact_edges_ = 0;
-  int max_exact_edges_ = 0;
+  // In exact mode the CSR sentinel on the device is the active length.
+  int edge_slots_ = 0;
+  Kokkos::View<int32_t *, DeviceType> d_exact_sizes_;
   uint64_t global_rebuilds_ = 0;
   uint64_t exact_compactions_ = 0;
   uint64_t full_skin_steps_ = 0;

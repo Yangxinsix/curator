@@ -20,6 +20,8 @@ struct Graph {
   const int64_t* types;
   const float* diff;
   int atoms, edges;
+  // Optional device-side CSR sentinel for a compacted CDESC buffer.
+  const Index* active_end = nullptr;
 };
 
 template <class T>
@@ -40,7 +42,7 @@ __global__ void descriptor_kernel(Shape s, Graph<Index> g, Weights w,
   for (int i = threadIdx.x; i < size; i += blockDim.x) sums[i] = 0.0f;
   __syncthreads();
 
-  const int end = row + 1 < g.atoms ? g.offsets[row + 1] : g.edges;
+  const int end = (row + 1 < g.atoms || g.active_end) ? g.offsets[row + 1] : g.edges;
   for (int start = g.offsets[row]; start < end; start += blockDim.x) {
     const int edge = start + threadIdx.x;
     Geometry<T> e{};
@@ -121,6 +123,14 @@ __global__ void edge_kernel(Shape s, Graph<Index> g, Weights w, Upstream up,
                             Gradients grads, State<T> state) {
   const int edge = blockIdx.x * blockDim.x + threadIdx.x;
   if (edge >= g.edges) return;
+  if constexpr (std::is_same_v<Index, int32_t>) {
+    if (g.active_end && edge >= *g.active_end) {
+      // An extension caller may inspect the whole gradient, including padding.
+      if (state.edge_grad)
+        for (int axis = 0; axis < 3; ++axis) state.edge_grad[3 * edge + axis] = 0.f;
+      return;
+    }
+  }
   const int i = g.centers[edge], j = g.neighbors[edge];
   const int pair = g.types[i] * s.elements + g.types[j];
   const auto e = geometry<T>(g.diff, edge, i, j, pair, up);
@@ -224,7 +234,7 @@ Tensors evaluate(const Tensor& offsets, const Tensor& rows, const Tensor& center
   }
   TORCH_CHECK(diff.dim() == 2 && diff.size(1) == 3 && types.dim() == 1
               && types.numel() <= INT_MAX / 3 && n >= 0 && n <= types.numel()
-              && offsets.numel() == n + (explicit_rows ? 0 : 1)
+              && (offsets.numel() == n + 1 || (explicit_rows && offsets.numel() == n))
               && centers.numel() == diff.size(0) && neighbors.numel() == diff.size(0)
               && (n || !diff.size(0)), "invalid NEP CSR, types or edge shape");
   TORCH_CHECK(cutoff > 0 && angular_cutoff > 0 && average > 0
@@ -272,6 +282,7 @@ Tensors evaluate(const Tensor& offsets, const Tensor& rows, const Tensor& center
     Graph<int32_t> g{offsets.data_ptr<int32_t>(), rows.data_ptr<int32_t>(),
                      centers.data_ptr<int32_t>(), neighbors.data_ptr<int32_t>(),
                      types.data_ptr<int64_t>(), ptr(diff), atoms, edges};
+    if (offsets.numel() == n + 1) g.active_end = offsets.data_ptr<int32_t>() + n;
     return launch<float>(s, g, p, diff, types.numel(), up, need_edge);
   }
   Graph<int64_t> g{offsets.data_ptr<int64_t>(), nullptr,

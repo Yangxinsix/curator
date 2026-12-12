@@ -136,7 +136,9 @@ PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp
       throw std::runtime_error("CURATOR_DESC_NEIGHBORS must be exact, full or auto");
   }
   report_memory_ = enabled("CURATOR_DESC_REPORT_MEMORY");
-  report_neighbor_stats_ = enabled("CURATOR_DESC_REPORT_NEIGHBOR_STATS");
+  report_neighbor_stats_ = enabled("CURATOR_DESC_REPORT_NEIGHBOR_STATS") && comm->me == 0;
+  if (report_neighbor_stats_)
+    d_exact_sizes_ = Kokkos::View<int32_t *, DeviceType>("curator_desc:exact_sizes", 3);
   profile_stages_ = enabled("CURATOR_DESC_PROFILE_STAGES");
   benchmark_device_virial_ = enabled("CURATOR_DESC_BENCHMARK_DEVICE_VIRIAL");
   single_enable = 0;
@@ -216,16 +218,17 @@ PairCuratorDescKokkos<DeviceType>::~PairCuratorDescKokkos()
     // Uncompacted paths measure submitted candidates, not active edges.
     // Only exact steps contribute to the exact min/max across multiple runs.
     const bool exact = exact_compactions_ && geometry_path_ == GeometryPath::Exact;
+    const auto sizes = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_exact_sizes_);
     std::printf(
         "CURATOR_DESC_NEIGHBOR_STATS {\"mode\":\"%s\",\"path\":\"%s\","
         "\"full_edges\":%d,\"processed_edges\":%d,\"exact_edges\":%s,"
         "\"min_exact_edges\":%s,\"max_exact_edges\":%s,"
         "\"global_rebuilds\":%llu,\"exact_compactions\":%llu,"
         "\"skin_zero_fast_path_steps\":%llu,\"full_skin_steps\":%llu}\n",
-        mode, path, num_full_edges_, num_edges_,
-        exact ? std::to_string(num_edges_).c_str() : "null",
-        exact_compactions_ ? std::to_string(min_exact_edges_).c_str() : "null",
-        exact_compactions_ ? std::to_string(max_exact_edges_).c_str() : "null",
+        mode, path, num_full_edges_, exact ? sizes(0) : num_full_edges_,
+        exact ? std::to_string(sizes(0)).c_str() : "null",
+        exact_compactions_ ? std::to_string(sizes(1)).c_str() : "null",
+        exact_compactions_ ? std::to_string(sizes(2)).c_str() : "null",
         static_cast<unsigned long long>(global_rebuilds_),
         static_cast<unsigned long long>(exact_compactions_),
         static_cast<unsigned long long>(skin_zero_fast_path_steps_),
@@ -469,7 +472,7 @@ void PairCuratorDescKokkos<DeviceType>::rebuild_topology()
     row_capacity_ = std::max<int64_t>(row_capacity_, nlocal);
     d_row_offsets_ = Kokkos::View<int32_t *, DeviceType>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing, "curator_desc:row_offsets"),
-        row_capacity_);
+        row_capacity_ + 1);
     d_row_centers_ = Kokkos::View<int32_t *, DeviceType>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing, "curator_desc:row_centers"),
         row_capacity_);
@@ -590,7 +593,7 @@ void PairCuratorDescKokkos<DeviceType>::rebuild_topology()
   topology_nextsort_ = atom->nextsort;
   topology_list_ = list;
   neighbor_bytes_ =
-      (d_row_offsets_.size() + d_row_centers_.size() + d_exact_counts_.size() +
+      (d_row_offsets_.size() + d_row_centers_.size() + d_exact_counts_.size() + d_exact_sizes_.size() +
        d_full_row_ptr_.size() + d_full_neighbors_.size() + d_centers_.size() +
        d_neighbors_.size()) * sizeof(int32_t) +
       d_full_active_.size() * sizeof(uint8_t) + d_edge_diff_.size() * sizeof(float) +
@@ -632,14 +635,14 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
   // Both descriptor kernels independently gate energy and gradients at
   // their own cutoffs. No host-result scan is needed between list rebuilds.
   if (geometry_path_ != GeometryPath::Exact) {
-    num_edges_ = num_full_edges_;
+    edge_slots_ = num_full_edges_;
     if (report_neighbor_stats_) {
       if (geometry_path_ == GeometryPath::ZeroSkin) ++skin_zero_fast_path_steps_;
       else ++full_skin_steps_;
     }
     Kokkos::parallel_for(
         "curator_desc:cached_geometry",
-        Kokkos::RangePolicy<DeviceType>(exec, 0, num_edges_),
+        Kokkos::RangePolicy<DeviceType>(exec, 0, edge_slots_),
         KOKKOS_LAMBDA(const int edge) {
           const int i = centers(edge);
           const int j = neighbors(edge);
@@ -671,34 +674,37 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
         exact_counts(i) = count;
       });
 
-  int64_t total_exact_edges = 0;
-  Kokkos::parallel_scan(
-      "curator_desc:scan_exact_neighbors",
-      Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
-      KOKKOS_LAMBDA(const int row, int64_t &update, const bool final) {
-        if (final) {
-          row_offsets(row) = static_cast<int32_t>(update);
-          row_centers(row) = row;
-          if (build_int64_csr) row_ptr64(row) = update;
-        }
-        update += exact_counts(row);
-      },
-      total_exact_edges);
-  if (total_exact_edges < 0 || total_exact_edges > num_full_edges_ ||
-      total_exact_edges > max_descriptor_edges)
-    error->one(FLERR, "curator/kk exact neighbor list exceeds native CUDA edge indexing capacity");
-  num_edges_ = static_cast<int>(total_exact_edges);
-  if (report_neighbor_stats_) {
-    if (exact_compactions_ == 0) {
-      min_exact_edges_ = num_edges_;
-      max_exact_edges_ = num_edges_;
-    } else {
-      min_exact_edges_ = std::min(min_exact_edges_, num_edges_);
-      max_exact_edges_ = std::max(max_exact_edges_, num_edges_);
+  // Scan once more than the row count to write the CSR sentinel. Passing
+  // a scalar result to Kokkos would fence this stream and copy it to the CPU.
+  auto *sizes = d_exact_sizes_.data();
+  const bool first = exact_compactions_ == 0;
+  const auto offsets = KOKKOS_LAMBDA(const int row, int64_t &update, const bool final) {
+    if (final) {
+      row_offsets(row) = static_cast<int32_t>(update);
+      if (build_int64_csr) row_ptr64(row) = update;
+      if (row < nlocal) row_centers(row) = row;
+      else if (sizes) {
+        sizes[0] = static_cast<int32_t>(update);
+        if (first || update < sizes[1]) sizes[1] = sizes[0];
+        if (first || update > sizes[2]) sizes[2] = sizes[0];
+      }
     }
-    ++exact_compactions_;
+    if (row < nlocal) update += exact_counts(row);
+  };
+  const auto policy = Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal + 1);
+  edge_slots_ = num_full_edges_;
+  if (num_full_edges_ <= max_descriptor_edges) {
+    Kokkos::parallel_scan("curator_desc:scan_exact_neighbors", policy, offsets);
+  } else {
+    // A very large skin list can still fit after compaction. Only this case
+    // needs the exact size on the host to protect 3 * edge CUDA indexing.
+    int64_t total = 0;
+    Kokkos::parallel_scan("curator_desc:scan_exact_neighbors", policy, offsets, total);
+    if (total < 0 || total > max_descriptor_edges)
+      error->one(FLERR, "curator/kk exact neighbor list exceeds native CUDA edge indexing capacity");
+    edge_slots_ = static_cast<int>(total);
   }
-  const int final_edge_count = num_edges_;
+  if (report_neighbor_stats_) ++exact_compactions_;
 
   Kokkos::parallel_for(
       "curator_desc:compact_exact_geometry",
@@ -723,11 +729,6 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
           ++output_edge;
         }
       });
-  if (build_int64_csr)
-    Kokkos::parallel_for(
-        "curator_desc:finish_exact_row_ptr",
-        Kokkos::RangePolicy<DeviceType>(exec, 0, 1),
-        KOKKOS_LAMBDA(const int) { row_ptr64(nlocal) = final_edge_count; });
 }
 
 template <class DeviceType>
@@ -764,6 +765,8 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   const auto options = torch::TensorOptions().device(torch::Device(torch::kCUDA, gpu_));
   const auto float_options = options.dtype(torch::kFloat32);
 
+  const bool compact = geometry_path_ == GeometryPath::Exact;
+  const int32_t *edge_end = compact ? d_row_offsets_.data() + nlocal : nullptr;
   std::vector<torch::Tensor> output;
   size_t temporary_bytes = 0;
   if (nlocal == 0) {
@@ -775,14 +778,14 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   } else {
     const auto &w = params_->tensors;
     const auto long_options = options.dtype(torch::kInt64);
-    const auto edge_diff = tensor_from_view(d_edge_diff_, {num_edges_, 3}, float_options);
+    const auto edge_diff = tensor_from_view(d_edge_diff_, {edge_slots_, 3}, float_options);
     const auto atom_types = tensor_from_view(d_atom_types_, {nall}, long_options);
     if (model_kind_ == ModelKind::NEP) {
       const auto int_options = options.dtype(torch::kInt32);
-      const auto row_offsets = tensor_from_view(d_row_offsets_, {nlocal}, int_options);
+      const auto row_offsets = tensor_from_view(d_row_offsets_, {nlocal + int(compact)}, int_options);
       const auto row_centers = tensor_from_view(d_row_centers_, {nlocal}, int_options);
-      const auto centers = tensor_from_view(d_centers_, {num_edges_}, int_options);
-      const auto neighbors = tensor_from_view(d_neighbors_, {num_edges_}, int_options);
+      const auto centers = tensor_from_view(d_centers_, {edge_slots_}, int_options);
+      const auto neighbors = tensor_from_view(d_neighbors_, {edge_slots_}, int_options);
       output = nep_forward_cuda(
           row_offsets, row_centers, centers, neighbors, edge_diff, atom_types,
           w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], nlocal,
@@ -790,8 +793,8 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
           include_q_222_, include_q_1111_, typewise_network_, true);
     } else {
       const auto row_ptr64 = tensor_from_view(d_row_ptr64_, {nlocal + 1}, long_options);
-      const auto centers64 = tensor_from_view(d_centers64_, {num_edges_}, long_options);
-      const auto neighbors64 = tensor_from_view(d_neighbors64_, {num_edges_}, long_options);
+      const auto centers64 = tensor_from_view(d_centers64_, {edge_slots_}, long_options);
+      const auto neighbors64 = tensor_from_view(d_neighbors64_, {edge_slots_}, long_options);
       output = mtp_forward_cuda(
           row_ptr64, centers64, neighbors64, edge_diff, atom_types, w[0], w[1],
           w[2], w[3], w[4], nlocal, cutoff_, radial_prefactor_, cutoff_power_,
@@ -806,7 +809,7 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   using UnmanagedGradient =
       Kokkos::View<float **, Kokkos::LayoutRight, DeviceType,
                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-  UnmanagedGradient gradient(edge_gradient.data_ptr<float>(), num_edges_, 3);
+  UnmanagedGradient gradient(edge_gradient.data_ptr<float>(), edge_slots_, 3);
   auto edge_diff_view = d_edge_diff_;
   auto centers_view = d_centers_;
   auto neighbors_view = d_neighbors_;
@@ -824,8 +827,9 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
 
   Kokkos::parallel_for(
       "curator_desc:scatter_force_virial",
-      Kokkos::RangePolicy<DeviceType>(exec, 0, num_edges_),
+      Kokkos::RangePolicy<DeviceType>(exec, 0, edge_slots_),
       KOKKOS_LAMBDA(const int edge) {
+        if (edge_end && edge >= *edge_end) return;
         const int i = centers_view(edge);
         const int j = neighbors_view(edge);
         const double gx = gradient(edge, 0) * force_scale;
@@ -858,11 +862,11 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   // energy accumulator in single-precision LAMMPS builds.
   const bool fuse_energy = eflag_global && vflag_global && std::is_same_v<E_FLOAT, double>;
   const int energy_count = fuse_energy ? nlocal : 0;
-  const int edge_count = num_edges_;
+  const int edge_count = edge_slots_;
   const auto reduce_ev = KOKKOS_LAMBDA(const int edge, EV_FLOAT &sum) {
     // Index owned atoms and edges independently, including isolated atoms.
     if (edge < energy_count) sum.evdwl += energy(edge);
-    if (edge >= edge_count) return;
+    if (edge >= edge_count || (edge_end && edge >= *edge_end)) return;
     const double gx = gradient(edge, 0) * force_scale;
     const double gy = gradient(edge, 1) * force_scale;
     const double gz = gradient(edge, 2) * force_scale;
@@ -887,7 +891,7 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   } else if (benchmark_device_virial_) {
     Kokkos::parallel_reduce(
         "curator_desc:benchmark_device_virial",
-        Kokkos::RangePolicy<DeviceType>(exec, 0, num_edges_), reduce_ev,
+        Kokkos::RangePolicy<DeviceType>(exec, 0, edge_slots_), reduce_ev,
         d_benchmark_virial_);
   }
 

@@ -123,6 +123,10 @@ __global__ void force_kernel(
     float* edge_gradient, float* forces) {
   const int edge = blockIdx.x * blockDim.x + threadIdx.x;
   if (edge >= graph.num_edges) return;
+  // Compact CDESC buffers can be larger than the active CSR prefix.
+  if constexpr (!std::is_same_v<T, Dual>) {
+    if (edge >= graph.row_ptr[graph.num_atoms]) return;
+  }
   const auto offset = graph.centers[edge] * graph.channels * kMomentSize;
   force_edge(graph, basis, grad, edge, adjoints + offset, edge_gradient, forces);
 }

@@ -271,5 +271,21 @@ def test_cuda_explicit_rows_readout(cuda_guard, width, typewise):
                         model.l_max, model.include_q_222, model.include_q_1111, typewise, True)
         assert len(result) == 6 and result[3].numel() == 0
         actual = result[0].cpu(), result[1].cpu()
+        # The active CSR prefix ends on the device. The uninitialized tail
+        # may hold out-of-range indices, including when an entire list is empty.
+        invalid = torch.full((7,), 999999, device="cuda", dtype=torch.int32)
+        padding = torch.full((7, 3), float("nan"), device="cuda")
+        args = (types.cuda(), *(w.detach().contiguous().cuda() for w in weights),
+                3, 3., 4., 2., model.l_max, model.include_q_222,
+                model.include_q_1111, typewise, True)
+        padded = kernel(torch.tensor([0, 3, 5, 5], device="cuda", dtype=torch.int32), rows,
+                        torch.cat((center, invalid)), torch.cat((neighbor, invalid)),
+                        torch.cat((diff.detach().cuda(), padding)), *args)
+        torch.testing.assert_close(padded[0].cpu(), actual[0])
+        torch.testing.assert_close(padded[1][:5].cpu(), actual[1])
+        assert torch.count_nonzero(padded[1][5:].cpu()) == 0
+        empty = kernel(torch.zeros(4, device="cuda", dtype=torch.int32), rows, invalid, invalid,
+                       padding, *args)
+        assert torch.isfinite(empty[0].cpu()).all() and torch.count_nonzero(empty[1].cpu()) == 0
     stream.synchronize()
     _compare((energy.detach(), grad), actual)
