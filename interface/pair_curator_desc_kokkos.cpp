@@ -27,7 +27,6 @@
 
 #include "curator_cdesc.h"
 #include "mtp/mtp_cuda.h"
-#include "mtp/mtp_math.h"
 #include "nep/nep_cuda.h"
 
 #include <torch/types.h>
@@ -766,6 +765,7 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
   const auto float_options = options.dtype(torch::kFloat32);
 
   std::vector<torch::Tensor> output;
+  size_t temporary_bytes = 0;
   if (nlocal == 0) {
     // Empty MPI subdomains contribute no descriptor work, but must continue
     // through the zero-length virial/reduction path below so every rank obeys
@@ -795,7 +795,7 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
       output = mtp_forward_cuda(
           row_ptr64, centers64, neighbors64, edge_diff, atom_types, w[0], w[1],
           w[2], w[3], w[4], nlocal, cutoff_, radial_prefactor_, cutoff_power_,
-          average_neighbors_, n_max_, cosine_cutoff_, {}, true, true);
+          average_neighbors_, n_max_, cosine_cutoff_, {}, true, true, &temporary_bytes);
     }
   }
   if (profile) cudaEventRecord(profile_events_[3], exec.cuda_stream());
@@ -949,13 +949,11 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
     profile_output_ms_ += output_ms;
   }
 
-  workspace_bytes_ = 0;
+  workspace_bytes_ = temporary_bytes;
   for (const auto &tensor : output) workspace_bytes_ += tensor_bytes(tensor);
   // Include temporary adjoints in the workspace estimate, independently
   // of the live outputs. The CUDA allocator can reserve additional memory.
-  if (model_kind_ == ModelKind::MTP) {
-    workspace_bytes_ += 2 * sizeof(float) * nlocal * species_.size() * n_max_ * mtp::kMomentSize;
-  } else if (output.size() >= 6) {
+  if (model_kind_ == ModelKind::NEP && output.size() >= 6) {
     workspace_bytes_ += tensor_bytes(output[4]) + tensor_bytes(output[5]);
   }
   atom_kk->modified(execution_space, F_MASK);

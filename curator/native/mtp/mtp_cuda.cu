@@ -207,7 +207,8 @@ std::vector<torch::Tensor> evaluate(
     Graph graph, Basis basis, Upstream grad, const torch::Tensor& edge_diff,
     const torch::Tensor& types, const torch::Tensor& coefficients,
     const torch::Tensor& bias, const torch::Tensor& families,
-    const torch::Tensor& indices, bool need_edge, bool edge_only = false) {
+    const torch::Tensor& indices, bool need_edge, bool edge_only = false,
+    std::size_t* temporary_bytes = nullptr) {
   constexpr bool backward = std::is_same_v<T, Dual>;
   constexpr int lanes = backward ? 2 : 1;
   const int width = coefficients.size(1);
@@ -232,6 +233,8 @@ std::vector<torch::Tensor> evaluate(
   const auto stream = at::cuda::getCurrentCUDAStream();
   if constexpr (!backward) {
     if (need_edge && use_row_kernel(graph, width)) {
+      // Per-block shared memory is not a global Torch allocation.
+      if (temporary_bytes) *temporary_bytes = 0;
       const auto bytes = 2 * graph.channels * kMomentSize * sizeof(float);
       row_kernel<<<graph.num_atoms, kRowThreads, bytes, stream>>>(
           graph, basis, coefficients.data_ptr<float>(), bias.data_ptr<float>(),
@@ -245,6 +248,7 @@ std::vector<torch::Tensor> evaluate(
   }
   auto moments = torch::empty({graph.num_atoms, graph.channels, kMomentSize, lanes}, options);
   auto adjoints = need_edge ? torch::empty_like(moments) : torch::Tensor();
+  if (temporary_bytes) *temporary_bytes = moments.nbytes() * (need_edge ? 2 : 1);
   auto* m = reinterpret_cast<T*>(moments.data_ptr<float>());
   auto* adj = need_edge ? reinterpret_cast<T*>(adjoints.data_ptr<float>()) : nullptr;
   if (graph.num_atoms > 0) {
@@ -291,7 +295,7 @@ std::vector<torch::Tensor> mtp_forward_cuda(
     int64_t n_max,
     bool cosine_cutoff,
     const std::vector<torch::Tensor>& upstream,
-    bool need_edge, bool edge_only) {
+    bool need_edge, bool edge_only, std::size_t* temporary_bytes) {
   c10::cuda::CUDAGuard guard(edge_diff.device());
   const Graph graph = {
       row_ptr.data_ptr<int64_t>(), centers.data_ptr<int64_t>(),
@@ -306,14 +310,14 @@ std::vector<torch::Tensor> mtp_forward_cuda(
       cosine_cutoff};
   if (upstream.empty()) {
     return evaluate<float>(graph, basis, {}, edge_diff, atom_types, linear_coefficients,
-                           atomic_bias, families, basis_indices, need_edge, edge_only);
+                           atomic_bias, families, basis_indices, need_edge, edge_only, temporary_bytes);
   }
   auto get = [&](int index) -> const float* {
     return upstream[index].numel() ? upstream[index].data_ptr<float>() : nullptr;
   };
   return evaluate<Dual>(graph, basis, {get(0), get(1), get(2), get(3)}, edge_diff,
                         atom_types, linear_coefficients, atomic_bias, families,
-                        basis_indices, need_edge);
+                        basis_indices, need_edge, false, temporary_bytes);
 }
 
 std::vector<torch::Tensor> mtp_energy_backward_cuda(

@@ -1,5 +1,6 @@
 #pragma once
 #include <ATen/core/Tensor.h>
+#include <cstddef>
 #include <vector>
 
 std::vector<at::Tensor> mtp_forward_cuda(
@@ -21,7 +22,8 @@ std::vector<at::Tensor> mtp_forward_cuda(
     int64_t n_max,
     bool cosine_cutoff,
     const std::vector<at::Tensor>& upstream,
-    bool need_edge, bool edge_only = false);
+    bool need_edge, bool edge_only = false,
+    std::size_t* temporary_bytes = nullptr);
 
 std::vector<at::Tensor> mtp_energy_backward_cuda(
     const at::Tensor& atom_types,
