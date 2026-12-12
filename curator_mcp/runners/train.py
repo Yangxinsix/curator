@@ -291,8 +291,15 @@ def _safe_best_model(run_dir: Path) -> tuple[Optional[str], Optional[float]]:
 
 
 def _find_metrics_csv(run_dir: Path) -> Optional[str]:
-    candidates = sorted(run_dir.glob("lightning_logs/**/metrics.csv"))
-    return str(candidates[-1]) if candidates else None
+    def version(path: Path):
+        number = path.parent.name.removeprefix("version_")
+        return (int(number) if number.isdecimal() else -1, path)
+
+    for root in (run_dir / "logs" / "curator-train", run_dir / "lightning_logs"):
+        latest = max(root.rglob("metrics.csv"), key=version, default=None)
+        if latest is not None:
+            return str(latest)
+    return None
 
 
 def _read_last_metrics(metrics_csv: Optional[str]) -> Dict[str, Any]:
@@ -333,62 +340,50 @@ def _distill_artifacts(run_dir: Path) -> Dict[str, Any]:
     }
 
 
-def _build_model_artifact(
-    best_checkpoint: Optional[str],
-    compiled_model: Optional[str] = None,
-) -> Dict[str, Any]:
-    primary = best_checkpoint or compiled_model
-    return {
-        "best_checkpoint": best_checkpoint,
-        "compiled_model": compiled_model,
-        "primary_model_path": primary,
-        "load_as": {
-            "base_model": (
-                {"model_path": best_checkpoint, "mode": "weights"}
-                if best_checkpoint is not None
-                else {"model_path": compiled_model, "mode": "model"}
-                if compiled_model is not None
-                else None
-            ),
-            "teacher_model": (
-                {"teacher_model_path": best_checkpoint}
-                if best_checkpoint is not None
-                else {"teacher_model_path": compiled_model}
-                if compiled_model is not None
-                else None
-            ),
-            "predict_model": {"model_path": primary} if primary is not None else None,
-        },
-    }
-
-
 def _ensure_model_artifact(result: Dict[str, Any]) -> Dict[str, Any]:
     # Workflow stages may already have a backend-specific loading recipe.
     if "model_artifact" in result:
         return result
     artifacts = result.get("artifacts") or {}
-    best = result.get("best_checkpoint") or artifacts.get("best_checkpoint")
+    training = result.get("training") or {}
+    jax = result.get("training_backend") == "jax"
+    temporary = training.get("engine") == "temporary"
+    declared_best = result.get("best_checkpoint") or artifacts.get("best_checkpoint")
+    best = declared_best
     if best and "artifact_status" in result and not Path(best).is_file():
         best = None
-    if result.get("training_backend") == "jax":
-        last = artifacts.get("last_checkpoint")
-        load_as = {}
-        if last and Path(last).is_file():
-            load_as["resume"] = {"jax": {"resume": last}}
-        if best:
-            load_as["evaluate"] = {"training_backend": "jax", "model_path": best}
-        result["model_artifact"] = {
-            "primary_model_path": best, "best_checkpoint": best, "load_as": load_as,
-        }
+    last = artifacts.get("last_checkpoint")
+    suffix = ".npz" if jax else ".ckpt"
+    if last and (temporary or Path(last).suffix != suffix or not Path(last).is_file()):
+        last = None
+
+    # A step limit can end a run before its first eligible validation. A
+    # deleted best file, by contrast, must never silently select another model.
+    declared = training.get("artifacts") or {}
+    no_selection = "best_checkpoint" in declared and declared["best_checkpoint"] is None
+    checkpoint = last if no_selection and training.get("status") == "completed" else best
+    artifact = {"primary_model_path": checkpoint, "best_checkpoint": best}
+    load_as = {}
+    if jax:
+        if checkpoint:
+            load_as["evaluate"] = {"training_backend": "jax", "model_path": checkpoint}
     else:
         compiled = artifacts.get("compiled_model")
         if compiled and "artifact_status" in result and not Path(compiled).is_file():
             compiled = None
-        artifact = _build_model_artifact(best, compiled)
-        if best and ((result.get("training") or {}).get("engine") == "temporary" or Path(best).suffix == ".pth"):
-            # Temporary-loop files contain a whole model without optimizer state.
-            artifact["load_as"]["base_model"]["mode"] = "model"
-        result["model_artifact"] = artifact
+        primary = checkpoint or (compiled if not declared_best else None)
+        artifact.update(primary_model_path=primary, compiled_model=compiled)
+        mode = "model" if temporary or not checkpoint or Path(checkpoint).suffix == ".pth" else "weights"
+        load_as = {
+            "base_model": {"model_path": primary, "mode": mode} if primary else None,
+            "teacher_model": {"teacher_model_path": primary} if primary else None,
+            "predict_model": {"model_path": primary} if primary else None,
+        }
+    if last and training.get("resumable", True) is True:
+        load_as["resume"] = (
+            {"jax": {"resume": last}} if jax else {"model_path": {"path": last, "mode": "resume"}}
+        )
+    result["model_artifact"] = {**artifact, "load_as": load_as}
     return result
 
 
@@ -456,7 +451,8 @@ def _collect_model_outputs(run_dir: Path, *, metadata: Optional[dict] = None) ->
         # The schema owns the selected checkpoint, including an explicit null.
         declared = training.get("artifacts") or {}
         artifacts = {key: _artifact_path(run_dir, value) for key, value in declared.items()}
-        best_metric = (training.get("monitor") or {}).get("best")
+        if artifacts.get("best_checkpoint"):
+            best_metric = (training.get("monitor") or {}).get("best")
     elif backend == "jax":
         artifacts["best_checkpoint"] = _artifact_path(run_dir, metadata.get("best_model_path"))
         artifacts["last_checkpoint"] = _artifact_path(run_dir, metadata.get("last_model_path"))
@@ -489,17 +485,13 @@ def _collect_model_outputs(run_dir: Path, *, metadata: Optional[dict] = None) ->
     else:
         last_metrics = training.get("metrics") or _read_last_metrics(artifacts.get("metrics_csv"))
 
-    best = artifacts.get("best_checkpoint")
-    compiled = artifacts.get("compiled_model")
-    ready = any(path and Path(path).is_file() for path in (best, compiled))
     result = {
         "created_at": utc_now(),
         "tool": "train_model",
         "training_backend": backend,
-        "ok": ready and (not training or training.get("status") == "completed"),
         "status": job.get("status", training.get("status", metadata.get("status", "unknown"))),
         "run_path": str(run_dir),
-        "best_checkpoint": best,
+        "best_checkpoint": artifacts.get("best_checkpoint"),
         "best_metric": best_metric,
         "last_metrics": last_metrics,
         "distill": _distill_artifacts(run_dir),
@@ -508,7 +500,10 @@ def _collect_model_outputs(run_dir: Path, *, metadata: Optional[dict] = None) ->
     }
     if training:
         result["training"] = training
-    return _ensure_model_artifact(result)
+    _ensure_model_artifact(result)
+    ready = bool(result["model_artifact"]["primary_model_path"])
+    result["ok"] = ready and (not training or training.get("status") == "completed")
+    return result
 
 
 def _write_job(run_dir: Path, payload: Mapping[str, Any]) -> str:

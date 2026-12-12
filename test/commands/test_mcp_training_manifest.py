@@ -7,18 +7,18 @@ import pytest
 from curator_mcp.runners import train
 
 
-def _run(tmp_path, engine="lightning", status="completed"):
+def _run(tmp_path, engine="lightning", status="completed", *, selected=True, save_last=False):
     backend = "jax" if engine == "jax" else "torch"
     suffix = {"lightning": ".ckpt", "temporary": ".pth", "jax": ".npz"}[engine]
     training = dict(
         schema=1,
         engine=engine,
         status=status,
-        progress={"epoch": 3, "step": 15},
-        monitor={"name": "val_energy", "mode": "min", "best": 0.0, "unit": "eV"},
+        progress={"epoch": 3 if selected else 1, "global_step": 15, "eligible": False},
+        monitor={"name": "val_energy", "mode": "min", "best": 0.0 if selected else None, "unit": "eV"},
         metrics={"val_energy": 0.25},
         artifacts=dict(
-            best_checkpoint=f"selected{suffix}",
+            best_checkpoint=f"selected{suffix}" if selected else None,
             last_checkpoint=None if engine == "temporary" else str(tmp_path / f"last{suffix}"),
             config="settings.yaml",
             training_log="logs/experiment.log",
@@ -29,7 +29,10 @@ def _run(tmp_path, engine="lightning", status="completed"):
     train.write_json(tmp_path / "manifest.json", dict(
         backend=backend, training=training, best_model_path="stale", last_model_path="old",
     ))
-    (tmp_path / training["artifacts"]["best_checkpoint"]).touch()
+    if selected:
+        (tmp_path / training["artifacts"]["best_checkpoint"]).touch()
+    if save_last:
+        (tmp_path / f"last{suffix}").touch()
     return training
 
 
@@ -52,6 +55,59 @@ def test_training_record_is_authoritative(tmp_path, monkeypatch, engine):
     assert not result["artifact_status"]["config"]["exists"]
     if engine == "temporary":
         assert result["model_artifact"]["load_as"]["base_model"]["mode"] == "model"
+
+
+@pytest.mark.parametrize("engine", ["jax", "lightning"])
+def test_first_epoch_step_limit_leaves_only_a_last_checkpoint(tmp_path, engine):
+    training = _run(tmp_path, engine, selected=False, save_last=True)
+    last = training["artifacts"]["last_checkpoint"]
+    result = train.collect_train_result(str(tmp_path))
+    assert result["ok"] and result["status"] == "completed"
+    model = result["model_artifact"]
+    assert model["primary_model_path"] == last
+    assert result["best_metric"] is result["best_checkpoint"] is model["best_checkpoint"] is None
+    load_as = model["load_as"]
+    if engine == "jax":
+        assert load_as["evaluate"] == {"training_backend": "jax", "model_path": last}
+        assert load_as["resume"] == {"jax": {"resume": last}}
+    else:
+        assert load_as["base_model"] == {"model_path": last, "mode": "weights"}
+        assert load_as["teacher_model"] == {"teacher_model_path": last}
+        assert load_as["predict_model"] == {"model_path": last}
+        cfg = train.build_train_config({"config_patch": load_as["resume"], "device": "cpu"})
+        assert cfg.model_path == {"path": last, "mode": "resume"}
+
+    _run(tmp_path, engine, "running", selected=False, save_last=True)
+    partial = train.collect_train_result(str(tmp_path))
+    assert not partial["ok"]
+    assert partial["model_artifact"]["primary_model_path"] is None
+
+
+@pytest.mark.parametrize("engine", ["jax", "lightning"])
+def test_last_cannot_replace_a_declared_best(tmp_path, engine):
+    training = _run(tmp_path, engine, save_last=True)
+    best = tmp_path / training["artifacts"]["best_checkpoint"]
+    result = train.collect_train_result(str(tmp_path))
+    assert result["ok"] and result["model_artifact"]["primary_model_path"] == str(best)
+    assert "resume" in result["model_artifact"]["load_as"]
+    best.unlink()
+    (tmp_path / "compiled_model.pt").touch()
+    missing = train.collect_train_result(str(tmp_path))
+    assert not missing["ok"]
+    assert missing["model_artifact"]["primary_model_path"] is None
+
+
+@pytest.mark.parametrize("engine", ["lightning", "temporary"])
+def test_model_without_optimizer_state_is_loadable_only(tmp_path, engine):
+    training = _run(tmp_path, engine, save_last=True)
+    if engine == "temporary":
+        training["artifacts"]["last_checkpoint"] = "last.pth"
+    else:
+        training["resumable"] = False
+    train.write_json(tmp_path / "manifest.json", {"backend": "torch", "training": training})
+    result = train.collect_train_result(str(tmp_path))
+    assert result["ok"]
+    assert "resume" not in result["model_artifact"]["load_as"]
 
 
 def test_jax_preserves_detailed_metrics_and_workflow_resume(tmp_path):
@@ -121,12 +177,28 @@ def test_legacy_backend_outputs_without_completion_signal(tmp_path, monkeypatch)
     assert result["status"] == "unknown" and not result["ok"]
 
 
-def test_worker_checks_artifact_while_job_is_still_running(tmp_path, monkeypatch):
+@pytest.mark.parametrize("directory", ["lightning_logs", "logs/curator-train"])
+def test_legacy_csv_uses_newest_version_without_inferring_completion(tmp_path, directory):
+    for version in (9, 10):
+        root = tmp_path / directory / f"version_{version}"
+        root.mkdir(parents=True)
+        (root / "metrics.csv").write_text(f"step,loss\n{version},1.2\n")
+    (tmp_path / "compiled_model.pt").touch()
+    result = train.collect_train_result(str(tmp_path))
+    assert result["artifacts"]["metrics_csv"] == str(root / "metrics.csv")
+    assert result["last_metrics"] == {"step": 10, "loss": 1.2}
+    assert result["status"] == "unknown" and not result["ok"]
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_worker_checks_artifact_while_job_is_still_running(tmp_path, monkeypatch, selected):
     from curator.commands import train as commands
 
     request = tmp_path / "train_model_request.json"
     train.write_json(request, {"device": "cpu", "out": str(tmp_path)})
-    monkeypatch.setattr(commands, "run_train_config", lambda _: _run(tmp_path, "jax"))
+    monkeypatch.setattr(
+        commands, "run_train_config", lambda _: _run(tmp_path, "jax", selected=selected, save_last=True)
+    )
     assert train._run_worker(str(request)) == 0
     summary = json.loads((tmp_path / "training_manifest.json").read_text())
     assert summary["ok"] and summary["status"] == "completed"
