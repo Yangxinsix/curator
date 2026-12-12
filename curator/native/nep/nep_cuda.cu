@@ -118,7 +118,10 @@ __global__ void cdesc_readout_kernel(Shape s, Graph<int32_t> g, Weights w, State
   }
 }
 
-template <class T, class Index>
+// Default NEP dimensions. Keep harmonic degree dynamic to avoid unrolling
+// the entire Cartesian recurrence into registers.
+constexpr int kCdescWidth = 7;
+template <int Width = 1, class T, class Index>
 __global__ void edge_kernel(Shape s, Graph<Index> g, Weights w, Upstream up,
                             Gradients grads, State<T> state) {
   const int edge = blockIdx.x * blockDim.x + threadIdx.x;
@@ -134,10 +137,14 @@ __global__ void edge_kernel(Shape s, Graph<Index> g, Weights w, Upstream up,
   const int i = g.centers[edge], j = g.neighbors[edge];
   const int pair = g.types[i] * s.elements + g.types[j];
   const auto e = geometry<T>(g.diff, edge, i, j, pair, up);
-  float* grad = state.edge_grad ? state.edge_grad + 3 * edge : nullptr;
-  edge_backward(s, w, e, state.dd + i * s.features,
-                state.drho + i * s.angular * s.harmonics, grads, grad);
-  if (state.forces) {
+  if constexpr (Width > 1) {
+    s.angular = s.radial_basis = s.angular_basis = Width;
+    grads = {};
+  }
+  float* grad = (Width > 1 || state.edge_grad) ? state.edge_grad + 3 * edge : nullptr;
+  edge_backward<Width>(s, w, e, state.dd + i * s.features,
+                       state.drho + i * s.angular * s.harmonics, grads, grad);
+  if (Width == 1 && state.forces) {
     for (int axis = 0; axis < 3; ++axis) {
       atomicAdd(state.forces + 3 * i + axis, grad[axis]);
       atomicAdd(state.forces + 3 * j + axis, -grad[axis]);
@@ -201,8 +208,13 @@ Tensors launch(const Shape& s, Graph<Index> graph, const Tensors& p, const Tenso
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if (graph.edges && pull) {
-    edge_kernel<<<(graph.edges + threads - 1) / threads, threads, 0, stream>>>(
-        s, graph, w, up, grads, state);
+    const int blocks = (graph.edges + threads - 1) / threads;
+    constexpr int width = cdesc ? kCdescWidth : 1;
+    if (width > 1 && s.angular == width && s.radial_basis == width && s.angular_basis == width) {
+      edge_kernel<width><<<blocks, threads, 0, stream>>>(s, graph, w, up, grads, state);
+    } else {
+      edge_kernel<<<blocks, threads, 0, stream>>>(s, graph, w, up, grads, state);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return result;

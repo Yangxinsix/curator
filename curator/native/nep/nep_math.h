@@ -378,9 +378,37 @@ CURATOR_INLINE void readout(const Shape& s, Weights w, int atom, int type,
   }
 }
 
-// Pull back one edge to the pair coefficients and its Cartesian displacement.
+// Each harmonic and its tangential projection are shared by Width channels.
 // Homogeneity of Y_l gives dY_l(u)/dv = (grad Y_l(u) - l Y_l(u) u) / |v|.
-template <class T>
+template <int Width, class T>
+CURATOR_INLINE void project_harmonics(const Shape& s, Geometry<T> e, const Cartesian<T>* h,
+                                      const T* drho, int start, bool need_cartesian,
+                                      Cartesian<T>* projected) {
+  for (int l = 1; l <= s.degree; ++l) {
+    for (int m = l * l - 1; m < l * (l + 2); ++m) {
+      auto p = h[m];
+      if (need_cartesian) {
+        const T lv = l * p.v;
+        p.x = p.x - lv * e.x;
+        p.y = p.y - lv * e.y;
+        p.z = p.z - lv * e.z;
+      }
+      for (int d = 0; d < Width; ++d) {
+        const T a = s.inverse_average * drho[(start + d) * s.harmonics + m];
+        projected[d].v += a * p.v;
+        if (need_cartesian) {
+          projected[d].x += a * p.x;
+          projected[d].y += a * p.y;
+          projected[d].z += a * p.z;
+        }
+      }
+    }
+  }
+}
+
+// Pull back one edge to the pair coefficients and its Cartesian displacement.
+// Width divides s.angular. Only the CDESC edge-gradient path batches channels.
+template <int Width = 1, class T>
 CURATOR_INLINE void edge_backward(const Shape& s, Weights w, Geometry<T> e,
                                   const T* dd, const T* drho, Gradients grads,
                                   float* edge_grad) {
@@ -407,32 +435,26 @@ CURATOR_INLINE void edge_backward(const Shape& s, Weights w, Geometry<T> e,
     spherical_harmonics<Cartesian<T>>(
         {e.x, 1.0f, 0.0f, 0.0f}, {e.y, 0.0f, 1.0f, 0.0f},
         {e.z, 0.0f, 0.0f, 1.0f}, s.degree, h);
-    for (int c = 0; c < s.angular; ++c) {
-      T scale = 0.0f, tx = 0.0f, ty = 0.0f, tz = 0.0f;
-      for (int l = 1; l <= s.degree; ++l) {
-        for (int m = l * l - 1; m < l * (l + 2); ++m) {
-          const T a = s.inverse_average * drho[c * s.harmonics + m];
-          scale += a * h[m].v;
+    for (int start = 0; start < s.angular; start += Width) {
+      Cartesian<T> projected[Width] = {};
+      project_harmonics<Width>(s, e, h, drho, start, Width > 1 || edge_grad, projected);
+      for (int d = 0; d < Width; ++d) {
+        const int c = start + d;
+        const auto p = projected[d];
+        T value = 0.0f, derivative = 0.0f;
+        const int offset = (e.pair * s.angular + c) * s.angular_basis;
+        for (int k = 0; k < s.angular_basis; ++k) {
+          if (grads.angular) accumulate(grads.angular + offset + k, gradient(p.v * b[k]));
           if (edge_grad) {
-            tx += a * (h[m].x - l * h[m].v * e.x);
-            ty += a * (h[m].y - l * h[m].v * e.y);
-            tz += a * (h[m].z - l * h[m].v * e.z);
+            value += w.angular[offset + k] * b[k];
+            derivative += w.angular[offset + k] * db[k];
           }
         }
-      }
-      T value = 0.0f, derivative = 0.0f;
-      const int offset = (e.pair * s.angular + c) * s.angular_basis;
-      for (int k = 0; k < s.angular_basis; ++k) {
-        if (grads.angular) accumulate(grads.angular + offset + k, gradient(scale * b[k]));
         if (edge_grad) {
-          value += w.angular[offset + k] * b[k];
-          derivative += w.angular[offset + k] * db[k];
+          gx += p.v * derivative * e.x + p.x * (value / e.r);
+          gy += p.v * derivative * e.y + p.y * (value / e.r);
+          gz += p.v * derivative * e.z + p.z * (value / e.r);
         }
-      }
-      if (edge_grad) {
-        gx += scale * derivative * e.x + tx * (value / e.r);
-        gy += scale * derivative * e.y + ty * (value / e.r);
-        gz += scale * derivative * e.z + tz * (value / e.r);
       }
     }
   }

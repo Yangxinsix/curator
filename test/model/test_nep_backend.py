@@ -68,13 +68,15 @@ class HostProbe:
 
 def _model(backend, degree=4, typewise=False, mode="joint"):
     torch.manual_seed(74)
+    dimensions = {} if mode == "skin_default" else dict(
+        n_max_radial=3, n_max_angular=2, basis_size_radial=5,
+        basis_size_angular={"skin_shared": 5, "skin_long_angular": 7}.get(mode, 3),
+    )
     return NEP(
         species=["Si", "O"], avg_num_neighbors=3., cutoff=3. if mode == "skin" else 4.,
         angular_cutoff=4. if mode.startswith("skin") else 3.,
-        n_max_radial=3, n_max_angular=2, basis_size_radial=5,
-        basis_size_angular={"skin_shared": 5, "skin_long_angular": 7}.get(mode, 3),
         num_neurons=8, l_max=degree, include_q_222=degree >= 2, include_q_1111=degree != 2,
-        typewise_network=typewise, inference_backend=backend,
+        typewise_network=typewise, inference_backend=backend, **dimensions,
     )
 
 
@@ -167,7 +169,7 @@ def _compare(expected, actual):
     (4, False, "energy"), (3, True, "force"), (2, False, "hidden"),
     (4, False, "higher"), (3, True, "no_edge_grad"), (4, True, "empty"),
     (4, False, "skin"), (3, True, "skin_shared"),
-    (4, True, "skin_long_angular"), (4, False, "skin_short_angular"),
+    (4, True, "skin_long_angular"), (4, False, "skin_short_angular"), (4, False, "skin_default"),
 ])
 def test_cpu_native_math_and_updates(monkeypatch, host_probe, degree, typewise, mode):
     expected = _step(_model("reference", degree, typewise, mode), mode)
@@ -248,14 +250,16 @@ def test_native_scripted_checkpoint_keeps_reference_path():
     torch.testing.assert_close(result[p.energy], expected[p.energy])
 
 
-@pytest.mark.parametrize("width,typewise", [(30, False), (65, True)])
+@pytest.mark.parametrize("width,typewise,cutoff,angular_order", [
+    (30, False, 3., 6), (65, True, 3., 6), (30, False, 4., 6), (30, False, 4., 2),
+])
 @pytest.mark.skipif(os.getenv("CURATOR_TEST_CUDA") != "1", reason="set CURATOR_TEST_CUDA=1 to enable")
-def test_cuda_explicit_rows_readout(cuda_guard, width, typewise):
+def test_cuda_explicit_rows_readout(cuda_guard, width, typewise, cutoff, angular_order):
     # Three local atoms with rows ordered 2, 0, 1. Atom 1 is isolated.
-    # Include a ghost, an angular-only edge, and an inactive skin edge.
+    # Include a ghost, a split-cutoff edge, and an inactive skin edge.
     torch.manual_seed(91)
-    model = NEP(species=["O", "Si"], avg_num_neighbors=2., cutoff=3., angular_cutoff=4.,
-                typewise_network=typewise, num_neurons=width)
+    model = NEP(species=["O", "Si"], avg_num_neighbors=2., cutoff=cutoff, angular_cutoff=4.,
+                typewise_network=typewise, num_neurons=width, n_max_angular=angular_order)
     types = torch.tensor([0, 1, 1, 0])
     edges = torch.tensor([[2, 3], [2, 0], [2, 3], [0, 2], [0, 3]])
     diff = torch.tensor([[.3, .7, .5], [-1., -.3, .1], [4.1, 0., 0.],
@@ -270,7 +274,7 @@ def test_cuda_explicit_rows_readout(cuda_guard, width, typewise):
         rows = torch.tensor([2, 0, 1], device="cuda", dtype=torch.int32)
         center, neighbor = edges.T.contiguous().to("cuda", torch.int32)
         result = kernel(offsets, rows, center, neighbor, diff.detach().cuda(), types.cuda(),
-                        *(w.detach().contiguous().cuda() for w in weights), 3, 3., 4., 2.,
+                        *(w.detach().contiguous().cuda() for w in weights), 3, cutoff, 4., 2.,
                         model.l_max, model.include_q_222, model.include_q_1111, typewise, True)
         assert len(result) == 6 and result[3].numel() == 0
         actual = result[0].cpu(), result[1].cpu()

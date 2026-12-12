@@ -29,8 +29,12 @@ void run(const Shape& s, int n, const int64_t* rows, const int64_t* neighbors,
                drho.data() + c * s.harmonics);
     }
     for (int e = rows[i]; e < rows[i + 1]; ++e) {
-      edge_backward(s, w, edge(e), dd.data(), drho.data(), grads,
-                    edge_grad ? edge_grad + 3 * e : nullptr);
+      if (edge_grad && !grads.angular && s.angular == 7) {
+        edge_backward<7>(s, w, edge(e), dd.data(), drho.data(), grads, edge_grad + 3 * e);
+      } else {
+        edge_backward(s, w, edge(e), dd.data(), drho.data(), grads,
+                      edge_grad ? edge_grad + 3 * e : nullptr);
+      }
     }
   }
 }
