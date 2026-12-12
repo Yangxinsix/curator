@@ -16,7 +16,7 @@ from .common import (
     torch_load_compat,
 )
 from .deploy import deploy
-from .training_artifacts import save_training_manifest
+from .training_artifacts import resume_identity, save_training_manifest, training_inputs
 from .hydra_entrypoints import train, tmp_train, tmptrain
 from ..config_utils import command_config
 
@@ -208,7 +208,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             wrapper_transform_applied=loaded.wrapper_transform_applied,
         )
 
-    selected = find_best_model(source_path)
+    selected = find_best_model(source_path, resume=source_mode == "resume")
     if selected is None:
         raise FileNotFoundError(f"No checkpoint found at {source_path}.")
     model_path = selected[0]
@@ -470,13 +470,15 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
 
     log.debug(f"Instantiating trainer <{config.trainer._target_}>")
     trainer, management = make_trainer(config.trainer)
+    inputs = training_inputs(datamodule)
+    management.identity = resume_identity(config, datamodule, inputs)
     task.schedule_before_checkpoint = True
     if isinstance(trainer.logger, WandbLogger):
         os.makedirs(trainer.logger.save_dir + "/wandb", exist_ok=True)
 
     trainer.fit(model=task, datamodule=datamodule, ckpt_path=loaded.resume_from)
 
-    save_training_manifest(config, datamodule, task.model, trainer=trainer, management=management)
+    save_training_manifest(config, datamodule, task.model, trainer=trainer, management=management, inputs=inputs)
     if config.deploy_model and trainer.is_global_zero:
         callback = trainer.checkpoint_callback
         best_path = callback.best_model_path if callback is not None else None

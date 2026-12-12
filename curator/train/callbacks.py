@@ -29,7 +29,7 @@ class ValidationScheduler(Callback):
         if self.scheduler is None or trainer.sanity_checking or trainer.state.fn != "fit":
             return
         if getattr(pl_module, "schedule_before_checkpoint", False):
-            if pl_module._pending_batches:
+            if trainer.fast_dev_run or pl_module._pending_batches:
                 return
             from curator.core.training import Monitor
 

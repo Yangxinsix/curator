@@ -3,8 +3,10 @@ from dataclasses import replace
 from math import isfinite
 from pathlib import Path
 
+from omegaconf import OmegaConf
+
 from curator.core.artifacts import git_revision, training_paths, write_json
-from curator.core.index import file_fingerprint
+from curator.core.index import file_fingerprint, fingerprint
 from curator.core.training import Monitor, Validation, training_record
 
 
@@ -32,6 +34,53 @@ def _inputs(dm):
     if stats is not None:
         summary = {k: v for k, v in stats.to_dict().items() if k != "fits"}
     return dict(splits=splits, sources=fingerprints, statistics=summary)
+
+
+def training_inputs(dm):
+    if hasattr(dm, "domain_modules"):
+        return {name: _inputs(child) for name, child in dm.domain_modules.items()}
+    return _inputs(dm)
+
+
+def resume_identity(config, dm, inputs):
+    """Keep compact, relocatable checks in a Lightning checkpoint."""
+    modules = getattr(dm, "domain_modules", {"default": dm})
+    data, samplers = {}, {}
+    for name, module in modules.items():
+        record = inputs[name] if hasattr(dm, "domain_modules") else inputs
+        sources = {
+            key: [(file["sha256"], file.get("slice")) for file in files]
+            for key, files in record["sources"].items() if isinstance(files, list)
+        }
+        data[name] = dict(sources=sources, splits=record["splits"])
+        samplers[name] = {key: getattr(module, key, None) for key in (
+            "batch_size", "val_batch_size", "shuffle", "bucket_seed", "bucket_width", "bucket_by_pbc",
+            "max_atoms_per_batch", "max_edges_per_batch", "max_neighbors", "cutoff",
+        )}
+        buckets = getattr(module, "_buckets", None)
+        samplers[name]["buckets"] = OmegaConf.to_container(buckets, resolve=True) if OmegaConf.is_config(buckets) else buckets
+    task = OmegaConf.to_container(config.task, resolve=True)
+    train = OmegaConf.to_container(config.trainer, resolve=True)
+    ema = [entry for entry in train.get("callbacks") or []
+           if entry and entry.get("_target_") == "curator.train.ExponentialMovingAverage"]
+    optimizer = {key: task.get(key) for key in (
+        "optimizer", "optimizer_groups", "scheduler", "scheduler_monitor", "warmup_steps",
+    )}
+    optimizer.update({key: train.get(key) for key in (
+        "gradient_clip_val", "gradient_clip_algorithm", "precision",
+    )})
+    return {
+        "dataset": fingerprint(data),
+        "sampler": fingerprint(dict(order=list(modules), domains=samplers, seed=config.get("seed"),
+                                    devices=train.get("devices", 1), nodes=train.get("num_nodes", 1),
+                                    accumulation=train.get("accumulate_grad_batches", 1))),
+        "model": fingerprint(dict(model=OmegaConf.to_container(config.model, resolve=True),
+                                  finetune=config.get("finetune"))),
+        "objective": fingerprint(dict(outputs=task.get("outputs"), normalize=task.get("normalize_domain_loss"),
+                                      per_atom=task.get("energy_per_atom_loss"), loss_weights=task.get("loss_weights"),
+                                      weights=dict(getattr(dm, "domain_weights", {})))),
+        "optimizer": fingerprint(dict(optimizer, ema=ema)),
+    }
 
 
 def _lightning_record(run, dm, trainer, management, best, last):
@@ -63,22 +112,20 @@ def _lightning_record(run, dm, trainer, management, best, last):
     )
 
 
-def save_training_manifest(config, dm, model, *, trainer=None, best_path=None, management=None, training=None):
+def save_training_manifest(config, dm, model, *, trainer=None, best_path=None,
+                           management=None, training=None, inputs=None):
     """Write once on rank zero, after restoring the actual model and fitting."""
     if trainer is not None and not trainer.is_global_zero:
         return
     import torch
 
     run = Path(config.run_path)
-    if hasattr(dm, "domain_modules"):
-        data = {name: _inputs(child) for name, child in dm.domain_modules.items()}
-    else:
-        data = _inputs(dm)
-        if data["splits"]:
-            path = run / "split.json"
-            original = getattr(dm, "split_file", None)
-            if original is None or Path(original).resolve() != path.resolve():
-                write_json(path, data["splits"], atomic=True)
+    data = inputs if inputs is not None else training_inputs(dm)
+    if not hasattr(dm, "domain_modules") and data["splits"]:
+        path = run / "split.json"
+        original = getattr(dm, "split_file", None)
+        if original is None or Path(original).resolve() != path.resolve():
+            write_json(path, data["splits"], atomic=True)
     last_path = None
     if trainer is not None and trainer.checkpoint_callback is not None:
         best_path = trainer.checkpoint_callback.best_model_path or None

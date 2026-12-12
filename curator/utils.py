@@ -297,8 +297,8 @@ def load_models(
     
     return models
 
-def find_best_model(run_path: Union[str, Path]) -> Optional[Tuple[Path, Optional[float]]]:
-    """Select a Torch checkpoint and its monitored score, if known."""
+def find_best_model(run_path: Union[str, Path], *, resume=False) -> Optional[Tuple[Path, Optional[float]]]:
+    """Prefer an explicit file, otherwise select ranked weights or the recorded restart point."""
     run_path = Path(run_path)
     if run_path.is_file():
         return run_path, None
@@ -317,6 +317,16 @@ def find_best_model(run_path: Union[str, Path]) -> Optional[Tuple[Path, Optional
     try:
         training = training_section(read_json(run / "manifest.json"), backend="torch")
         artifacts = as_dict(training.get("artifacts"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        training, artifacts = {}, {}
+    if resume and "last_checkpoint" in artifacts:
+        last = artifacts["last_checkpoint"]
+        if not last or not training.get("resumable", True):
+            raise ValueError("This training manifest has no resumable last checkpoint.")
+        if not is_checkpoint(run / last):
+            raise FileNotFoundError(f"Recorded last checkpoint unavailable in {directory}: {last}")
+        return run / last, None
+    try:
         source = artifacts.get("best_checkpoint")
         if "best_checkpoint" in artifacts and source is None:
             # A new run can reach a step limit before the first validation.

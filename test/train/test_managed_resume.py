@@ -7,7 +7,8 @@ from pathlib import Path
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.io import write
-from pytorch_lightning.callbacks import EarlyStopping
+import pytest
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 import torch
 
 from curator.commands.train import run_train_config
@@ -16,7 +17,20 @@ from curator.train.callbacks import ValidationScheduler
 from curator.utils import find_best_model
 
 
-def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch):
+def test_custom_lightning_policies_keep_their_own_hooks(tmp_path):
+    from curator.train.management import make_trainer
+
+    cfg = read_user_config({"run_path": str(tmp_path), "trainer": {"accelerator": "cpu", "callbacks": {
+        "model_checkpoint": {"save_top_k": 2}, "early_stopping": {"stopping_threshold": .05},
+    }}})
+    trainer, run = make_trainer(cfg.trainer)
+    assert type(trainer.checkpoint_callback) is ModelCheckpoint
+    assert type(trainer.early_stopping_callback) is EarlyStopping
+    assert run.policy.checkpoint is None and run.policy.early_stopping is None
+
+
+@pytest.mark.parametrize("interval", [1.0, 2])
+def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch, interval):
     # The validation bonds are outside PaiNN's cutoff. The model learns on
     # short bonds, but its validation forces stay zero, giving an exact tie.
     frames = []
@@ -39,7 +53,8 @@ def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch):
                      "train_val_split": "sequential", "bucket_seed": 3407, "max_atoms_per_batch": 4},
             "model": {"representation": {"num_interactions": 1, "num_features": 8, "num_basis": 4}},
             "task": {"optimizer": {"lr": .001}, "scheduler": {"patience": 0, "factor": .5}},
-            "trainer": {"accelerator": "cpu", "max_epochs": epochs, "enable_progress_bar": False,
+            "trainer": {"accelerator": "cpu", "max_epochs": epochs, "val_check_interval": interval,
+                        "enable_progress_bar": False,
                         "enable_model_summary": False},
             "model_path": {"mode": "resume", "path": str(resume)} if resume else None,
         })
@@ -63,6 +78,9 @@ def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch):
         assert schedule["scheduler"]["last_epoch"] == epochs
         assert schedule["scheduler"]["_last_lr"] == [group["lr"] for group in groups]
         record = manifest["training"]
+        assert record["resumable"]
+        assert record["artifacts"]["last_checkpoint"] == "model_path/last.ckpt"
+        assert find_best_model(run, resume=True) == (last, None)
         assert record["progress"]["validation"] == epochs
         assert record["monitor"]["best_validation"] == 1
         assert record["monitor"]["best"] == record["monitor"]["value"]
@@ -73,7 +91,7 @@ def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch):
 
     _, _, full = fit("full", 4)
     first_best, restart, _ = fit("split", 2)
-    resumed_best, _, resumed = fit("resumed", 4, restart)
+    resumed_best, _, resumed = fit("resumed", 4, tmp_path / "split")
     assert full["AtomsDataModule"] == resumed["AtomsDataModule"]
     torch.testing.assert_close(full["state_dict"], resumed["state_dict"], rtol=0, atol=0)
     opt, restored = full["optimizer_states"][0], resumed["optimizer_states"][0]
@@ -90,3 +108,8 @@ def test_plateau_and_ranking_survive_epoch_resume(tmp_path, monkeypatch):
     assert find_best_model(new_run) == (resumed_best, full["callbacks"]["TrainingManager"]["state"]["best"])
     assert resumed_best.resolve().parent == new_run / "model_path"
     assert resumed_best.read_bytes() == first_best.read_bytes()
+
+    # The same indices and file name can refer to different observations.
+    write(dataset, frames[::-1])
+    with pytest.raises(ValueError, match="dataset changed"):
+        fit("wrong-data", 4, restart)

@@ -24,6 +24,15 @@ class ModelCheckpoint(pl.callbacks.ModelCheckpoint):
             return
         super().on_validation_end(trainer, pl_module)
 
+    def on_train_epoch_end(self, trainer, pl_module):
+        event = self.management.event
+        if event is not None and event.eligible and event.global_step == trainer.global_step:
+            return super().on_train_epoch_end(trainer, pl_module)
+        # The final batch can fall between validations. Ask Lightning for
+        # a restart point without ranking stale validation scores again.
+        if self.save_last is True and not trainer.fast_dev_run and not pl_module._pending_batches:
+            self._save_last_checkpoint(trainer, self._monitor_candidates(trainer))
+
     def check_monitor_top_k(self, trainer, current=None):
         run = self.management
         if current is None or run.event is None or run.event.global_step != trainer.global_step:
@@ -65,7 +74,7 @@ def make_trainer(config):
         entry = matches[0]
         if set(entry) - supported - {"_target_"} or not str(entry.get("monitor")).startswith("val_"):
             continue
-        if entry.get("save_top_k", 1) != 1 or "://" in str(entry.get("dirpath")):
+        if entry.get("save_top_k", 1) != 1 or entry.get("save_last") == "link" or "://" in str(entry.get("dirpath")):
             continue
         entry["_target_"] = __name__ + "." + kind
         if kind == "EarlyStopping":
@@ -119,6 +128,7 @@ class TrainingManager(pl.Callback):
             min_epochs=trainer.min_epochs or 0,
         )
         self.state = TrainingState()
+        self.identity = {}
         self.decision = Decision()
         self.event = None
         self.batches = self.updates = 0
@@ -126,12 +136,15 @@ class TrainingManager(pl.Callback):
         self._hook = None
 
     def state_dict(self):
-        return dict(policy=asdict(self.policy), state=asdict(self.state),
+        return dict(policy=asdict(self.policy), state=asdict(self.state), identity=self.identity,
                     batches=self.batches, updates=self.updates)
 
     def load_state_dict(self, state_dict):
         if state_dict["policy"] != asdict(self.policy):
             raise ValueError("Cannot resume with a changed validation policy. Use weights mode for a new run.")
+        for key, digest in state_dict.get("identity", {}).items():
+            if digest != self.identity.get(key):
+                raise ValueError(f"Cannot resume Torch checkpoint: {key} changed. Use weights mode for a new run.")
         self.state = TrainingState(**state_dict["state"])
         self.batches = state_dict["batches"]
         self.updates = state_dict["updates"]

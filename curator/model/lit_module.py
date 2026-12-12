@@ -580,13 +580,9 @@ class LitNNP(pl.LightningModule):
         )
 
     def _schedule_at_validation(self):
-        # The CLI owns its plateau schedule at full validation boundaries.
-        # Direct Lightning users retain their native epoch scheduler ordering.
-        return self._uses_cross_epoch_validation() or (
-            getattr(self, "schedule_before_checkpoint", False)
-            and self.trainer.val_check_interval == 1.0
-            and self.trainer.check_val_every_n_epoch == 1
-        )
+        # The CLI schedules plateau reductions before saving, at each
+        # completed validation. Direct Lightning users keep their ordering.
+        return self._uses_cross_epoch_validation() or getattr(self, "schedule_before_checkpoint", False)
 
     def configure_callbacks(self):
         if self.scheduler is not None and self._schedule_at_validation():

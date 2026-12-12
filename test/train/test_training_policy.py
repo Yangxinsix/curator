@@ -56,6 +56,12 @@ def test_improvement_resets_patience_at_min_epochs():
 
 
 def test_empty_and_nonfinite_observations_cannot_rank():
+    with pytest.raises(ValueError, match="no valid observations"):
+        Monitor().value({"val_total_loss": 0., "val_total_count": 0})
+    with pytest.raises(ValueError, match="no valid observations"):
+        Monitor("val_forces_loss/dataloader_idx_1").value(
+            {"val_forces_loss/dataloader_idx_1": 0., "val_forces_count/dataloader_idx_1": 0}
+        )
     name = "val_forces_rmse_global"
     empty = summarize({"unlabeled": {"forces": (0., 0., 0)}})
     assert empty == {"val_forces_component_count_global": 0}

@@ -64,14 +64,14 @@ def metric_info(name, metrics, properties, *, engine, domains):
         if not name.startswith(prefix):
             continue
         metric = name[len(prefix):]
-        score, _, _ = metric.partition("_")
-        if score.partition("/")[0] not in ("mae", "rmse"):
+        score = metric.partition("/")[0].partition("_")[0]
+        if score not in ("mae", "rmse"):
             break
         unit = UNITS.get(properties[target])
         if unit and metric.startswith(("mae_pa", "rmse_pa")):
             unit += "/atom"
         if metric.endswith("_global") or "/domain/" in metric:
-            suffix = metric[len(score.partition("/")[0]):]
+            suffix = metric[len(score):]
             return dict(aggregation="valid_components", unit=unit,
                         count=metrics.get(prefix + "component_count" + suffix))
         return dict(aggregation="configured", unit=unit)

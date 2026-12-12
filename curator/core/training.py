@@ -11,7 +11,7 @@ class Monitor:
     mode: str = "min"
 
     def __post_init__(self):
-        if not self.name or self.mode not in ("min", "max"):
+        if not isinstance(self.name, str) or not self.name.strip() or self.mode not in ("min", "max"):
             raise ValueError("A monitor requires a metric name and mode 'min' or 'max'")
 
     def value(self, metrics):

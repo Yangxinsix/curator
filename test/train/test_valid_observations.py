@@ -183,6 +183,51 @@ def test_lightning_accumulation_and_epoch_metrics_match_full_batch(batch_size, a
         assert split_metrics[f"{stage}_forces_count"] == 9
 
 
+@pytest.mark.parametrize("interval", [1, 2])
+def test_managed_empty_window_and_short_tail_count_only_real_updates(tmp_path, interval):
+    from functools import partial
+    from torch.utils.data import DataLoader
+    from curator.config_utils import read_user_config
+    from curator.model.lit_module import LitNNP
+    from curator.train import ExponentialMovingAverage
+    from curator.train.management import make_trainer
+
+    def train_batch(items):
+        batch = collate_atoms_data(items)
+        batch["graph_mask"] = batch[p.n_atoms] == 3
+        return batch
+
+    def val_batch(items):
+        batch = collate_atoms_data(items)
+        # First completed window leaves x = 1, an exact match. The short
+        # final window updates x and must not replace the earlier best.
+        batch[p.forces].copy_(predict(batch, torch.tensor(1.))[p.forces])
+        return batch
+
+    config = read_user_config({
+        "run_path": str(tmp_path), "device": "cpu", "monitor": "val_forces_rmse_global",
+        "trainer": {"accelerator": "cpu", "logger": False, "max_epochs": 1,
+                    "enable_progress_bar": False, "enable_model_summary": False,
+                    "num_sanity_val_steps": 1, "accumulate_grad_batches": 2, "val_check_interval": interval},
+    })
+    task = LitNNP(model(), outputs(), partial(torch.optim.AdamW, lr=.001, weight_decay=.2))
+    task.save_configuration(config)
+    trainer, run = make_trainer(config.trainer)
+    trainer.fit(task, DataLoader(samples(), batch_size=1, collate_fn=train_batch),
+                DataLoader(samples(), batch_size=3, collate_fn=val_batch))
+    ema = next(c for c in trainer.callbacks if isinstance(c, ExponentialMovingAverage))
+    assert (run.batches, trainer.global_step, run.updates, ema.ema.num_updates) == (3, 2, 1, 1)
+    checks = 2 if interval == 1 else 1
+    assert run.state.last_validation == checks and run.state.best_validation == 1
+    assert run.state.best == 0 and run.state.bad_epochs == checks - 1
+    checkpoint = trainer.checkpoint_callback
+    best = torch.load(checkpoint.best_model_path, map_location="cpu", weights_only=False)
+    last = torch.load(checkpoint.last_model_path, map_location="cpu", weights_only=False)
+    assert best["global_step"] == 1 and last["global_step"] == 2
+    assert best["callbacks"][run.state_key]["updates"] == 0
+    assert last["callbacks"][run.state_key]["updates"] == 1
+
+
 def test_lightning_no_observations_no_adamw_decay_or_ema_step():
     x, metrics, updates = fit(3, 1, graph_mask=torch.zeros(3, dtype=torch.bool))
     assert x == 1. and updates == 0
