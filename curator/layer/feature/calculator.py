@@ -75,11 +75,30 @@ class FeatureCalculator(nn.Module):
         if self.compute_maha_dist and properties.maha_dist not in self.model_outputs:
             self.model_outputs.append(properties.maha_dist)
 
+    def image_indices(self, data: properties.Type, rows: int) -> torch.Tensor:
+        """Associate readout rows with structures, including edge-level adapters."""
+        image_idx = data[properties.image_idx]
+        if not self.extractor.edge_readout:
+            if rows != image_idx.numel():
+                raise ValueError("Expected one readout row per atom. For edge features use target_layer='edge_readout'.")
+            return image_idx
+        edges = data.get(properties.edge_idx)
+        if edges is None or rows != len(edges):
+            raise ValueError("Expected one readout row per supplied edge.")
+        edge_idx = image_idx[edges[:, 0]]
+        counts = torch.bincount(edge_idx, minlength=len(data[properties.n_atoms]))
+        if not counts.all() or (edge_idx[1:] < edge_idx[:-1]).any():
+            raise ValueError("Edge readouts require at least one edge per structure in batch order.")
+        return edge_idx
+
     def extract(self, data: properties.Type, predict: bool = False) -> ExtractedFeatures:
         feature_data = self.extractor(data, predict=predict)
+        feats = feature_data[properties.feature]
+        if not feats:
+            raise ValueError(f"No features captured at target layer {self.extractor.target_layer!r}.")
         return ExtractedFeatures(
-            image_idx=data[properties.image_idx],
-            feats=feature_data[properties.feature],
+            image_idx=self.image_indices(data, len(feats[0])),
+            feats=feats,
             grads=feature_data[properties.gradient],
             atomic_numbers=data.get(properties.atomic_numbers),
             num_atoms=data.get(properties.n_atoms),
@@ -154,6 +173,8 @@ class FeatureCalculator(nn.Module):
         image_idx = None
         reduction = None
         if kernel.startswith("local_"):
+            if self.extractor.edge_readout:
+                raise ValueError("Local Mahalanobis scoring requires atom readouts. Use a pooled edge feature.")
             image_idx = self._build_image_idx(dataset)
             reduction = "mean"
         stats = FeatureStatistics(
