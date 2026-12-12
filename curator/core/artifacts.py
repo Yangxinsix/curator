@@ -144,3 +144,19 @@ def error_result(
     }
     payload.update(extra)
     return payload
+
+
+def git_revision() -> str | None:
+    """Identify the source checkout, or an explicitly recorded wheel revision."""
+    import subprocess
+
+    checkout = Path(__file__).resolve().parents[2]
+    if (checkout / ".git").exists():
+        try:
+            return subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=checkout, text=True,
+                stderr=subprocess.DEVNULL, timeout=3,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return os.environ.get("CURATOR_GIT_COMMIT")
