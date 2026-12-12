@@ -98,12 +98,16 @@ class ChargeEquilibration(nn.Module):
 
         # Project onto the requested charge of each physical system. A bucket
         # may contain empty slots and a final graph containing only dummy atoms.
-        summed = scatter_add(charge, index, dim=0, dim_size=counts.numel())
+        # The forward and backward projections both subtract a per-system
+        # mean. Reduce and subtract in higher precision to limit cancellation
+        # in the nearly zero gradient of the shared charge bias.
+        raw = charge.float() if charge.device.type == "mps" else charge.double()
+        summed = scatter_add(raw, index, dim=0, dim_size=counts.numel())
         total = torch.zeros_like(summed)
         if properties.total_charge in data:
-            total = torch.where(counts > 0, data[properties.total_charge].reshape(-1), 0.0)
+            total = torch.where(counts > 0, data[properties.total_charge].reshape(-1).to(raw), 0.0)
         correction = (total - summed) / counts.clamp_min(1)
-        charge = charge + correction[index]
+        charge = (raw + correction[index]).to(charge)
         if active is not None:
             charge = torch.where(active, charge, 0.0)
         data[properties.atomic_charge] = charge

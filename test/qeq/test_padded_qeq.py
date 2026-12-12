@@ -74,6 +74,29 @@ def test_padded_painn_qeq_preserves_charges_forces_and_training_gradients(charge
     assert not padded_grad_pos[~node].count_nonzero()
 
 
+def test_float32_charge_projection_cancels_graph_offsets_in_both_directions():
+    data = {k: v.float() if torch.is_tensor(v) and v.is_floating_point() else v
+            for k, v in _batch(True).items()}
+    data = PairwiseDistance(compute_distance_from_R=True)(data)
+    active = data["node_mask"]
+    raw = torch.full(active.shape, float("nan"), dtype=torch.float32)
+    raw[active] = torch.tensor([2., 3., 4., 5., 6.])
+    data[p.atomic_charge] = raw.requires_grad_()
+    data[p.node_embedding] = raw.new_ones((len(raw), 4))
+    data[p.energy] = torch.zeros_like(data[p.total_charge])
+    module = ChargeEquilibration(4, cutoff=3., k_cutoff=2., compute_forces=False).float()
+    charge = module(data)[p.atomic_charge]
+    # The two physical systems have total charges +1 and -1. In the
+    # backward pass the projection subtracts each system's mean gradient.
+    weights = raw.new_tensor([2., 4., 5., 6., 8.])
+    grad, = torch.autograd.grad(charge[active] @ weights, raw)
+    for result, values in ((charge, [0., 1., -4/3, -1/3, 2/3]),
+                           (grad, [-1., 1., -4/3, -1/3, 5/3])):
+        torch.testing.assert_close(result[active], raw.new_tensor(values),
+                                   rtol=torch.finfo(raw.dtype).eps, atol=0)
+        assert not result[~active].count_nonzero()
+
+
 def test_ewald_masks_charges_and_zero_distance_edges_before_division():
     module = EwaldSummation(cutoff=3., k_cutoff=2.)
     data = PairwiseDistance(compute_distance_from_R=True)(_batch(True))
