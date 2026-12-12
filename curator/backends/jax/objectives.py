@@ -5,8 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 
-OUTPUTS = ("energy", "atomic_energy", "atomic_charge", "forces", "residual_forces", "stress", "virial", "energy_hessian",
-           "energy_hessian_sampled", "energy_hessian_projected")
+OUTPUTS = ("energy", "atomic_energy", "atomic_charge", "forces", "residual_forces", "stress", "virial",
+           "energy_hessian", "energy_hessian_sampled", "energy_hessian_projected")
 _LOSSES = {"MSELoss": "mse", "L1Loss": "mae", "HuberLoss": "huber", "SmoothL1Loss": "smooth_l1",
            "VectorL2MAELoss": "vector_mae", "VectorHuberLoss": "vector_huber"}
 
@@ -23,6 +23,8 @@ class Target:
     only_train: bool = False
     is_penalty: bool = False
     domain_loss: str | None = None
+    per_atom_metrics: bool = False
+    per_species_metrics: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "prediction", self.prediction or self.name)
@@ -91,10 +93,16 @@ def from_config(cfg):
                 label = "teacher_energy_hessian_projected"
         loss, reduction, delta = _loss(out.get("loss_fn") or {})
         per_atom = prop == "energy" and not distill and task.get("energy_per_atom_loss", True)
+        metrics = out.get("metrics") or {}
+        if isinstance(metrics, Mapping):
+            metrics = metrics.values()
+        classes = {m.get("_target_", "").split(".")[-1] for m in metrics if isinstance(m, Mapping)}
         target = Target(
-            name, prop, label, bool(out.get("per_atom_loss", per_atom)), loss,
-            out.get("reduction", reduction), delta, bool(out.get("only_train", distill)),
-            bool(out.get("is_penalty", False)), mode,
+            name, prediction=prop, label=label, per_atom=bool(out.get("per_atom_loss", per_atom)),
+            loss=loss, reduction=out.get("reduction", reduction), delta=delta,
+            only_train=bool(out.get("only_train", distill)), is_penalty=bool(out.get("is_penalty", False)),
+            domain_loss=mode, per_atom_metrics=bool(classes & {"PerAtomMAE", "PerAtomRMSE"}),
+            per_species_metrics=bool(classes & {"PerSpeciesMAE", "PerSpeciesRMSE"}),
         )
         targets.append(target)
         default = 100. if prop == "forces" else 1.
@@ -169,13 +177,14 @@ def _index(batch, prop):
     return image[None, :, None]
 
 
-def valid_mask(batch, target):
+def valid_mask(batch, target, *, truth=None):
     """Effective scalar observations, independently of graph and domain weights."""
     import jax.numpy as jnp
     from .observables import node_mask, sampled_rows, volume
 
     prop = target.prediction
-    truth = reference(batch, target)
+    if truth is None:
+        truth = reference(batch, target)
     if not target.is_penalty and target.label not in batch.get("targets", {}):
         return jnp.zeros_like(truth, dtype=bool)
     image = batch["_image_index"]
@@ -203,11 +212,11 @@ def valid_mask(batch, target):
     return valid
 
 
-def _layout(batch, target):
+def _layout(batch, target, truth=None):
     import jax.numpy as jnp
 
     graph = _index(batch, target.prediction)
-    valid = valid_mask(batch, target)
+    valid = valid_mask(batch, target, truth=truth)
     if target.loss.startswith("vector_"):
         valid, graph = valid.all(axis=-1), graph.squeeze(axis=-1)
     weight = batch.get("weight", jnp.ones_like(batch["n_atoms"]))
@@ -290,7 +299,7 @@ def errors(predictions, batch, calibration, targets=None):
         truth = reference(batch, target)
         if value.shape != truth.shape:
             raise ValueError(f"{target.name}: expected label shape {value.shape}, got {truth.shape}")
-        valid, graph, weight = _layout(batch, target)
+        valid, graph, weight = _layout(batch, target, truth)
         components = valid[..., None] if target.loss.startswith("vector_") else valid
         if target.is_penalty:
             residual = jnp.where(components, value, 0.)
@@ -302,7 +311,7 @@ def errors(predictions, batch, calibration, targets=None):
             residual = residual / divisor
         mode = target.domain_loss
         if mode == "auto":
-            mode = "physical" if jnp.ndim(calibration.scale) else None
+            mode = "physical" if jnp.asarray(calibration.scale).ndim else None
         if mode and not target.is_penalty and prop != "atomic_charge":
             # Match Torch LitNNP's weighting after computing the standardized loss.
             scale = graph_value(calibration.scale, batch)[graph]
