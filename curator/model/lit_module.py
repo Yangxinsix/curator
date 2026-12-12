@@ -3,6 +3,7 @@ import os
 from torch import nn
 from typing import List, Optional, Dict, Type, Any, Union, Tuple
 from curator.data import properties
+from curator.core.validation import summarize
 from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
 from curator.train.reduction import EpochSummary, combine_losses, loss_fn
@@ -253,9 +254,17 @@ class LitNNP(pl.LightningModule):
     def _log_epoch(self, stage):
         summaries = self._summaries.pop(stage, {})
         totals = []
+        physical = {}
+        if stage == "val" and summaries and None not in summaries:
+            modules = self.trainer.datamodule.domain_modules
+            domains = [(str(name), len(dm.val_dataset)) for name, dm in modules.items()
+                       if dm.val_dataset is not None]
         for idx, state in summaries.items():
             suffix = "" if idx is None else f"/dataloader_idx_{idx}"
             values = state.compute()
+            if stage == "val":
+                domain = "default" if idx is None else domains[idx][0]
+                physical[domain] = state.physical_totals()
             for name, value in values.items():
                 self.log(
                     f"{name}{suffix}", value, on_step=False, on_epoch=True,
@@ -265,14 +274,15 @@ class LitNNP(pl.LightningModule):
         if stage == "train" and summaries and None not in summaries:
             # max_size_cycle contributes one weighted objective per domain.
             self.log("train_total_loss", sum(totals), on_epoch=True, batch_size=1)
-        if stage == "val" and summaries and None not in summaries:
-            # Retain the existing validation policy: weight domains by dataset size.
-            dm = self.trainer.datamodule
-            sizes = [len(module.val_dataset) for module in dm.domain_modules.values()
-                     if module.val_dataset is not None]
+        if physical and None not in summaries:
+            # Keep the historical structure-weighted objective for old monitors.
+            sizes = [domains[idx][1] for idx in summaries]
             if sum(sizes):
                 self.log("val_total_loss", sum(v * n for v, n in zip(totals, sizes)) / sum(sizes),
                          on_epoch=True, batch_size=1)
+        for name, value in summarize(physical).items():
+            self.log(name, totals[0].new_tensor(value, dtype=torch.float64),
+                     on_step=False, on_epoch=True, add_dataloader_idx=False, batch_size=1)
 
     def training_step(self, batch: Dict, batch_idx: int) -> torch.Tensor:
         # Each loader/domain contributes a separate objective. Within a domain

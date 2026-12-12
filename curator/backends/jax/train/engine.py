@@ -12,6 +12,7 @@ import optax
 from omegaconf import OmegaConf
 
 from curator.core.artifacts import ensure_dir, git_revision, to_jsonable, write_json
+from curator.core.validation import summarize
 from .. import checkpoint, models
 from ..data import capacities, datasets, plan, read_frames
 from ..models import finetune
@@ -38,11 +39,13 @@ def _accumulate(totals, parts):
 
 
 def _validate(predict, ema, streams, targets, weights, step, metric_specs):
-    results, totals, scalars = {}, {}, {}
+    results, totals, scalars, physical = {}, {}, {}, {}
     active = {t.name: weights[t.name] for t in targets}
     for i, (name, stream) in enumerate(streams.items()):
+        physical[name] = {}
         results[name], parts = measure_batches(
             predict, ema, stream.validation(targets, step), targets, weights, torchmetrics=metric_specs,
+            physical_totals=physical[name],
         )
         _accumulate(totals, parts)
         suffix = f"/dataloader_idx_{i}" if len(streams) > 1 else ""
@@ -58,6 +61,7 @@ def _validate(predict, ema, streams, targets, weights, step, metric_specs):
     if "total_loss" not in result or not math.isfinite(result["total_loss"]):
         raise ValueError("Validation requires a finite loss on labeled data")
     scalars["val_total_loss"] = result["total_loss"]
+    scalars.update(summarize(physical))
     return result, scalars
 
 

@@ -7,18 +7,12 @@ from functools import partial
 import jax
 import numpy as np
 
+from curator.core.validation import UNITS
 from . import objectives, observables, torchmetrics as cpu_metrics
 from ..data import collate
 
 
 _DEFAULT = (objectives.Target("energy", per_atom=True), objectives.Target("forces"))
-_UNITS = {
-    "energy": "eV", "atomic_energy": "eV", "atomic_charge": "e",
-    "forces": "eV/Angstrom", "residual_forces": "eV/Angstrom",
-    "stress": "eV/Angstrom^3", "virial": "eV",
-    "energy_hessian": "eV/Angstrom^2", "energy_hessian_sampled": "eV/Angstrom^2",
-    "energy_hessian_projected": "eV/Angstrom^2",
-}
 _NODE = {"atomic_energy", "atomic_charge", "forces", "residual_forces"}
 
 
@@ -203,7 +197,7 @@ def measure_batches(predict, params, batches, targets, weights, *, save_to=None,
         arrays = {key: np.concatenate([row[key] for row in records]) for key in records[0]}
         np.savez(save_to, **arrays)
 
-    result = {"num_structures": count, "units": {t.name: _UNITS[t.prediction] for t in targets}}
+    result = {"num_structures": count, "units": {t.name: UNITS[t.prediction] for t in targets}}
     for target in targets:
         key = target.name
         score = scores[key]

@@ -105,6 +105,9 @@ def test_global_force_metrics_skip_unlabeled_domain_and_partial_nan():
     for scores in results.values():
         for i, count in enumerate((6, 0, 2)):
             assert scores[f"val_forces_count/dataloader_idx_{i}"] == count
+            assert scores[f"val_forces_component_count/domain/{i}"] == count
+        assert "val_forces_rmse/domain/1" not in scores
+        assert scores["val_forces_rmse/domain/2"] == pytest.approx(np.sqrt(42.5))
         assert scores["val_forces_loss/dataloader_idx_0"] == pytest.approx(55 / (6 * 4))
         assert scores["val_forces_component_count_global"] == 8
         assert scores["val_forces_mae_global"] == pytest.approx(3.5)
