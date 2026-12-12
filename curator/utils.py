@@ -6,14 +6,14 @@ ensure_torch_safe_globals()
 from e3nn.util.jit import script
 from omegaconf import open_dict, OmegaConf, DictConfig, ListConfig
 from hydra.utils import instantiate
-from collections import abc
+from collections import ChainMap, abc
 import logging
 import re
 from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union, Dict, Literal
 import numpy as np
 
-from curator.data import properties
+from curator.data import NeighborListTransform, properties
 from .commands.common import log_logo
 from .config_utils import (
     _camel_to_snake, _dictify_field, _dictify_sequence_nodes, _infer_sequence_key,
@@ -54,12 +54,81 @@ def _copy_config(config_like: Optional[Union[DictConfig, dict]]) -> Optional[Dic
     return None
 
 
+def require_full_neighbor_list(model, *, data_config=None) -> None:
+    """Reject known training-time caps before replacing graphs with LAMMPS pairs.
+
+    Inspect the checkpoint's original data settings as well as the live model.
+    A graph probe after disabling internal neighbor lists cannot find a lost cap.
+    """
+    from omegaconf.errors import InterpolationResolutionError
+
+    def check(limit, location):
+        if limit is not None:
+            raise ValueError(
+                f"Cannot deploy {location}.max_neighbors={limit} with a full LAMMPS neighbor list. "
+                "The extra neighbors would change the trained model's graph."
+            )
+
+    def check_transform(transform, location):
+        if isinstance(transform, abc.Mapping):
+            check(transform.get("max_neighbors"), location)
+            neighbor = transform.get("neighbor_list")
+        else:
+            check(getattr(transform, "max_neighbors", None), location)
+            neighbor = getattr(transform, "neighbor_list", None)
+        if neighbor is not None and not isinstance(neighbor, str):
+            check_transform(neighbor, location + ".neighbor_list")
+
+    def data_path(mapping, key):
+        try:
+            return mapping.get(key)
+        except InterpolationResolutionError:
+            # A training data path may reference an environment variable that
+            # is absent at deployment. Don't resolve it to inspect shared caps.
+            return None
+
+    if isinstance(data_config, abc.Mapping):
+        # Mirror build_datamodule's shallow domain overrides. An explicit null
+        # can remove a shared limit, and string paths inherit shared defaults.
+        paths = data_path(data_config, "datapath")
+        domains = paths if isinstance(paths, abc.Mapping) and paths else (None,)
+        for name in domains:
+            entry = data_path(paths, name) if name is not None else None
+            data = ChainMap(entry, data_config) if isinstance(entry, abc.Mapping) else data_config
+            location = f"data.datapath.{name}" if name is not None else "data"
+            if data.get("data_type") == "Bamboo":
+                continue
+            if data.get("compute_neighbor_list", True):
+                check(data.get("max_neighbors"), location)
+            for i, transform in enumerate(data.get("transforms") or ()):
+                check_transform(transform, f"{location}.transforms[{i}]")
+
+    if isinstance(model, abc.Mapping):
+        # A new user config can replace the original input modules when
+        # reconstructing a state-dict checkpoint. Inspect the saved graph first.
+        inputs = model.get("input_modules") or ()
+        if isinstance(inputs, abc.Mapping):
+            inputs = inputs.values()
+        for i, layer in enumerate(inputs):
+            if isinstance(layer, abc.Mapping) and layer.get("compute_neighbor_list"):
+                check_transform(layer.get("batch_neighbor_list"), f"model.input_modules[{i}].batch_neighbor_list")
+    elif isinstance(model, torch.nn.Module):
+        for name, module in model.named_modules():
+            if isinstance(module, NeighborListTransform):
+                check(module.max_neighbors, name or "model")
+            batch_nl = getattr(module, "batch_nl", None)
+            if batch_nl is not None:
+                check_transform(batch_nl, f"{name or 'model'}.batch_nl")
+
+
 def load_trained_model(
     model_file: Union[str, Path],
     device = None,
     load_compiled: bool = True,
     load_weights_only: bool = False,
     cfg: Optional[DictConfig] = None,
+    *,
+    require_full_neighbors: bool = False,
 ) -> torch.nn.Module:
     """Load a trained model or checkpoint and return a torch.nn.Module."""
     from curator.layer.wrappers import get_config_wrapper_config, get_model_wrapper_config
@@ -69,6 +138,8 @@ def load_trained_model(
     from curator.model.external import is_external_model_spec, load_external_model
 
     model_file = Path(model_file)
+    if require_full_neighbors and cfg is not None:
+        require_full_neighbor_list(cfg.get("model"), data_config=cfg.get("data"))
 
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -106,6 +177,8 @@ def load_trained_model(
             model.to(device)
         except Exception:
             pass
+        if require_full_neighbors:
+            require_full_neighbor_list(model)
         return model
 
     _register_legacy_outputspec()
@@ -124,6 +197,8 @@ def load_trained_model(
 
     if isinstance(obj, torch.nn.Module):
         obj = _upgrade_legacy_checkpoint_model(obj)
+        if require_full_neighbors:
+            require_full_neighbor_list(obj)
         obj.to(device)
         return obj
 
@@ -131,6 +206,11 @@ def load_trained_model(
         raise TypeError(f"Unsupported checkpoint format at {model_file}.")
 
     stored_model = obj.get("model")
+    if require_full_neighbors:
+        original = stored_model if isinstance(stored_model, torch.nn.Module) else (
+            obj.get("model_params") or obj.get("model_cfg")
+        )
+        require_full_neighbor_list(original, data_config=obj.get("data_params"))
     if isinstance(stored_model, torch.nn.Module):
         stored_model = _upgrade_legacy_checkpoint_model(stored_model)
         obj["model"] = stored_model
@@ -203,6 +283,8 @@ def load_trained_model(
         )
     if "energy_derivative_scaling_version" in obj and hasattr(model, "set_energy_derivative_scaling"):
         model.set_energy_derivative_scaling(obj["energy_derivative_scaling_version"])
+    if require_full_neighbors:
+        require_full_neighbor_list(model)
     model.to(device)
     return model
 
@@ -213,19 +295,26 @@ def load_model(
     load_compiled: bool = True,
     load_weights_only: bool = False,
     cfg: Optional[DictConfig] = None,
+    *,
+    require_full_neighbors: bool = False,
 ) -> torch.nn.Module:
     if isinstance(model_file, str):
         from curator.model.adapter import is_external_model_spec, load_external_model
 
         if is_external_model_spec(model_file):
-            return load_external_model(model_file, device=device)
+            model = load_external_model(model_file, device=device)
+            if require_full_neighbors:
+                require_full_neighbor_list(model, data_config=cfg.get("data") if cfg is not None else None)
+            return model
     return load_trained_model(
         model_file,
         device=device,
         load_compiled=load_compiled,
         load_weights_only=load_weights_only,
         cfg=cfg,
+        require_full_neighbors=require_full_neighbors,
     )
+
 
 def load_models(
     model_like: Union[str, Path, torch.nn.Module, List[Union[str, Path, torch.nn.Module]]],
@@ -233,6 +322,8 @@ def load_models(
     load_compiled: bool = True,
     load_weights_only: bool = False,
     cfg: Optional[DictConfig] = None,
+    *,
+    require_full_neighbors: bool = False,
 ) -> List[torch.nn.Module]:
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -249,53 +340,34 @@ def load_models(
     if all(isinstance(m, torch.nn.Module) for m in model_like):
         models = list(model_like)
         for m in models:
+            if require_full_neighbors:
+                require_full_neighbor_list(m, data_config=cfg.get("data") if cfg is not None else None)
             try:
                 m.to(device)
             except Exception:
                 pass
         return models
     
-    # paths or run dirs
-    models: List[torch.nn.Module] = []
-    for m in model_like:
-        if isinstance(m, (str, Path)):
-            if isinstance(m, str):
-                from curator.model.adapter import is_external_model_spec, load_external_model
+    # Resolve run directories once. load_model also handles external model specs.
+    from curator.model.adapter import is_external_model_spec
 
-                if is_external_model_spec(m):
-                    models.append(load_external_model(m, device=device))
-                    continue
-            p = Path(m)
-            if p.is_file():
-                models.append(
-                    load_model(
-                        p,
-                        device,
-                        load_compiled,
-                        load_weights_only=load_weights_only,
-                        cfg=cfg,
-                    )
-                )
-                continue
-            best_info = find_best_model(p)
-            if best_info is None:
-                raise FileNotFoundError(
-                    f"Could not find a model file in '{p}'. Expected a file path or a run directory."
-                )
-            best, _ = best_info
-            models.append(
-                load_model(
-                    best,
-                    device,
-                    load_compiled,
-                    load_weights_only=load_weights_only,
-                    cfg=cfg,
-                )
-            )
-        else:
+    models: List[torch.nn.Module] = []
+    for source in model_like:
+        if not isinstance(source, (str, Path)):
             raise TypeError("List elements must be all nn.Module or all str/Path.")
-    
+        if not (isinstance(source, str) and is_external_model_spec(source)):
+            selected = find_best_model(source)
+            if selected is None:
+                raise FileNotFoundError(
+                    f"Could not find a model file in '{source}'. Expected a file path or a run directory."
+                )
+            source, _ = selected
+        models.append(load_model(
+            source, device, load_compiled, load_weights_only=load_weights_only, cfg=cfg,
+            require_full_neighbors=require_full_neighbors,
+        ))
     return models
+
 
 def find_best_model(run_path: Union[str, Path], *, resume=False) -> Optional[Tuple[Path, Optional[float]]]:
     """Prefer an explicit file, otherwise select ranked weights or the recorded restart point."""
