@@ -174,6 +174,34 @@ def test_extending_step_limit_at_an_epoch_boundary(fit, validation_every):
     _assert_same_training_state(_checkpoint(full), _checkpoint(resumed))
 
 
+@pytest.mark.parametrize("options", [
+    {"validation_every": 2}, {"interval": 3, "validation_every": None},
+    {"batching": None, "validation_every": 2}, {**MANUAL, "interval": 3, "validation_every": None},
+], ids=["auto", "auto-across-epochs", "plain", "manual"])
+def test_repeated_resume_through_epoch_end_without_validation(fit, monkeypatch, options):
+    seen = []
+    step = LitNNP.training_step
+
+    def record(self, batch, batch_idx):
+        loop = self.trainer.fit_loop.epoch_loop
+        seen.append((self.global_step, self.current_epoch, batch_idx, batch["energy"].tolist(),
+                     getattr(loop, "_batches_that_stepped", None)))
+        return step(self, batch, batch_idx)
+
+    monkeypatch.setattr(LitNNP, "training_step", record)
+    full = fit("full", epochs=3, **options)
+    expected = seen.copy()
+    seen.clear()
+    # The second checkpoint is on a true epoch boundary. The third is
+    # halfway through the next epoch, before removing the step limit.
+    resume = None
+    for limit in (1, 2, 3, -1):
+        part = fit(f"step-{limit}", epochs=3, steps=limit, resume=resume, **options)
+        resume = part["last_model_path"]
+    assert seen == expected
+    _assert_same_training_state(_checkpoint(full), _checkpoint(part))
+
+
 def test_plain_and_manual_padding_do_not_publish_automatic_plans(fit):
     plain = fit("plain", epochs=1, batching=None)
     assert not {"bucketing", "bucket_usage", "bucket_utilization"}.intersection(plain)

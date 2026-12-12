@@ -194,6 +194,23 @@ class TrainingManager(pl.Callback):
                                    stop_best=float(stop_best) if stop_best is not None and math.isfinite(stop_best) else None)
 
     def on_train_start(self, trainer, pl_module):
+        # Lightning 2.5 can finish the saved epoch during FitLoop.reset but
+        # leave its mid-epoch flag set after a final batch without validation.
+        # The new epoch then skips its start hook and may replay validation
+        # before shuffling. Clear that flag only if the epoch already closed.
+        fit = trainer.fit_loop
+        loop = fit.epoch_loop
+        if (getattr(fit, "restarted_mid_epoch", False)
+                and getattr(loop, "restarted_on_train_batch_end", False)
+                and loop.batch_progress.is_last_batch
+                and fit.epoch_progress.current.completed == fit.epoch_progress.current.started):
+            fit.reset_restart_stage()
+            loop.restarting = False
+            # The skipped restart branch normally accounts for the last
+            # optimizer step in the logger, after the checkpoint was written.
+            if getattr(loop, "_batches_that_stepped", None) == trainer.global_step - 1:
+                loop._batches_that_stepped += 1
+
         checkpoint = trainer.checkpoint_callback
         if self.policy.checkpoint and self.state.best is not None:
             path = _local_best(trainer, checkpoint) if trainer.is_global_zero else None
