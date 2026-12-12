@@ -28,6 +28,15 @@ class ValidationScheduler(Callback):
     def on_validation_end(self, trainer, pl_module):
         if self.scheduler is None or trainer.sanity_checking or trainer.state.fn != "fit":
             return
+        if getattr(pl_module, "schedule_before_checkpoint", False):
+            if pl_module._pending_batches:
+                return
+            from curator.core.training import Monitor
+
+            value = Monitor(self.monitor).value(pl_module.validation_metrics)
+            self.scheduler.step(value)
+            self.last_validation_step = trainer.global_step
+            return
         metrics = trainer.callback_metrics
         if self.monitor not in metrics:
             raise RuntimeError(f"Validation scheduler metric {self.monitor!r} is missing; available: {list(metrics)}")

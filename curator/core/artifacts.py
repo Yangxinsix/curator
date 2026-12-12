@@ -33,6 +33,18 @@ def training_paths(root, *, training_log, best, last=None, metrics_json=None, lo
                 best_checkpoint=local(best), last_checkpoint=local(last))
 
 
+def training_section(metadata, *, backend=None):
+    """Read a supported training record without guessing a schema for older runs."""
+    if not isinstance(metadata, Mapping) or metadata.get("backend") not in ("torch", "jax"):
+        return {}
+    if backend is not None and metadata["backend"] != backend:
+        return {}
+    training = metadata.get("training")
+    if not isinstance(training, Mapping) or type(training.get("schema")) is not int or training["schema"] != 1:
+        return {}
+    return training
+
+
 def single_or_list(values: List[Any]) -> Any:
     return values[0] if len(values) == 1 else values
 

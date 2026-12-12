@@ -12,6 +12,7 @@ from typing import Any, Dict, Mapping, Optional
 from omegaconf import DictConfig, OmegaConf
 
 from curator.config_utils import read_user_config
+from curator.core.artifacts import training_section
 
 from .artifacts import ensure_dir, error_result, path_status, read_json, reserve_request, utc_now, write_json
 
@@ -398,14 +399,6 @@ def _run_metadata(run_dir: Path) -> dict:
     return read_json(path) if path.is_file() else {}
 
 
-def _training_record(metadata: Mapping[str, Any]) -> dict:
-    training = metadata.get("training")
-    if (metadata.get("backend") in ("torch", "jax") and isinstance(training, dict)
-            and training.get("schema") == 1):
-        return training
-    return {}
-
-
 def collect_train_result(out: str) -> Dict[str, Any]:
     run_dir = Path(out).expanduser().resolve()
     manifest = run_dir / "training_manifest.json"
@@ -414,7 +407,7 @@ def collect_train_result(out: str) -> Dict[str, Any]:
     if not metadata and saved.get("training"):
         # A copied MCP summary may outlive the backend manifest.
         metadata = {"backend": saved.get("training_backend"), "training": saved["training"]}
-    if saved and not _training_record(metadata):
+    if saved and not training_section(metadata):
         # Preserve completed and failed MCP summaries from earlier versions.
         result = _ensure_model_artifact(saved)
     else:
@@ -444,7 +437,7 @@ def _collect_model_outputs(run_dir: Path, *, metadata: Optional[dict] = None) ->
     job = read_json(job_path) if job_path.is_file() else {}
     metadata = _run_metadata(run_dir) if metadata is None else metadata
     backend = metadata.get("backend", "torch")
-    training = _training_record(metadata)
+    training = training_section(metadata)
     artifacts = {}
     best_metric = None
     if training:
@@ -603,7 +596,7 @@ def get_train_job(out: str) -> Dict[str, Any]:
         job["status"] = status
         _write_job(run_dir, job)
     metadata = _run_metadata(run_dir)
-    training = _training_record(metadata)
+    training = training_section(metadata)
     default_log = run_dir / ("train.log" if metadata.get("backend") == "jax" else "training.log")
     log_path = (training.get("artifacts") or {}).get(
         "training_log", str(default_log) if default_log.is_file() else None,

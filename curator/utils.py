@@ -24,7 +24,7 @@ from .config_utils import (
 from .core.artifacts import (
     as_dict, as_list, ensure_dir, error_result, module_available, normalize_model_paths,
     normalize_string_list, path_status, read_json, safe_label, single_or_list, to_jsonable,
-    utc_now, write_json, write_text,
+    training_section, utc_now, write_json, write_text,
 )
 from .core.splits import split_list
 
@@ -315,15 +315,16 @@ def find_best_model(run_path: Union[str, Path]) -> Optional[Tuple[Path, Optional
             return False
 
     try:
-        manifest = as_dict(read_json(run / "manifest.json"))
-        training = as_dict(manifest.get("training"))
-        source = as_dict(training.get("artifacts")).get("best_checkpoint")
-        schema = training.get("schema")
-        if (
-            manifest.get("backend", "torch") == "torch"
-            and type(schema) is int and schema == 1
-            and isinstance(source, str) and is_checkpoint(run / source)
-        ):
+        training = training_section(read_json(run / "manifest.json"), backend="torch")
+        artifacts = as_dict(training.get("artifacts"))
+        source = artifacts.get("best_checkpoint")
+        if "best_checkpoint" in artifacts and source is None:
+            # A new run can reach a step limit before the first validation.
+            last = artifacts.get("last_checkpoint")
+            if training.get("status") == "completed" and last and is_checkpoint(run / last):
+                return run / last, None
+            return None
+        if isinstance(source, str) and is_checkpoint(run / source):
             monitor = training.get("monitor")
             best = monitor.get("best") if isinstance(monitor, dict) else None
             score = float(best) if type(best) in (float, int) else None

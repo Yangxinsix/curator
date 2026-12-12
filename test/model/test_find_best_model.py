@@ -86,6 +86,17 @@ def test_legacy_fallback_scans_supplied_directory_first(models):
     assert find_best_model(models / "missing") is None
 
 
+def test_no_eligible_validation_does_not_select_an_old_best(models):
+    artifacts = dict(best_checkpoint=None, last_checkpoint="model_path/last.ckpt")
+    training = dict(schema=1, status="completed", artifacts=artifacts)
+    path = models.parent / "manifest.json"
+    path.write_text(json.dumps(dict(backend="torch", training=training)))
+    assert find_best_model(models.parent) == (models / "last.ckpt", None)
+    training["status"] = "running"
+    path.write_text(json.dumps(dict(backend="torch", training=training)))
+    assert find_best_model(models) is None
+
+
 def test_loader_and_training_result_agree_on_manifest(models):
     import torch
     from curator.utils import load_models

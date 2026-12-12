@@ -3,11 +3,12 @@
 import json
 import os
 from pathlib import Path
+import shutil
 
 import jax
 import numpy as np
 
-from curator.core.artifacts import to_jsonable
+from curator.core.artifacts import read_json, to_jsonable, training_section
 
 LEGACY_FORMAT = "curator.jax.painn.v1"
 FORMAT = "curator.jax.v2"
@@ -16,7 +17,19 @@ FORMAT = "curator.jax.v2"
 def resolve(path, name="best"):
     path = Path(path).expanduser()
     if path.is_dir():
-        path = path / "checkpoints" / (name + ".npz")
+        manifest = path / "manifest.json"
+        record = training_section(read_json(manifest), backend="jax") if manifest.is_file() else {}
+        artifacts = record.get("artifacts", {})
+        key = name + "_checkpoint"
+        if key in artifacts:
+            source = artifacts[key]
+            if source is None and name == "best" and record.get("status") == "completed":
+                source = artifacts.get("last_checkpoint")
+            if not source:
+                raise FileNotFoundError(f"No {name} JAX checkpoint for this run in {path}")
+            path = path / source
+        else:
+            path = path / "checkpoints" / (name + ".npz")
     if path.suffix != ".npz":
         raise ValueError("JAX requires a Curator JAX run directory or .npz checkpoint")
     return path
@@ -42,6 +55,21 @@ def metadata(path):
     if info.get("format") not in (FORMAT, LEGACY_FORMAT) or info["calibration"]["version"] != 1:
         raise ValueError(f"Unsupported JAX checkpoint format or calibration in {path}")
     return info
+
+
+def carry_best(source, destination, identity, progress):
+    """A neighboring best.npz must belong to the run being resumed."""
+    if not source.is_file():
+        return False
+    candidate = metadata(source)
+    verify_resume(candidate, identity)
+    previous = candidate["progress"]
+    if (previous.get("best") != progress["best"] or previous["step"] > progress["step"]
+            or previous.get("best_validation") != progress.get("best_validation")):
+        raise ValueError("best.npz does not match the resumed checkpoint's validation history")
+    if source.resolve() != destination.resolve():
+        shutil.copyfile(source, destination)
+    return True
 
 
 def restore(path, model, dtype, tx=None, *, raw=False):

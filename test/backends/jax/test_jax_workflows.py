@@ -183,6 +183,9 @@ def test_pretrained_model_finetune_and_resume_without_source(trajectory, tmp_pat
     assert result["best"] is result["stop_best"] is result["lr_best"] is None
     assert result["bad_epochs"] == result["lr_bad_epochs"] == 0
     assert not (tmp_path / "first/checkpoints/best.npz").exists()
+    # Reusing a directory must not silently load another run's previous best.
+    (tmp_path / "first/checkpoints/best.npz").write_bytes(b"stale")
+    assert load_model(tmp_path / "first")[-1]["progress"]["step"] == 1
     changed = {k for k in initial if not np.array_equal(params[k], initial[k])}
     assert changed and all(k.startswith("readout.") for k in changed)
     source.unlink()

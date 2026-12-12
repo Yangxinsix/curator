@@ -3,7 +3,6 @@
 import json
 import logging
 import math
-import shutil
 from dataclasses import asdict
 
 import jax
@@ -143,12 +142,10 @@ def _train(cfg, devices):
     if progress["epoch"] >= max_epochs or 0 <= max_steps <= progress["step"]:
         raise ValueError("Increase trainer.max_epochs or trainer.max_steps to run additional steps")
     if prior is not None and progress["best"] is not None:
-        if not prior.is_file():
+        if not checkpoint.carry_best(prior, best, identity, progress):
             info["fallback"] = "Prior best.npz unavailable. Selecting best among resumed epochs."
             progress["best"] = None
             progress["best_validation"] = None
-        elif prior.resolve() != best.resolve():
-            shutil.copyfile(prior, best)
     control = TrainingState(
         last_validation=progress.get("last_validation", progress["epoch"]),
         best=progress["best"], best_validation=progress.get("best_validation"),
@@ -225,7 +222,7 @@ def _train(cfg, devices):
             checkpoint.save(last, info, params, ema, state)
             write_json(root / "metrics.json", metrics, atomic=True)
             record = training_record(
-                "jax", policy, control, event, status="running",
+                "jax", policy, control, event, status="running", reporting=info["reporting"],
                 properties={target.name: target.prediction for target in validation},
                 domains={name: domain.weight for name, domain in domains.items()},
                 artifacts=training_paths(root, best=info["best_model_path"], last=last,

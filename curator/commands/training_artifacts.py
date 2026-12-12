@@ -1,4 +1,6 @@
 """Reproducible input and result metadata for the Torch CLI."""
+from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 
 from curator.core.artifacts import git_revision, training_paths, write_json
@@ -32,6 +34,35 @@ def _inputs(dm):
     return dict(splits=splits, sources=fingerprints, statistics=summary)
 
 
+def _lightning_record(run, dm, trainer, management, best, last):
+    domains = {"default": 1.}
+    if hasattr(dm, "domain_modules"):
+        domains = {name: dm.domain_weights.get(name, 1.) for name in dm.domain_modules}
+    outputs = trainer.lightning_module.outputs
+    event = management.event
+    if event is None or event.batches != management.batches or event.global_step != trainer.global_step:
+        # A step limit can end fitting without a validation at the final weights.
+        event = Validation(management.state.last_validation, trainer.current_epoch, management.batches,
+                           management.updates, trainer.global_step, {}, eligible=False)
+    policy, state = management.policy, management.state
+    checkpoint = trainer.checkpoint_callback
+    if policy.checkpoint is None and checkpoint and checkpoint.monitor:
+        # Custom Lightning checkpoint policies own their ranking, including top-k.
+        policy = replace(policy, checkpoint=Monitor(checkpoint.monitor, checkpoint.mode))
+        score = checkpoint.best_model_score
+        state = replace(state, best=float(score) if score is not None and isfinite(score) else None)
+    logger = trainer.logger
+    return training_record(
+        "lightning", policy, state, event, domains=domains,
+        properties={out.name: out.prediction_property for out in outputs},
+        reporting=dict(logger=type(logger).__name__ if logger else None,
+                       torchmetrics=any(bool(out.metrics) for out in outputs)),
+        resumable=management.resumable and not getattr(checkpoint, "save_weights_only", False),
+        artifacts=training_paths(run, training_log="training.log", best=best, last=last,
+                                 log_dir=getattr(logger, "log_dir", None)),
+    )
+
+
 def save_training_manifest(config, dm, model, *, trainer=None, best_path=None, management=None, training=None):
     """Write once on rank zero, after restoring the actual model and fitting."""
     if trainer is not None and not trainer.is_global_zero:
@@ -53,18 +84,7 @@ def save_training_manifest(config, dm, model, *, trainer=None, best_path=None, m
         best_path = trainer.checkpoint_callback.best_model_path or None
         last_path = trainer.checkpoint_callback.last_model_path or None
     if management is not None:
-        domains = {name: dm.domain_weights.get(name, 1.) for name in dm.domain_modules} if hasattr(
-            dm, "domain_modules"
-        ) else {"default": 1.}
-        outputs = trainer.lightning_module.outputs
-        event = management.event or Validation(0, trainer.current_epoch, management.batches, management.updates,
-                                              trainer.global_step, {}, eligible=False)
-        training = training_record(
-            "lightning", management.policy, management.state, event,
-            properties={out.name: out.prediction_property for out in outputs}, domains=domains,
-            artifacts=training_paths(run, training_log="training.log", best=best_path, last=last_path,
-                                     log_dir=getattr(trainer.logger, "log_dir", None)),
-        )
+        training = _lightning_record(run, dm, trainer, management, best_path, last_path)
     calibration = {
         name: dict(scale=module.scale_by, shift=module.shift_by)
         for name, module in model.named_modules()

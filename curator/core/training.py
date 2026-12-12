@@ -99,9 +99,10 @@ def decide(policy: Policy, state: TrainingState, event: Validation) -> tuple[Tra
     return TrainingState(event.sequence, best, best_at, stop_best, wait), Decision(save, stop)
 
 
-def training_record(engine, policy, state, event, *, artifacts, properties, domains, status="completed"):
+def training_record(engine, policy, state, event, *, artifacts, properties, domains,
+                    status="completed", resumable=True, reporting=None):
     """Build the same serializable manifest section for all three entry points."""
-    from .validation import metric_info
+    from .validation import UNITS, metric_info
 
     metrics = {key: value if isfinite(value) else None for key, value in event.metrics.items()}
     monitor = None
@@ -116,7 +117,8 @@ def training_record(engine, policy, state, event, *, artifacts, properties, doma
         stop = dict(**asdict(policy.early_stopping), patience=policy.patience, min_delta=policy.min_delta,
                     min_epochs=policy.min_epochs, best=state.stop_best, wait_count=state.bad_epochs)
     return dict(
-        schema=1, engine=engine, status=status,
+        schema=1, engine=engine, status=status, resumable=bool(resumable and artifacts.get("last_checkpoint")),
+        reporting=reporting or {}, units={key: UNITS.get(prop) for key, prop in properties.items()},
         progress=dict(epoch=event.epoch, batches=event.batches, updates=event.updates,
                       global_step=event.global_step, validation=state.last_validation, eligible=event.eligible),
         domains=domains, metrics=metrics, monitor=monitor, early_stopping=stop, artifacts=artifacts,
