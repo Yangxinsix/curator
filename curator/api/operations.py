@@ -65,7 +65,8 @@ def _training(config, temporary):
     runner(config)
     if not manifest.is_file() or _stamp(manifest) == previous:
         raise RuntimeError(f"Training did not write a new manifest at {manifest}")
-    training = training_section(read_json(manifest), backend=config.training_backend)
+    metadata = read_json(manifest)
+    training = training_section(metadata, backend=config.training_backend)
     if training.get("status") != "completed":
         raise RuntimeError(f"Missing or incomplete training record in {manifest}")
     artifacts = {"manifest": manifest}
@@ -78,6 +79,8 @@ def _training(config, temporary):
         backend=config.training_backend, training=training, metrics=training["metrics"],
         best_checkpoint=artifacts.get("best_checkpoint"), last_checkpoint=artifacts.get("last_checkpoint"),
         artifacts=artifacts,
+        **{k: metadata[k] for k in ("bucketing", "bucket_utilization", "epoch_seconds", "compilation_cache")
+           if k in metadata},
     )
 
 

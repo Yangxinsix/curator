@@ -57,6 +57,7 @@ def _is_hydra_args(args: List[str]) -> bool:
         "-d", "--data", "-m", "--model", "--device", "--out", "--no-plot",
         "--save-data", "--batch-size", "--num-workers", "--pin-memory",
         "--benchmark", "--benchmark-warmup-batches",
+        "--compilation-cache-dir", "--compilation-cache-min-compile-time-secs",
     }
     if any(arg.partition("=")[0] in flags for arg in args):
         return False
@@ -81,6 +82,9 @@ def _parse_args(args):
     parser.add_argument("--training-backend", choices=["torch", "jax"], default="torch")
     parser.add_argument("--domain", help="Readout name for a multi-domain JAX model")
     parser.add_argument("--properties", nargs="+", help="JAX observables to evaluate")
+    parser.add_argument("--compilation-cache-dir", help="Trusted local directory for the persistent JAX cache")
+    parser.add_argument("--compilation-cache-min-compile-time-secs", type=float,
+                        help="Minimum compilation time in seconds for JAX to cache an executable")
     parser.add_argument("--device", default=None, help="Device for evaluation (Torch defaults to cuda, JAX to cpu)")
     parser.add_argument("--out", default="evaluate", help="Base output directory (default: ./evaluate)")
     parser.add_argument("--no-plot", action="store_true", help="Disable plotting")
@@ -110,9 +114,17 @@ def evaluate_main(argv: Optional[List[str]] = None):
     def execute():
         if options.training_backend != "jax" and (options.domain or options.properties):
             raise ValueError("--domain and --properties require --training-backend jax")
+        if options.training_backend != "jax" and (options.compilation_cache_dir is not None
+                                                  or options.compilation_cache_min_compile_time_secs is not None):
+            raise ValueError("--compilation-cache-dir and --compilation-cache-min-compile-time-secs "
+                             "require --training-backend jax")
         config = {
             "training_backend": options.training_backend,
-            "jax": {"domain": options.domain, "properties": options.properties or []},
+            "jax": {
+                "domain": options.domain, "properties": options.properties or [],
+                "compilation_cache_dir": options.compilation_cache_dir,
+                "compilation_cache_min_compile_time_secs": options.compilation_cache_min_compile_time_secs,
+            },
             "device": options.device,
             "run_path": options.out,
             "datapath": options.datapath or options.dataset,

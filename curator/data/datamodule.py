@@ -12,6 +12,8 @@ from ._indexed_dataset import PortableNativeNeighborList, fetch_many, index_data
 from .sampler import BucketBatchSampler, DistributedValidationSampler, ReplicaAwareDataset, structure_sizes
 from .padding import PaddedCollate
 from .collate_atoms_data import move_atoms_batch
+from curator.core.batching import _count
+from curator.core.bucketing import BucketPlan, auto_options, domain_settings, plan_buckets
 from curator.core.index import file_fingerprint
 from curator.core.splits import resolve_split
 from curator.core.statistics import DataContext
@@ -140,6 +142,8 @@ class AtomsDataModule(pl.LightningDataModule):
         micro_padding: Optional[Dict] = None,
         prefetch_factor: Optional[int] = None,
         persistent_workers: bool = False,
+        batching: Optional[str] = None,
+        bucketing: Optional[Dict] = None,
     ) -> None:
         super().__init__()
 
@@ -186,6 +190,13 @@ class AtomsDataModule(pl.LightningDataModule):
             raise ValueError("cache_topology requires a cutoff")
         self.compute_neighbor_list = compute_neighbor_list
         # batch size parameters
+        self.auto_bucketing = auto_options(batching, bucketing, manual=micro_padding is not None)
+        if self.auto_bucketing:
+            _count("batch_size", batch_size, 1)
+            if val_batch_size is not None:
+                _count("val_batch_size", val_batch_size, 1)
+            if test_batch_size is not None:
+                _count("test_batch_size", test_batch_size, 1)
         self.batch_size = batch_size
         self.val_batch_size = val_batch_size or test_batch_size or max(1, batch_size // 2)
         self.test_batch_size = test_batch_size or val_batch_size or max(1, batch_size // 2)
@@ -224,6 +235,7 @@ class AtomsDataModule(pl.LightningDataModule):
         self.max_atoms_per_batch = max_atoms_per_batch
         self.max_edges_per_batch = max_edges_per_batch
         self._collate_fn = collate_fn
+        self.bucket_plans: dict[str, BucketPlan] = {}
         self._buckets = None
         if micro_padding is not None:
             options = dict(micro_padding)
@@ -232,7 +244,7 @@ class AtomsDataModule(pl.LightningDataModule):
             self._collate_fn = PaddedCollate(collate_fn, **options)
         self.uses_bucket_sampler = (
             bucket_width is not None or bucket_by_pbc or max_atoms_per_batch is not None
-            or max_edges_per_batch is not None or self._buckets is not None
+            or max_edges_per_batch is not None or self._buckets is not None or self.auto_bucketing is not None
         )
         self._pending_sampler_state = None
         self._pending_loader_state = None
@@ -278,6 +290,22 @@ class AtomsDataModule(pl.LightningDataModule):
                 setattr(self, "num_" + attr, 0)
         if self.cache_dir:
             self._index_splits()
+        # Make training shapes available before the trainer creates its loaders.
+        # A held-out test split is planned only when test_dataloader is requested.
+        self._plan_split("train", self.train_dataset, self.batch_size)
+        self._plan_split("validation", self.val_dataset, self.val_batch_size)
+
+    def _plan_split(self, split, dataset, batch_size):
+        if self.auto_bucketing is None or dataset is None or not len(dataset):
+            return None
+        if split not in self.bucket_plans:
+            sizes, pbc, edges = structure_sizes(dataset, self.bucket_by_pbc, include_edges=True)
+            self.bucket_plans[split] = plan_buckets(
+                sizes, edges, batch_size, options=self.auto_bucketing, pbc=pbc,
+                bucket_width=self.bucket_width, max_atoms_per_batch=self.max_atoms_per_batch,
+                max_edges_per_batch=self.max_edges_per_batch,
+            )
+        return self.bucket_plans[split]
 
     def setup_dataset(self, data_type: DataTypeName, datapath: str) -> Dataset:
         if data_type == "Bamboo":
@@ -360,7 +388,7 @@ class AtomsDataModule(pl.LightningDataModule):
     def test_dataset(self) -> torch.utils.data.Dataset:
         return self._test_dataset
     
-    def _loader(self, dataset, batch_size, shuffle=False, *, train=False, val_shard=None):
+    def _loader(self, dataset, batch_size, shuffle=False, *, split, val_shard=None):
         options = dict(collate_fn=self._collate_fn, pin_memory=self._pin_memory,
                        num_workers=self._num_workers)
         if self._num_workers:
@@ -373,26 +401,35 @@ class AtomsDataModule(pl.LightningDataModule):
                 options["sampler"] = DistributedValidationSampler(dataset, *val_shard, shuffle=False)
             # Distributed training keeps Lightning's sampler replacement.
             if self.trainer is not None and self.trainer.world_size == 1:
-                if train:
+                if split == "train":
                     return ReplayLoader(dataset, batch_size=batch_size, shuffle=shuffle,
                                         progress=self.trainer.fit_loop.epoch_loop.batch_progress, **options)
                 if self._num_workers and self._persistent_workers:
                     return WorkerSeedLoader(dataset, batch_size=batch_size, **options)
             return torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, **options)
 
-        need_edges = self.max_edges_per_batch is not None or self._buckets is not None
-        sizes, pbc, *edges = structure_sizes(dataset, self.bucket_by_pbc, include_edges=need_edges)
-        sampler = BucketBatchSampler(
-            sizes, batch_size, pbc=pbc, n_edges=edges[0] if need_edges else None,
-            bucket_width=16 if self.bucket_width is None else self.bucket_width,
-            max_atoms_per_batch=self.max_atoms_per_batch, max_edges_per_batch=self.max_edges_per_batch,
-            shuffle=shuffle, seed=self.bucket_seed, buckets=self._buckets,
-        )
+        plan = self._plan_split(split, dataset, batch_size)
+        if plan is not None:
+            options["collate_fn"] = PaddedCollate(
+                self._collate_fn, buckets=plan.buckets, cutoff=self.cutoff if self.cutoff is not None else 5.0,
+            )
+            sampler = BucketBatchSampler(
+                plan.n_atoms, batch_size, auto_plan=plan, shuffle=shuffle, seed=self.bucket_seed,
+            )
+        else:
+            need_edges = self.max_edges_per_batch is not None or self._buckets is not None
+            sizes, pbc, *edges = structure_sizes(dataset, self.bucket_by_pbc, include_edges=need_edges)
+            sampler = BucketBatchSampler(
+                sizes, batch_size, pbc=pbc, n_edges=edges[0] if need_edges else None,
+                bucket_width=16 if self.bucket_width is None else self.bucket_width,
+                max_atoms_per_batch=self.max_atoms_per_batch, max_edges_per_batch=self.max_edges_per_batch,
+                shuffle=shuffle, seed=self.bucket_seed, buckets=self._buckets,
+            )
         return _BucketLoader(ReplicaAwareDataset(dataset), batch_sampler=sampler, **options)
 
     def train_dataloader(self):
         if self._train_dataloader is None and self.train_dataset is not None:
-            self._train_dataloader = self._loader(self.train_dataset, self.batch_size, self.shuffle, train=True)
+            self._train_dataloader = self._loader(self.train_dataset, self.batch_size, self.shuffle, split="train")
         if self._pending_loader_state is not None and isinstance(self._train_dataloader, ReplayLoader):
             state = self._pending_loader_state
             self._pending_loader_state = None
@@ -422,13 +459,13 @@ class AtomsDataModule(pl.LightningDataModule):
             shard = (self.trainer.world_size, self.trainer.global_rank)
         # A loader inspected before Trainer.fit may predate distributed setup.
         if self.val_dataset is not None and (self._val_dataloader is None or self._val_shard != shard):
-            self._val_dataloader = self._loader(self.val_dataset, self.val_batch_size, val_shard=shard)
+            self._val_dataloader = self._loader(self.val_dataset, self.val_batch_size, split="validation", val_shard=shard)
             self._val_shard = shard
         return self._val_dataloader
 
     def test_dataloader(self):
         if self._test_dataloader is None and self.test_dataset is not None:
-            self._test_dataloader = self._loader(self.test_dataset, self.test_batch_size)
+            self._test_dataloader = self._loader(self.test_dataset, self.test_batch_size, split="test")
         return self._test_dataloader
 
     def mark_consumed(self, *, cycle=False):
@@ -450,6 +487,8 @@ class AtomsDataModule(pl.LightningDataModule):
 
     def load_state_dict(self, state_dict):
         if "loader" in state_dict:
+            if self.auto_bucketing is not None:
+                raise ValueError("Cannot restore an unbucketed loader into an automatic bucket plan")
             if self.train_idx != state_dict["train_idx"]:
                 raise ValueError("Training split differs from the checkpoint")
             self._pending_loader_state = state_dict
@@ -475,9 +514,12 @@ class AtomsDataModule(pl.LightningDataModule):
             self.species = [chemical_symbols[z] for z in self._statistics().species]
         return self.species
 
-    def _get_avg_num_neighbors(self) -> Optional[float]:
+    def _get_avg_num_neighbors(self, *, raw=False) -> Optional[float]:
         if self.avg_num_neighbors == "auto":
-            self.avg_num_neighbors = self._statistics().avg_num_neighbors
+            average = self._statistics().avg_num_neighbors
+            # Isolated atoms have no messages to normalize. Keep the observed
+            # zero for aggregation, but never use it as a divisor.
+            return 1.0 if average == 0 and not raw else average
         return self.avg_num_neighbors
 
     def _get_head_per_species_shift(
@@ -717,7 +759,7 @@ def build_datamodule(datapath=None, domain_weights: Optional[Dict[str, float]] =
             if isinstance(domain_cfg, dict):
                 if "weight" in domain_cfg:
                     collected_weights[domain] = float(domain_cfg["weight"])
-                domain_kwargs.update({k: v for k, v in domain_cfg.items() if k not in ("datapath", "weight")})
+                domain_kwargs = domain_settings(shared_kwargs, {k: v for k, v in domain_cfg.items() if k != "weight"})
                 domain_kwargs["datapath"] = domain_cfg.get("datapath", None)
             else:
                 domain_kwargs["datapath"] = domain_cfg
@@ -856,18 +898,13 @@ class MultiDomainDataModule(pl.LightningDataModule):
     def build_contexts(self, heads: List) -> Dict[str, DataContext]:
         contexts: Dict[str, DataContext] = {}
         species_union = set()
-        avg_neighbors = []
         for name, dm in self.domain_modules.items():
             ctx = dm.build_context(heads)
             contexts[str(self.domain_to_id[name])] = ctx
             species_union.update(ctx.species or [])
-            if ctx.avg_num_neighbors is not None:
-                avg_neighbors.append(ctx.avg_num_neighbors)
-        # global context (union species, mean of avg_neighbors if available)
         global_ctx = DataContext()
         global_ctx.species = sorted(list(species_union))
-        if avg_neighbors:
-            global_ctx.avg_num_neighbors = max(avg_neighbors)
+        global_ctx.avg_num_neighbors = self._get_avg_num_neighbors()
         contexts["global"] = global_ctx
         return contexts
 
@@ -884,9 +921,11 @@ class MultiDomainDataModule(pl.LightningDataModule):
         for dm in self.domain_modules.values():
             get_avg = getattr(dm, "_get_avg_num_neighbors", None)
             if callable(get_avg):
-                value = get_avg()
+                # Apply the fallback after the domain maximum. A zero-edge
+                # domain must not raise a positive fractional mean to 1.
+                value = get_avg(raw=True) if isinstance(dm, AtomsDataModule) else get_avg()
                 if value is not None:
                     avg_neighbors.append(value)
         if not avg_neighbors:
             return None
-        return max(avg_neighbors)
+        return max(avg_neighbors) or 1.0

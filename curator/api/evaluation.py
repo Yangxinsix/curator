@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from ..core.artifacts import to_jsonable
+from ..core.artifacts import read_json, to_jsonable
 from .config import prepare_config
 
 
@@ -18,6 +18,7 @@ def evaluate(
     model, data, *, device="cpu", out=None, batch_size=8, training_backend="torch",
     domain=None, properties=None, save_data=False, plot_figure=False, num_workers=0,
     pin_memory=False, benchmark=False, benchmark_warmup_batches=3, data_reader=None,
+    compilation_cache_dir=None, compilation_cache_min_compile_time_secs=None,
 ) -> dict:
     """Score model predictions against stored labels on one or more dataset paths.
 
@@ -25,6 +26,11 @@ def evaluate(
     a single checkpoint or run directory and an optional domain and properties.
     Omit out for metrics only. With out set, the returned artifact paths identify
     this invocation. Existing evaluation results are never overwritten.
+
+    For JAX, compilation_cache_dir enables a persistent cache in a trusted
+    local directory. compilation_cache_min_compile_time_secs sets the minimum
+    compilation time for new entries. Omit either to inherit its JAX setting.
+    The result reports the effective compilation_cache even without out.
 
     label_counts reports structures for energy and atoms for forces. For sparse
     force labels, metrics.forces.component_count and vector_count distinguish
@@ -45,7 +51,11 @@ def evaluate(
         "datapath": to_jsonable(data),
         "model_path": to_jsonable(model) if training_backend == "jax" else None,
         "run_path": str(out or "."),
-        "jax": {"domain": domain, "properties": properties or []},
+        "jax": {
+            "domain": domain, "properties": properties or [],
+            "compilation_cache_dir": to_jsonable(compilation_cache_dir),
+            "compilation_cache_min_compile_time_secs": compilation_cache_min_compile_time_secs,
+        },
         "evaluator": {
             "output_dir": str(out or "."), "batch_size": batch_size,
             "num_workers": num_workers, "pin_memory": pin_memory, "save_data": save_data,
@@ -131,6 +141,10 @@ def _evaluate(config, *, model, data_reader, persist):
     backend = cfg.training_backend
     if backend not in ("torch", "jax"):
         raise ValueError("training_backend must be torch or jax")
+    cache_keys = ("compilation_cache_dir", "compilation_cache_min_compile_time_secs")
+    if backend != "jax" and any(OmegaConf.select(cfg, f"jax.{key}") is not None for key in cache_keys):
+        raise ValueError("compilation_cache_dir and compilation_cache_min_compile_time_secs "
+                         "require training_backend='jax'")
     base = None
     if persist:
         root = cfg.run_path if backend == "jax" else cfg.evaluator.output_dir
@@ -141,11 +155,16 @@ def _evaluate(config, *, model, data_reader, persist):
     # isolated, including when the caller requests an in-memory result only.
     with TemporaryDirectory(prefix=".curator-eval-", dir=base) as directory:
         stage = Path(directory)
+        cache = None
         if backend == "jax":
             from ..backends.jax import runner
 
             cfg.run_path = directory
             metrics, source = runner.evaluate(cfg), stage
+            # The runner has already restored the previous process-wide JAX settings.
+            metadata = stage / "evaluation.json"
+            if metadata.is_file():
+                cache = read_json(metadata).get("compilation_cache")
         else:
             metrics, source = _torch_evaluate(cfg, model, data_reader, stage)
         metrics = to_jsonable(metrics)
@@ -160,7 +179,10 @@ def _evaluate(config, *, model, data_reader, persist):
                     else "Use predict for unlabeled data.")
             raise ValueError(f"No reference labels matched model outputs. {hint}")
         artifacts = _publish(source, base / source.relative_to(stage)) if persist else {}
-        return {
+        result = {
             "ok": True, "status": "completed", "command": "evaluate", "training_backend": backend,
             "device": cfg.device, "metrics": metrics, "label_counts": counts, "artifacts": artifacts,
         }
+        if cache is not None:
+            result["compilation_cache"] = cache
+        return result

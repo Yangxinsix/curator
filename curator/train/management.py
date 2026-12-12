@@ -5,6 +5,7 @@ import logging
 import math
 from pathlib import Path
 import shutil
+from time import perf_counter
 
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
@@ -19,6 +20,21 @@ from curator.core.training import Decision, Monitor, Policy, TrainingState, Vali
 class ModelCheckpoint(pl.callbacks.ModelCheckpoint):
     """Lightning handles checkpoint timing, serialization and file retention."""
 
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        super().on_train_batch_end(trainer, pl_module, outputs, batch, batch_idx)
+        if (trainer.max_steps < 0 or trainer.global_step != trainer.max_steps
+                or self.save_last is not True or trainer.fast_dev_run or pl_module._pending_batches):
+            return
+        # Lightning marks the epoch processed before on_train_epoch_end even
+        # when max_steps left a suffix. Save while the loader can still resume
+        # in this epoch. A validation due now must save after its scheduler.
+        every = trainer.check_val_every_n_epoch
+        if trainer.enable_validation and (every is None or (trainer.current_epoch + 1) % every == 0):
+            index = trainer.fit_loop.total_batch_idx if every is None else batch_idx
+            if (index + 1) % trainer.val_check_batch == 0:
+                return
+        self._save_last_checkpoint(trainer, self._monitor_candidates(trainer))
+
     def on_validation_end(self, trainer, pl_module):
         if self.management.event is not None and not self.management.event.eligible:
             return
@@ -30,7 +46,8 @@ class ModelCheckpoint(pl.callbacks.ModelCheckpoint):
             return super().on_train_epoch_end(trainer, pl_module)
         # The final batch can fall between validations. Ask Lightning for
         # a restart point without ranking stale validation scores again.
-        if self.save_last is True and not trainer.fast_dev_run and not pl_module._pending_batches:
+        if (self.save_last is True and not pl_module._pending_batches
+                and not self._should_skip_saving_checkpoint(trainer)):
             self._save_last_checkpoint(trainer, self._monitor_candidates(trainer))
 
     def check_monitor_top_k(self, trainer, current=None):
@@ -79,8 +96,9 @@ def make_trainer(config):
         entry["_target_"] = __name__ + "." + kind
         if kind == "EarlyStopping":
             entry["check_on_train_epoch_end"] = False
-        elif isinstance(spec.get("val_check_interval"), int):
-            # Lightning can treat integer 1 (each batch) as float 1.0 (each epoch).
+        elif isinstance(spec.get("val_check_interval"), int) or spec.get("max_steps", -1) > 0:
+            # Integer 1 means every batch. Step-limited fits also need to
+            # resume before Lightning advances the processed epoch counter.
             entry["save_on_train_epoch_end"] = False
 
     trainer = instantiate(spec)
@@ -132,12 +150,19 @@ class TrainingManager(pl.Callback):
         self.decision = Decision()
         self.event = None
         self.batches = self.updates = 0
+        self.bucket_usage = {}
+        self.epoch_times = []
         self.resumable = False
         self._hook = None
 
     def state_dict(self):
         return dict(policy=asdict(self.policy), state=asdict(self.state), identity=self.identity,
-                    batches=self.batches, updates=self.updates)
+                    batches=self.batches, updates=self.updates, bucket_usage=self.bucket_counts())
+
+    def bucket_counts(self):
+        """Transfer counters at checkpoints, never synchronize a GPU on each training step."""
+        return {shape: {key: int(value) for key, value in row.items()}
+                for shape, row in self.bucket_usage.items()}
 
     def load_state_dict(self, state_dict):
         if state_dict["policy"] != asdict(self.policy):
@@ -148,6 +173,7 @@ class TrainingManager(pl.Callback):
         self.state = TrainingState(**state_dict["state"])
         self.batches = state_dict["batches"]
         self.updates = state_dict["updates"]
+        self.bucket_usage = state_dict.get("bucket_usage", {})
 
     def on_load_checkpoint(self, trainer, pl_module, checkpoint):
         previous = checkpoint.get("callbacks", {})
@@ -189,13 +215,33 @@ class TrainingManager(pl.Callback):
     def _step_finished(self, optimizer, args, kwargs):
         self._stepped = True
 
+    def on_train_epoch_start(self, trainer, pl_module):
+        self.epoch_times.append(perf_counter())
+
+    def on_train_end(self, trainer, pl_module):
+        self.epoch_times.append(perf_counter())
+
     def teardown(self, trainer, pl_module, stage):
         if self._hook is not None:
             self._hook.remove()
             self._hook = None
 
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+        if not self.epoch_times:  # Lightning skips on_train_epoch_start on a mid-epoch restart.
+            self.epoch_times.append(perf_counter())
         self._stepped = self._hook is None
+        if trainer.is_global_zero and isinstance(batch, dict):
+            if "n_atoms" in batch and "graph_mask" not in batch:
+                return
+            for part in ((batch,) if "graph_mask" in batch else batch.values()):
+                if not isinstance(part, dict) or not {"graph_mask", "node_mask", "edge_mask"} <= part.keys():
+                    continue
+                masks = [part[name] for name in ("graph_mask", "node_mask", "edge_mask")]
+                shape = "x".join(str(len(m)) for m in masks)
+                row = self.bucket_usage.setdefault(shape, dict(steps=0, graphs=0, atoms=0, edges=0))
+                row["steps"] += 1
+                for name, mask in zip(("graphs", "atoms", "edges"), masks):
+                    row[name] += mask.sum()
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
         # A zero-label window can still call optimizer.step(). Conversely,

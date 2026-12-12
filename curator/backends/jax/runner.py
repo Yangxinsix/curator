@@ -1,13 +1,15 @@
 """Validate the resolved Hydra configuration before loading JAX or any data."""
 
 import math
-import os
 from copy import deepcopy
 from pathlib import Path
 
 from omegaconf import OmegaConf
 
 from curator.core.batching import Bucket
+from curator.core.bucketing import auto_options
+
+from .compilation_cache import run_context, validate_cache_options
 from .data.datasets import domain_configs
 from .registry import model_name
 from .tasks import objectives, torchmetrics
@@ -146,6 +148,7 @@ def validate_config(config, *, evaluate=False):
     """Return a resolved copy. Both command-line and Python users take this path."""
     cfg = OmegaConf.to_container(config, resolve=True) if OmegaConf.is_config(config) else deepcopy(config)
     options = cfg.setdefault("jax", {})
+    validate_cache_options(options)
     _require(options.setdefault("dtype", "float32") in ("float32", "float64"),
              "jax.dtype", "must be float32 or float64")
     for spec in options.setdefault("buckets", []):
@@ -192,8 +195,10 @@ def validate_config(config, *, evaluate=False):
         _require(value is None or _positive(value) or (key == "max_edges_per_batch" and value == 0),
                  "data." + key, "requires a valid integer budget")
     for domain in domain_configs(data).values():
+        auto_options(domain.get("batching"), domain.get("bucketing"), manual=bool(options["buckets"]))
         for key in ("transforms", "rescale_shift_heads", "micro_padding"):
-            _require(not domain.get(key), "data." + key, "is unsupported. JAX pads with jax.buckets")
+            _require(not domain.get(key), "data." + key,
+                     "is unsupported. Use data.batching=auto or jax.buckets for JAX padding")
         _require(domain.get("atomwise_normalization", True), "data.atomwise_normalization", "must be true")
         _require(_positive(domain.get("batch_size", 8)), "data.batch_size", "must be positive")
     return cfg
@@ -202,19 +207,22 @@ def validate_config(config, *, evaluate=False):
 def _run(config, evaluate):
     cfg = validate_config(config, evaluate=evaluate)
     device = "gpu" if cfg.get("device") in ("cuda", "gpu") else "cpu"
-    os.environ.setdefault("JAX_PLATFORMS", "cpu" if device == "cpu" else "cuda")
     try:
         import jax
-        from .train import engine
+
+        with run_context(cfg["jax"], "cpu" if device == "cpu" else "cuda"):
+            from .train import engine
+
+            count = cfg.get("trainer", {}).get("devices", 1)
+            devices = jax.local_devices(backend=device)
+            _require(len(devices) >= count, "trainer.devices",
+                     f"requested {count}, found {len(devices)} local {device}")
+            with jax.default_device(devices[0]):
+                return engine.evaluate(cfg) if evaluate else engine.train(cfg, devices=devices[:count])
     except ModuleNotFoundError as exc:
         if exc.name not in ("jax", "jaxlib", "optax", "e3nn_jax"):
             raise
         raise ImportError("Install curator-torch[jax] for training_backend=jax") from exc
-    count = cfg.get("trainer", {}).get("devices", 1)
-    devices = jax.local_devices(backend=device)
-    _require(len(devices) >= count, "trainer.devices", f"requested {count}, found {len(devices)} local {device}")
-    with jax.default_device(devices[0]):
-        return engine.evaluate(cfg) if evaluate else engine.train(cfg, devices=devices[:count])
 
 
 def train(config):

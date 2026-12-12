@@ -1,11 +1,13 @@
 """Reproducible input and result metadata for the Torch CLI."""
 from dataclasses import replace
+from itertools import pairwise
 from math import isfinite
 from pathlib import Path
 
 from omegaconf import OmegaConf
 
 from curator.core.artifacts import git_revision, training_paths, write_json
+from curator.core.bucketing import plan_report, utilization
 from curator.core.index import file_fingerprint, fingerprint
 from curator.core.training import Monitor, Validation, training_record
 
@@ -33,7 +35,9 @@ def _inputs(dm):
     summary = None
     if stats is not None:
         summary = {k: v for k, v in stats.to_dict().items() if k != "fits"}
-    return dict(splits=splits, sources=fingerprints, statistics=summary)
+    train = getattr(dm, "train_dataset", None)
+    return dict(splits=splits, sources=fingerprints, statistics=summary,
+                train_frames=len(train) if train is not None else None)
 
 
 def training_inputs(dm):
@@ -42,16 +46,28 @@ def training_inputs(dm):
     return _inputs(dm)
 
 
+def bucket_report(dm):
+    modules = getattr(dm, "domain_modules", {"default": dm})
+    plans = {name: (module.bucket_plans, module.bucket_seed if module.shuffle else None)
+             for name, module in modules.items() if getattr(module, "bucket_plans", None)}
+    return plan_report(plans) if plans else None
+
+
+def source_identity(record):
+    """Use content and frame selections to compare inputs across run directories."""
+    return {
+        key: [(file["sha256"], file.get("slice")) for file in files]
+        for key, files in record["sources"].items() if isinstance(files, list)
+    }
+
+
 def resume_identity(config, dm, inputs):
     """Keep compact, relocatable checks in a Lightning checkpoint."""
     modules = getattr(dm, "domain_modules", {"default": dm})
     data, samplers = {}, {}
     for name, module in modules.items():
         record = inputs[name] if hasattr(dm, "domain_modules") else inputs
-        sources = {
-            key: [(file["sha256"], file.get("slice")) for file in files]
-            for key, files in record["sources"].items() if isinstance(files, list)
-        }
+        sources = source_identity(record)
         data[name] = dict(sources=sources, splits=record["splits"], dtype=str(getattr(module, "default_dtype", None)))
         samplers[name] = {key: getattr(module, key, None) for key in (
             "batch_size", "val_batch_size", "shuffle", "bucket_seed", "bucket_width", "bucket_by_pbc",
@@ -61,6 +77,10 @@ def resume_identity(config, dm, inputs):
         if OmegaConf.is_config(buckets):
             buckets = OmegaConf.to_container(buckets, resolve=True)
         samplers[name]["buckets"] = buckets
+        if getattr(module, "bucket_plans", None):
+            samplers[name]["bucketing"] = {
+                key: value.identity() for key, value in module.bucket_plans.items() if key != "test"
+            }
     task = OmegaConf.to_container(config.task, resolve=True)
     train = OmegaConf.to_container(config.trainer, resolve=True)
     ema = [entry for entry in train.get("callbacks") or []
@@ -137,6 +157,16 @@ def save_training_manifest(config, dm, model, *, trainer=None, best_path=None,
         last_path = trainer.checkpoint_callback.last_model_path or None
     if management is not None:
         training = _lightning_record(run, dm, trainer, management, best_path, last_path)
+    extra = {}
+    if management is not None:
+        extra["epoch_seconds"] = [b - a for a, b in pairwise(management.epoch_times)]
+    if report := bucket_report(dm):
+        extra["bucketing"] = report
+    if management is not None and management.bucket_usage:
+        usage = management.bucket_counts()
+        extra["bucket_usage"] = usage
+        scope = "rank_zero" if trainer.world_size > 1 else "training"
+        extra["bucket_utilization"] = dict(scope=scope, **utilization(usage))
     calibration = {
         name: dict(scale=module.scale_by, shift=module.shift_by)
         for name, module in model.named_modules()
@@ -148,6 +178,7 @@ def save_training_manifest(config, dm, model, *, trainer=None, best_path=None,
         with path.open(encoding="utf-8", errors="replace") as stream:
             reasons = list(dict.fromkeys(line.strip() for line in stream if "falling back" in line.lower()))
     write_json(run / "manifest.json", {
+        **extra,
         "backend": "torch", "torch_version": str(torch.__version__), "commit": git_revision(),
         "config": "config.yaml", "seed": config.get("seed"),
         "dtype": str(next(model.parameters(), torch.empty(0)).dtype),
