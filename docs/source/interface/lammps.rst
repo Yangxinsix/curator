@@ -80,6 +80,33 @@ gives the corresponding pair virial in eV. Packages with
 ``atomic_virial`` support ``stress/atom NULL pair`` with equal sharing
 between edge endpoints. No backend provides centroid stress.
 
+Native MTP and NEP on one node
+------------------------------
+
+Use a native CUDA build and MPI 3 or newer. The experimental multi-GPU
+path requires a fresh export whose manifest declares both ``runtime.mpi``
+and ``runtime.mpi_single_node``. An older export that declares no MPI
+support remains usable on one GPU. For example, export a trained model
+with the element order of your data file.
+
+.. code-block:: bash
+
+   curator-deploy runs/mtp/model_path --target lammps --backend native_cuda \
+     --element-types Li O P Fe --no-reference-fallback --target-path runs/mtp-mpi
+
+Point ``pair_coeff`` to the new ``runs/mtp-mpi/model.json``. On a cluster
+node with two GPUs visible to both ranks, run
+
+.. code-block:: bash
+
+   mpirun -n 2 lmp -k on g 2 -sf kk \
+     -pk kokkos neigh half newton on gpu/aware off -in in.lammps
+
+Check the per-rank PCI identifiers in the log. Each rank needs a distinct
+physical GPU. If the launcher masks each rank to its own device, use
+``-k on g 1``. Keep classic host-staged communication and Newton pair
+communication enabled. The ML-IAP CUDA path still requires one rank.
+
 Build and compatibility
 -----------------------
 

@@ -64,7 +64,7 @@ pair style and coefficients again. Keep the same package and element order.
 | --- | --- | --- |
 | `auto` or `mliap` | Python model, PyTorch, ML-IAP with Python and the Curator bridge | CPU or Kokkos CUDA. The default for ensembles, uncertainty and selected domain heads. |
 | `torchscript` | Scripted potential with LibTorch | Single rank. A conservative, scriptable model with one head. Host neighbor construction. The Torch module may run on CPU or CUDA. |
-| `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Single rank, supported MTP and NEP configurations. Shares the descriptor CUDA kernels with Curator. |
+| `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Supported MTP and NEP configurations. One GPU or experimental [single-node MPI](#native-mtp-and-nep-on-multiple-gpus). |
 
 - The default is ML-IAP. An explicit native export includes a reference
   ML-IAP model unless you pass `--no-reference-fallback`. A launch without
@@ -80,10 +80,10 @@ pair style and coefficients again. Keep the same package and element order.
   metadata. When supplying an in-memory potential, make sure it was trained
   without a neighbor cap. That information can be lost in bare weights.
 - The single-model PaiNN, MTP and NEP ML-IAP packages support host MPI with
-  `comm_style brick`, no uncertainty and no selected head. Use one rank for
-  Kokkos, ensembles, uncertainty, TorchScript and the native executor.
-  A model's `runtime` section records its restrictions. The CPU regression
-  covers 1, 2 and 4 ranks on one node.
+  `comm_style brick`, no uncertainty and no selected head. ML-IAP on
+  Kokkos, ensembles, uncertainty and TorchScript require one rank.
+  Check `runtime` in `model.json` for the capabilities of each package.
+  The CPU regression covers 1, 2 and 4 ranks on one node.
 - QEq, charge outputs and nonconservative forces are outside this package
   contract. Do not exclude neighbors, limit the neighbor group or use
   training-time `max_neighbors`. A system with explicit bonds must retain
@@ -123,6 +123,47 @@ valid map is available. `CURATOR_PAINN_FUSED=1` requests fused message
 passing where supported. Verify the reference trajectory before enabling
 either on a new model. See the [operator map](../docs/code-layout.md) and
 [benchmark commands](../scripts/benchmarks/README.md).
+
+## Native MTP and NEP on multiple GPUs
+
+This experimental path uses one MPI rank per physical GPU on **one node**.
+It needs MPI 3 or newer, the native CUDA build and a new export with
+`runtime.mpi` and `runtime.mpi_single_node` both set to `true`. Older
+single-rank packages continue to run on one GPU. Re-export from the
+checkpoint to enable MPI. The following example requires the native
+executor and avoids loading a reference model.
+
+```bash
+curator-deploy runs/mtp/model_path --target lammps --backend native_cuda \
+  --element-types Li O P Fe --no-reference-fallback --target-path runs/mtp-mpi
+```
+
+Set `pair_coeff * * /absolute/path/to/runs/mtp-mpi/model.json Li O P Fe`
+in the input above. Within a two-GPU allocation where both ranks can see
+both devices, run
+
+```bash
+mpirun -n 2 lmp -k on g 2 -sf kk \
+  -pk kokkos neigh half newton on gpu/aware off -in in.lammps
+```
+
+If the launcher exposes a different GPU to each rank, use `-k on g 1`.
+Check the per-rank PCI device IDs in the log. Two ranks sharing a physical
+GPU, including MIG slices of one GPU, are rejected. Keep Kokkos classic
+host staging (`gpu/aware off`, `comm no`). Leave other communication
+options at their defaults. `comm host` uses a different path. Each rank
+computes local centers with ghost neighbors. LAMMPS returns ghost forces
+to the owners through Newton reverse communication.
+
+With `curator-simulate`, specify the rank count in the launch command,
+for example `mpirun -n 2 lmp -sf kk`. The engine fills in missing GPU
+counts and package options. Supply `-k on g 1` explicitly when devices
+are masked per rank. The optional ML-IAP reference retains its own CPU
+MPI restrictions. See the [cluster check and scaling procedure](../scripts/benchmarks/README.md#single-node-multi-gpu-checks).
+
+For `hybrid/overlay`, assign Curator to **all** type pairs, even if a
+second potential acts on a subset. Skipping a pair would change the
+descriptor. Curator rejects missing assignments and neighbor exclusions.
 
 ## Physical outputs and package checks
 
