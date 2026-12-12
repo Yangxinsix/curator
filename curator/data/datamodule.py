@@ -2,6 +2,7 @@ import pytorch_lightning as pl
 import torch
 from typing import Union, Optional, List, Dict, Callable, Tuple, Literal
 from dataclasses import replace
+from ._replay import ReplayLoader, WorkerSeedLoader
 from ._transform import Transform, UnitTransform
 from ._type_mapper import TypeMapper
 from ._neighborlist import NeighborListTransform, NativeNeighborList
@@ -234,6 +235,7 @@ class AtomsDataModule(pl.LightningDataModule):
             or max_edges_per_batch is not None or self._buckets is not None
         )
         self._pending_sampler_state = None
+        self._pending_loader_state = None
         
         # dataset and dataloaders
         self.dataset = None
@@ -357,7 +359,7 @@ class AtomsDataModule(pl.LightningDataModule):
     def test_dataset(self) -> torch.utils.data.Dataset:
         return self._test_dataset
     
-    def _loader(self, dataset, batch_size, shuffle=False):
+    def _loader(self, dataset, batch_size, shuffle=False, *, train=False):
         options = dict(collate_fn=self._collate_fn, pin_memory=self._pin_memory,
                        num_workers=self._num_workers)
         if self._num_workers:
@@ -365,6 +367,13 @@ class AtomsDataModule(pl.LightningDataModule):
             if self._prefetch_factor is not None:
                 options.update(prefetch_factor=self._prefetch_factor)
         if not self.uses_bucket_sampler:
+            # Distributed training keeps Lightning's sampler replacement.
+            if self.trainer is not None and self.trainer.world_size == 1:
+                if train:
+                    return ReplayLoader(dataset, batch_size=batch_size, shuffle=shuffle,
+                                        progress=self.trainer.fit_loop.epoch_loop.batch_progress, **options)
+                if self._num_workers and self._persistent_workers:
+                    return WorkerSeedLoader(dataset, batch_size=batch_size, **options)
             return torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, **options)
 
         need_edges = self.max_edges_per_batch is not None or self._buckets is not None
@@ -379,7 +388,16 @@ class AtomsDataModule(pl.LightningDataModule):
 
     def train_dataloader(self):
         if self._train_dataloader is None and self.train_dataset is not None:
-            self._train_dataloader = self._loader(self.train_dataset, self.batch_size, self.shuffle)
+            self._train_dataloader = self._loader(self.train_dataset, self.batch_size, self.shuffle, train=True)
+        if self._pending_loader_state is not None and isinstance(self._train_dataloader, ReplayLoader):
+            state = self._pending_loader_state
+            self._pending_loader_state = None
+            torch.set_rng_state(state["rng"].cpu())
+            self._train_dataloader.load_state_dict(state["loader"])
+            if state["validation_workers"] is not None:
+                validation = self.val_dataloader()
+                if isinstance(validation, WorkerSeedLoader):
+                    validation.restore_worker_seed(state["validation_workers"])
         if self._train_dataloader is not None and self.uses_bucket_sampler:
             sampler = self._train_dataloader.batch_sampler
             if self._pending_sampler_state is not None:
@@ -411,11 +429,19 @@ class AtomsDataModule(pl.LightningDataModule):
                 sampler.restart_cycle()
 
     def state_dict(self):
+        if isinstance(self._train_dataloader, ReplayLoader):
+            return dict(train_idx=self.train_idx, rng=torch.get_rng_state(),
+                        loader=self._train_dataloader.state_dict(),
+                        validation_workers=getattr(self._val_dataloader, "worker_start", None))
         if not self.uses_bucket_sampler or self._train_dataloader is None:
             return {}
         return dict(train_idx=self.train_idx, sampler=self._train_dataloader.state_dict())
 
     def load_state_dict(self, state_dict):
+        if "loader" in state_dict:
+            if self.train_idx != state_dict["train_idx"]:
+                raise ValueError("Training split differs from the checkpoint")
+            self._pending_loader_state = state_dict
         if "sampler" in state_dict:
             if not self.uses_bucket_sampler:
                 raise ValueError("Cannot resume a bucketed checkpoint without a bucket sampler")
@@ -792,9 +818,8 @@ class MultiDomainDataModule(pl.LightningDataModule):
             dm.mark_consumed(cycle=True)
 
     def state_dict(self):
-        if not self.uses_bucket_sampler:
-            return {}
-        return {name: dm.state_dict() for name, dm in self.domain_modules.items()}
+        states = {name: dm.state_dict() for name, dm in self.domain_modules.items()}
+        return states if any(states.values()) else {}
 
     def load_state_dict(self, state_dict):
         if state_dict and set(state_dict) != set(self.domain_modules):
