@@ -87,7 +87,8 @@ class NequIP(EquivariantPotential):
         return shapes
 
     def atomic_energy(self, params, batch, positions):
-        center, neighbor, types, radial, envelope, harmonics = self.geometry(batch, positions)
+        center, neighbor, radial, envelope, harmonics = self.geometry(batch, positions)
+        types, known = self.atom_types(batch)
         features = {SCALAR: params["embedding.weight"][types, :, None]}
         for i, inputs, paths, _, outputs in self._layers():
             prefix = f"interactions.{i}"
@@ -132,7 +133,7 @@ class NequIP(EquivariantPotential):
             params, "readout", features[SCALAR][:, :, 0],
             self.readout_mlp_hidden_layers_depth, self.readout_mlp_nonlinearity,
         )
-        return jnp.where(batch["node_mask"], energy[:, 0], 0.0)
+        return self.mask_energy(energy[:, 0], batch, known)
 
 
 def build_nequip(rep, species, avg_num_neighbors):
@@ -153,4 +154,9 @@ def build_nequip(rep, species, avg_num_neighbors):
     for name in ("type_embed_num_features", "readout_mlp_hidden_layers_width"):
         if options.get(name) is None:
             options[name] = widths[0]
-    return NequIP(tuple(species), avg_num_neighbors, num_features=tuple(widths), **options)
+    if options.get("avg_num_neighbors") in (None, "auto"):
+        options["avg_num_neighbors"] = avg_num_neighbors
+    unsupported = set(options) - set(NequIP.__dataclass_fields__)
+    if unsupported:
+        raise ValueError(f"Unsupported JAX NequIP settings: {sorted(unsupported)}")
+    return NequIP(tuple(species), num_features=tuple(widths), **options)

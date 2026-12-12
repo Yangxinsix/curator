@@ -11,12 +11,20 @@ try:
 except ImportError:
     from jax.experimental import enable_x64
 
+from curator.backends.jax.allegro import Allegro, build_allegro
 from curator.backends.jax.data import Frame, collate
 from curator.backends.jax.nequip import build_nequip
 from curator.core.batching import Bucket
 
 
-def _model():
+@pytest.fixture(params=["nequip", "allegro"])
+def model(request):
+    if request.param == "allegro":
+        return build_allegro(
+            dict(cutoff=1.8, feature_dim=6, num_features=3, lmax=2,
+                 num_interactions=2, num_basis=4, radial_mlp_width=8),
+            [1, 8], 2.0,
+        )
     return build_nequip(
         dict(
             cutoff=1.8, num_features=[4, 3, 2], lmax=2, num_interactions=2,
@@ -37,13 +45,13 @@ def _batch():
     return collate([molecule, isolated], [Bucket(4, 7, 12)], "float64")
 
 
-def test_nequip_equivariance_forces_and_update():
+def test_equivariance_forces_and_update(model):
     with enable_x64():
-        model, batch = _model(), _batch()
+        batch = _batch()
         params = model.initialize(3407, "float64")
         assert {name: v.shape for name, v in params.items()} == model.shapes()
         targets = model.lora_targets()
-        assert targets["readout.0.weight"] == "readout"
+        assert {targets[k] for k in targets if k.startswith("readout.")} == {"readout"}
         assert "embedding.weight" not in targets
         assert all(params[k].ndim == 2 for k in targets)
         predict = jax.jit(model.predict)
@@ -93,3 +101,49 @@ def test_nequip_parity_and_widths():
         build_nequip(dict(num_features=[3]), [1, 8], 2.0)
     with pytest.raises(ValueError, match="species"):
         build_nequip(config, [1, 1], 2.0)
+
+
+def test_center_locality_and_angular_response(model):
+    """Allegro sees only the center's star, NequIP also sees a second shell."""
+    with enable_x64():
+        params = model.initialize(3408, "float64")
+        atomic = jax.jit(model.atomic_energy)
+
+        def atomic_energies(a, b):
+            atoms = Atoms("OHH", positions=[(0, 0, 0), a, b])
+            frame = Frame.from_atoms(atoms, cutoff=model.cutoff)
+            batch = collate([frame], [Bucket(2, 5, 8)], "float64")
+            values = np.asarray(atomic(params, batch, batch["positions"]))
+            np.testing.assert_array_equal(values[3:], 0.0)
+            return values[:3]
+
+        # H-H does not enter the cutoff, and O-H lengths stay fixed.
+        right = atomic_energies((1.4, 0, 0), (0, 1.4, 0))
+        straight = atomic_energies((1.4, 0, 0), (-1.4, 0, 0))
+        assert abs(right.sum() - straight.sum()) > 1e-12
+
+        # Only atom 1 is directly bonded to the center.
+        near = atomic_energies((1, 0, 0), (1.9, 0, 0))
+        far = atomic_energies((1, 0, 0), (2.4, 0, 0))
+        if isinstance(model, Allegro):
+            assert near[0] == far[0]
+        else:
+            assert abs(near[0] - far[0]) > 1e-12
+
+
+@pytest.mark.parametrize("field", ["backbone", "pretrained_path", "feature_layer", "type_map"])
+def test_allegro_rejects_torch_options(field):
+    with pytest.raises(ValueError, match=field):
+        build_allegro({field: "external"}, [1], 1.0)
+
+
+def test_zero_capacity_edges_and_unknown_species(model):
+    frame = Frame.from_atoms(Atoms("H"), cutoff=model.cutoff)
+    batch = collate([frame], [Bucket(2, 2, 0)], "float32")
+    params = model.initialize(3409, "float32")
+    predict = jax.jit(model.predict)
+    energy, forces = predict(params, batch)
+    assert np.isfinite(energy).all()
+    np.testing.assert_array_equal(forces, 0)
+    batch["atomic_numbers"][0] = 6
+    assert np.isnan(predict(params, batch)[0][0])

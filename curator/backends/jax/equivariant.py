@@ -109,7 +109,9 @@ class EquivariantPotential:
         vectors = positions[neighbor] - positions[center] + shifts
         # Padded edges have coincident endpoints. Replace before taking any
         # norms so both the forces and the force-loss derivatives stay finite.
-        mask = batch["edge_mask"][:, None]
+        mask = (
+            batch["edge_mask"] & batch["node_mask"][center] & batch["node_mask"][neighbor]
+        )[:, None]
         vectors = jnp.where(mask, vectors, jnp.ones_like(vectors))
         distance = jnp.linalg.norm(vectors, axis=1, keepdims=True)
         x = distance / self.cutoff
@@ -125,10 +127,17 @@ class EquivariantPotential:
             normalize=False,
             normalization="component",
         )
-        # Runner validates species membership. The dummy node maps to index 0.
+        return center, neighbor, radial, envelope, harmonics.chunks
+
+    def atom_types(self, batch):
+        # The runner rejects unknown elements. Do not silently alias them to
+        # species zero for callers that bypass the runner and trace directly.
         match = batch["atomic_numbers"][:, None] == jnp.asarray(self.species)
-        types = jnp.argmax(match, axis=1)
-        return center, neighbor, types, radial, envelope, harmonics.chunks
+        return jnp.argmax(match, axis=1), jnp.any(match, axis=1)
+
+    @staticmethod
+    def mask_energy(energy, batch, known):
+        return jnp.where(batch["node_mask"], jnp.where(known, energy, jnp.nan), 0.0)
 
     def energy(self, params, batch, positions):
         atomic = self.atomic_energy(params, batch, positions)
