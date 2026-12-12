@@ -74,6 +74,26 @@ size_t tensor_bytes(const torch::Tensor &tensor)
   return tensor.defined() ? tensor.numel() * tensor.element_size() : 0;
 }
 
+// All lanes vote, including inactive lanes in the last chunk. Prefixes
+// count only lower-numbered live lanes so compaction preserves CSR order.
+struct ExactRowVote {
+  int count;
+  int prefix;
+};
+
+KOKKOS_INLINE_FUNCTION ExactRowVote exact_row_vote(bool active, unsigned lane)
+{
+#ifdef __CUDA_ARCH__
+  const unsigned mask = __ballot_sync(0xffffffffu, active);
+  return {__popc(mask), __popc(mask & ((1u << lane) - 1u))};
+#else
+  (void) active;
+  (void) lane;
+  Kokkos::abort("curator/kk exact row voting requires CUDA");
+  return {};
+#endif
+}
+
 struct CalibratedEnergy {
   const float *values;
   const int64_t *types;
@@ -657,21 +677,38 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
   // normal displacement policy.  Exact membership is geometry-dependent,
   // however, so count it on every force evaluation.  Computing distance in
   // float matches the geometry consumed by all current native descriptors.
+
+  // CUDA TeamPolicy with vector length one maps consecutive team ranks
+  // to consecutive lanes. Assign complete warps, never partial rows, to a
+  // team. Widen candidate offsets before adding lanes near INT32_MAX.
+  constexpr int warp_width = 32;
+  constexpr int rows_per_team = 4;
+  using RowPolicy = Kokkos::TeamPolicy<DeviceType>;
+  using RowTeam = typename RowPolicy::member_type;
+  const RowPolicy row_policy(exec, (nlocal + rows_per_team - 1) / rows_per_team,
+                              rows_per_team * warp_width, 1);
   Kokkos::parallel_for(
-      "curator_desc:count_exact_neighbors",
-      Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
-      KOKKOS_LAMBDA(const int i) {
+      "curator_desc:count_exact_neighbors", row_policy,
+      KOKKOS_LAMBDA(const RowTeam &team) {
+        const int i = team.league_rank() * rows_per_team + team.team_rank() / warp_width;
+        if (i >= nlocal) return;
+        const unsigned lane = team.team_rank() % warp_width;
+        const int end = full_row_ptr(i + 1);
         int count = 0;
-        for (int edge = full_row_ptr(i); edge < full_row_ptr(i + 1); ++edge) {
-          const int j = full_neighbors(edge);
-          const float dx = static_cast<float>(x(j, 0) - x(i, 0));
-          const float dy = static_cast<float>(x(j, 1) - x(i, 1));
-          const float dz = static_cast<float>(x(j, 2) - x(i, 2));
-          const bool active = sqrtf(dx * dx + dy * dy + dz * dz) < exact_cutoff;
-          full_active(edge) = static_cast<uint8_t>(active);
-          if (active) ++count;
+        for (int64_t base = full_row_ptr(i); base < end; base += warp_width) {
+          const int64_t edge = base + lane;
+          bool active = false;
+          if (edge < end) {
+            const int j = full_neighbors(edge);
+            const float dx = static_cast<float>(x(j, 0) - x(i, 0));
+            const float dy = static_cast<float>(x(j, 1) - x(i, 1));
+            const float dz = static_cast<float>(x(j, 2) - x(i, 2));
+            active = sqrtf(dx * dx + dy * dy + dz * dz) < exact_cutoff;
+            full_active(edge) = static_cast<uint8_t>(active);
+          }
+          count += exact_row_vote(active, lane).count;
         }
-        exact_counts(i) = count;
+        if (lane == 0) exact_counts(i) = count;
       });
 
   // Scan once more than the row count to write the CSR sentinel. Passing
@@ -707,12 +744,20 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
   if (report_neighbor_stats_) ++exact_compactions_;
 
   Kokkos::parallel_for(
-      "curator_desc:compact_exact_geometry",
-      Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
-      KOKKOS_LAMBDA(const int i) {
-        int output_edge = row_offsets(i);
-        for (int edge = full_row_ptr(i); edge < full_row_ptr(i + 1); ++edge) {
-          if (!full_active(edge)) continue;
+      "curator_desc:compact_exact_geometry", row_policy,
+      KOKKOS_LAMBDA(const RowTeam &team) {
+        const int i = team.league_rank() * rows_per_team + team.team_rank() / warp_width;
+        if (i >= nlocal) return;
+        const unsigned lane = team.team_rank() % warp_width;
+        const int end = full_row_ptr(i + 1);
+        int next = row_offsets(i);
+        for (int64_t base = full_row_ptr(i); base < end; base += warp_width) {
+          const int64_t edge = base + lane;
+          const bool active = edge < end && full_active(edge);
+          const auto vote = exact_row_vote(active, lane);
+          const int output_edge = next + vote.prefix;
+          next += vote.count;
+          if (!active) continue;
           const int j = full_neighbors(edge);
           const float dx = static_cast<float>(x(j, 0) - x(i, 0));
           const float dy = static_cast<float>(x(j, 1) - x(i, 1));
@@ -726,7 +771,6 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
             centers64(output_edge) = i;
             neighbors64(output_edge) = j;
           }
-          ++output_edge;
         }
       });
 }
