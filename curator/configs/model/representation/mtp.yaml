@@ -1,0 +1,12 @@
+_target_: curator.model.mtp.MTP
+cutoff: 5.0
+n_max: 3
+max_rank: 2
+max_correlation: 3
+max_level: 12
+species: ${data.species}
+radial_basis: bessel
+cutoff_fn: polynomial
+cutoff_power: 6.0
+avg_num_neighbors: ${data.avg_num_neighbors}
+inference_backend: reference
