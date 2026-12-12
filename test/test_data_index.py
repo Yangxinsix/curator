@@ -141,3 +141,65 @@ def test_data_module_respects_explicit_split_and_train_order(tmp_path):
     assert [m["index"] for m in next(iter(dm.train_dataloader()))["meta"]] == [2, 0]
     assert dm._get_scale_shift()[0] == pytest.approx(1.0)
     assert [r["id"] for r in dm.train_dataset.frames] == [2, 0]
+
+
+def test_budget_and_padding_replay_at_consumed_position(tmp_path):
+    options = dict(cache_dir=tmp_path / "cache", cache_topology=True,
+                   batch_size=3, max_neighbors=2, bucket_by_pbc=True,
+                   max_atoms_per_batch=7, max_edges_per_batch=12, bucket_seed=12, shuffle=True,
+                   micro_padding={"buckets": [dict(graphs=3, atoms=8, edges=13)]})
+    dm = make_dm(tmp_path, **options)
+    dl = dm.train_dataloader()
+    batches = list(dl)
+    assert len(batches) == 2
+    assert sorted(m["index"] for batch in batches for m in batch["meta"] if m) == [0, 1, 2]
+    for batch in batches:
+        assert len(batch["graph_mask"]) == 3
+        assert len(batch["node_mask"]) == 8
+        assert len(batch["edge_mask"]) == 13
+        assert batch["edge_mask"].sum() == 6 * batch["graph_mask"].sum()
+        moved = dm.transfer_batch_to_device(batch, torch.device("cpu"), 0)
+        assert moved["targets"][p.energy] is moved[p.energy]
+    assert dm.state_dict()["sampler"]["consumed"] == 0  # iterating may have prefetched
+    dm.mark_consumed()
+    state = dm.state_dict()
+    other = make_dm(tmp_path, **options)
+    other.load_state_dict(state)
+    remaining = list(other.train_dataloader())
+    assert len(remaining) == 1
+    assert remaining[0]["meta"] == batches[1]["meta"]
+
+
+def test_combined_domains_keep_individual_weights_and_replay(tmp_path):
+    from curator.data.datamodule import build_datamodule
+
+    source = make_dm(tmp_path).datapath
+    dm = build_datamodule(
+        datapath={
+            "new": dict(datapath=source, num_train=3, max_atoms_per_batch=3),
+            "replay": dict(datapath=source, num_train=1, weight=.5),
+        },
+        batch_size=1, num_val=1, cutoff=2.5, num_workers=0,
+        train_val_split="sequential", shuffle=False)
+    dm.setup()
+    dm.setup("fit")
+    dm.domain_modules["replay"].dataset.weight = .75
+    seen = []
+    for batch, _, _ in dm.train_dataloader():
+        assert batch["replay"]["weight"].item() == .75
+        assert batch["replay"]["domain_weight"].item() == .5
+        seen.append(batch["new"]["meta"][0]["index"])
+        dm.mark_consumed()
+    assert seen == [0, 1, 2]
+
+
+def test_dict_metadata_and_csr_collation():
+    from curator.data.collate_atoms_data import collate_atoms_data
+    frame = {p.n_atoms: torch.tensor([2]), p.n_pairs: torch.tensor([2]),
+             p.edge_idx: torch.tensor([[0, 1], [1, 0]]), "_edge_ptr": torch.tensor([0, 1, 2]),
+             p.energy: torch.tensor([7.]), "task": "A", "weight": 0.5, "meta": {"index": 9}}
+    batch = collate_atoms_data([frame, frame])
+    assert batch["_edge_ptr"].tolist() == [0, 1, 2, 3, 4]
+    assert batch["meta"][0] == frame["meta"]
+    assert batch["task"] == ["A", "A"]
+    assert batch["weight"].tolist() == [.5, .5]
