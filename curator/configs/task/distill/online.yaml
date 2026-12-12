@@ -1,0 +1,3 @@
+# JAX checkpoint or run directory. Each batch is labeled before the student update.
+mode: online
+teacher_model_path: null
