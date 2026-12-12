@@ -3,11 +3,14 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from curator.data import properties
 
-from .artifacts import ensure_dir, error_result, path_status, utc_now, write_json, write_text
+from .artifacts import (
+    ensure_dir, error_result, path_status, reserve_request,
+    run_export, utc_now, write_json, write_text,
+)
 
 
 _ALLOWED_METHODS = {"auto", "mahalanobis"}
@@ -96,28 +99,6 @@ def _target_capabilities(method: str, implementation: str, kernel: str) -> Dict[
     }
 
 
-def _run_subprocess(
-    command: List[str],
-    *,
-    run_dir: Path,
-    timeout_sec: int,
-    stdout_name: str,
-    stderr_name: str,
-) -> Tuple[subprocess.CompletedProcess[str], Dict[str, str]]:
-    completed = subprocess.run(
-        command,
-        cwd=str(Path.cwd()),
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-    )
-    return completed, {
-        "stdout": write_text(run_dir / stdout_name, completed.stdout),
-        "stderr": write_text(run_dir / stderr_name, completed.stderr),
-    }
-
-
 def inject_uncertainty_model(
     model_path: str,
     method: str = "auto",
@@ -132,6 +113,7 @@ def inject_uncertainty_model(
     load_weights_only: bool = False,
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
+    device: str = "cpu",
 ) -> Dict[str, Any]:
     """Inject uncertainty into a single PyTorch-native NeuralNetworkPotential."""
 
@@ -153,13 +135,17 @@ def inject_uncertainty_model(
         request = {
             "model_path": str(model_path),
             "target_path": str(target_path),
+            "device": device or "cpu",
             "load_weights_only": load_weights_only,
             "cfg_path": cfg_path,
             "uncertainty_spec": spec,
             "implementation": implementation,
         }
         request_path = run_dir / "inject_uncertainty_request.json"
-        artifacts["request"] = write_json(request_path, request)
+        conflict = reserve_request(request_path, request, target_path, run_dir / "uncertainty_manifest.json")
+        if conflict:
+            return conflict
+        artifacts["request"] = str(request_path)
         snippet = (
             "import json, sys, torch; "
             "from pathlib import Path; "
@@ -172,7 +158,7 @@ def inject_uncertainty_model(
             "\nif cfg_path is not None:\n"
             "    cfg=read_user_config(cfg_path, config_path='configs', config_name='train')\n"
             "    normalize_config_sequences(cfg)\n"
-            "models=load_models(request['model_path'], device=None, load_compiled=False, load_weights_only=request.get('load_weights_only', False), cfg=cfg); "
+            "models=load_models(request['model_path'], device=request['device'], load_compiled=False, load_weights_only=request.get('load_weights_only', False), cfg=cfg); "
             "\nif len(models) != 1:\n"
             "    raise ValueError('inject_uncertainty_model expects exactly one model_path')\n"
             "model=models[0]; "
@@ -182,7 +168,7 @@ def inject_uncertainty_model(
             "torch.save(model, request['target_path'])"
         )
         command = [sys.executable, "-c", snippet, str(request_path)]
-        completed, logs = _run_subprocess(
+        completed, logs = run_export(
             command,
             run_dir=run_dir,
             timeout_sec=timeout_sec,

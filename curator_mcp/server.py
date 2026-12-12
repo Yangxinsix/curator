@@ -47,14 +47,16 @@ def _run_command(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
+        from .runners.artifacts import process_text
+
         return {
             "ok": False,
             "status": "timeout",
             "command": list(command),
             "cwd": cwd or os.getcwd(),
             "timeout_sec": timeout_sec,
-            "stdout": exc.stdout or "",
-            "stderr": exc.stderr or "",
+            "stdout": process_text(exc.stdout),
+            "stderr": process_text(exc.stderr),
         }
 
     return {
@@ -218,6 +220,7 @@ def inject_uncertainty_model(
     load_weights_only: bool = False,
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
+    device: str = "cpu",
 ) -> Dict[str, Any]:
     """Inject uncertainty outputs into a single PyTorch-native NeuralNetworkPotential."""
     from curator_mcp.runners.uncertainty import inject_uncertainty_model as runner
@@ -236,6 +239,7 @@ def inject_uncertainty_model(
         load_weights_only=load_weights_only,
         cfg_path=cfg_path,
         timeout_sec=timeout_sec,
+        device=device,
     )
 
 
@@ -247,6 +251,7 @@ def deploy_model(
     load_weights_only: bool = False,
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
+    device: str = "cpu",
 ) -> Dict[str, Any]:
     """Deploy an existing model into torchscript, pair-curator, mliap, or mliap-kk format."""
     from curator_mcp.runners.deploy import deploy_model as runner
@@ -259,6 +264,7 @@ def deploy_model(
         load_weights_only=load_weights_only,
         cfg_path=cfg_path,
         timeout_sec=timeout_sec,
+        device=device,
     )
 
 
