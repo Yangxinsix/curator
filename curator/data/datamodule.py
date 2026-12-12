@@ -60,6 +60,36 @@ class _DomainTaggedDataset(Dataset):
         raise AttributeError(name)
 
 
+class _BucketLoader(torch.utils.data.DataLoader):
+    """Expose the Lightning epoch length separately from remaining sampler work."""
+    progress = None
+    cycle = False
+
+    def __len__(self):
+        remaining = super().__len__()
+        if self.progress is None:
+            return remaining
+        # Lightning restores its own processed-batch counter and compares it to
+        # this length. Returning only the suffix would subtract progress twice.
+        return remaining + self.batch_sampler.state_dict()["consumed"]
+
+    def state_dict(self):
+        state = self.batch_sampler.state_dict()
+        if self.progress is not None:
+            # Lightning's checkpoint callback runs after step processing but
+            # *before* the module's on_train_batch_end calls mark_consumed.
+            count = self.progress.current.processed
+            if self.cycle and len(self):
+                count %= len(self)
+            state["consumed"] = count
+        return state
+
+    def load_state_dict(self, state):
+        if self.progress is not None and self.batch_sampler.sampler.epoch > state["epoch"]:
+            return  # finished-epoch checkpoint, already repacked for the next epoch
+        self.batch_sampler.load_state_dict(state)
+
+
 class AtomsDataModule(pl.LightningDataModule):
     def __init__(
         self,
@@ -332,7 +362,7 @@ class AtomsDataModule(pl.LightningDataModule):
             max_atoms_per_batch=self.max_atoms_per_batch, max_edges_per_batch=self.max_edges_per_batch,
             shuffle=shuffle, seed=self.bucket_seed, buckets=self._buckets,
         )
-        return torch.utils.data.DataLoader(ReplicaAwareDataset(dataset), batch_sampler=sampler, **options)
+        return _BucketLoader(ReplicaAwareDataset(dataset), batch_sampler=sampler, **options)
 
     def train_dataloader(self):
         if self._train_dataloader is None and self.train_dataset is not None:
@@ -346,6 +376,8 @@ class AtomsDataModule(pl.LightningDataModule):
             # that shuffling variable-size frames cannot drop a longer tail.
             if self.trainer is not None:
                 sampler.set_epoch(self.trainer.current_epoch)
+                self._train_dataloader.progress = self.trainer.fit_loop.epoch_loop.batch_progress
+                self._train_dataloader.cycle = isinstance(self.train_dataset, _DomainTaggedDataset)
         return self._train_dataloader
 
     def val_dataloader(self):
@@ -368,7 +400,7 @@ class AtomsDataModule(pl.LightningDataModule):
     def state_dict(self):
         if not self.uses_bucket_sampler or self._train_dataloader is None:
             return {}
-        return dict(train_idx=self.train_idx, sampler=self._train_dataloader.batch_sampler.state_dict())
+        return dict(train_idx=self.train_idx, sampler=self._train_dataloader.state_dict())
 
     def load_state_dict(self, state_dict):
         if "sampler" in state_dict:

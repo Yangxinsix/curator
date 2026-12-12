@@ -203,3 +203,47 @@ def test_dict_metadata_and_csr_collation():
     assert batch["meta"][0] == frame["meta"]
     assert batch["task"] == ["A", "A"]
     assert batch["weight"].tolist() == [.5, .5]
+
+
+def test_lightning_checkpoint_replays_exactly_20_vs_10_plus_10(tmp_path):
+    """Exercise actual callback ordering and a restart in the middle of epoch 4."""
+    import pytorch_lightning as pl
+
+    class Probe(pl.LightningModule):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(0.5, dtype=torch.float64))
+            self.seen = []
+
+        def training_step(self, batch, batch_idx):
+            self.seen.append((self.global_step, self.current_epoch, batch["meta"][0]["index"]))
+            return (self.scale - batch["energy"].mean()).square()
+
+        def on_train_batch_end(self, outputs, batch, batch_idx):
+            self.trainer.datamodule.mark_consumed()
+
+        def configure_optimizers(self):
+            return torch.optim.Adam(self.parameters(), lr=.01)
+
+    def fit(checkpoint=None):
+        model = Probe()
+        callback = pl.callbacks.ModelCheckpoint(
+            dirpath=tmp_path / "checkpoints", every_n_train_steps=10,
+            filename="step-{step}", auto_insert_metric_name=False, save_top_k=-1,
+        )
+        trainer = pl.Trainer(
+            accelerator="cpu", devices=1, max_steps=20, enable_progress_bar=False,
+            logger=False, limit_val_batches=0, enable_checkpointing=checkpoint is None,
+            callbacks=[callback] if checkpoint is None else [],
+            reload_dataloaders_every_n_epochs=1, use_distributed_sampler=False,
+        )
+        dm = make_dm(tmp_path, batch_size=1, bucket_seed=3407, shuffle=True,
+                     cache_dir=tmp_path / "cache", cache_topology=True, max_atoms_per_batch=3)
+        trainer.fit(model, datamodule=dm, ckpt_path=checkpoint)
+        return model
+
+    full = fit()
+    restart = fit(tmp_path / "checkpoints" / "step-10.ckpt")
+    assert len(full.seen) == 20
+    assert full.seen[10:] == restart.seen
+    assert torch.equal(full.scale, restart.scale)
