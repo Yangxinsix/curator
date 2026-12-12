@@ -1,0 +1,178 @@
+"""Opt-in single-GPU regression for the native MTP/NEP LAMMPS executor.
+
+Set CURATOR_LAMMPS_EXECUTABLE and CURATOR_TEST_LAMMPS_CUDA=1. Run serially
+on one available GPU. Only the lmp subprocess should open a CUDA context.
+"""
+import json
+import os
+import subprocess
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.io import write
+from ase.neighborlist import neighbor_list
+
+
+EXECUTABLE = os.getenv("CURATOR_LAMMPS_EXECUTABLE")
+pytestmark = pytest.mark.skipif(
+    not EXECUTABLE or os.getenv("CURATOR_TEST_LAMMPS_CUDA") != "1" or os.getenv("CUDA_VISIBLE_DEVICES") == "",
+    reason="requires CURATOR_TEST_LAMMPS_CUDA=1 and a CUDA-enabled CURATOR_LAMMPS_EXECUTABLE",
+)
+SPECIES = ["Si", "O"]  # LAMMPS and descriptor element indices are in opposite orders.
+CUTOFF = 4.
+BAR_A3_PER_EV = 1.6021765e6
+INITIAL = Atoms("SiOSi", positions=[[1, 4, 4], [1.3, 8.6, 4.2], [22.6, 6.1, 5.2]], cell=[24] * 3, pbc=True)
+
+
+def _model(family):
+    import torch
+    from curator.data.properties import HeadConfig
+    from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
+    from curator.model import MTP, NEP, NeuralNetworkPotential
+
+    options = dict(species=SPECIES, cutoff=CUTOFF, avg_num_neighbors=2.)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(19)
+        if family == "mtp":
+            rep = MTP(**options, n_max=2, max_level=8)
+        else:
+            rep = NEP(**options, n_max_radial=2, n_max_angular=2, l_max=2,
+                      angular_cutoff=3.7, num_neurons=8, typewise_network=True)
+    scale = GlobalRescaleShift([HeadConfig(
+        key="energy", is_atomwise=True, atomwise_key="atomic_energy", reduction="sum",
+        scale_by=1.7, shift_by=.3, per_species_shift={"Si": -.5, "O": 1.2},
+    )])
+    gradient = GradientOutput(model_outputs=["forces", "virial"], compute_edge_forces=True)
+    return NeuralNetworkPotential(rep, [PairwiseDistance()], [gradient, scale],
+                                  model_outputs=["energy", "atomic_energy"]).float().eval()
+
+
+def _reference(model, atoms):
+    """Fresh exact ASE graph, CPU Torch model and an equal split of each edge virial."""
+    import torch
+
+    i, j, vectors = neighbor_list("ijD", atoms, CUTOFF)
+    output = model({
+        "n_atoms": torch.tensor([len(atoms)]), "atomic_numbers": torch.tensor(atoms.numbers),
+        "positions": torch.tensor(atoms.positions, dtype=torch.float32),
+        "_image_index": torch.zeros(len(atoms), dtype=torch.long),
+        "_edge_index": torch.from_numpy(np.column_stack((i, j))).long(),
+        "_edge_difference": torch.tensor(vectors, dtype=torch.float32),
+    })
+    grad = output["edge_forces"].detach().numpy()
+    # LAMMPS order xx, yy, zz, xy, xz, yz.
+    half = -.5 * vectors[:, [0, 1, 2, 0, 0, 1]] * grad[:, [0, 1, 2, 1, 2, 2]]
+    local = np.zeros((len(atoms), 6))
+    np.add.at(local, i, half)
+    np.add.at(local, j, half)
+    return len(i), {
+        "energy": output["energy"].item(),
+        "forces": output["forces"].detach().numpy(),
+        "atomic_energy": output["atomic_energy"].detach().numpy().reshape(-1),
+        "virial": output["virial"].detach().numpy().reshape(6)[[0, 1, 2, 5, 4, 3]],
+        "atomic_virial": local,
+    }
+
+
+def _input(folder):
+    write(folder / "system.data", INITIAL, format="lammps-data", specorder=SPECIES, masses=True)
+    # The moving atom crosses both cutoffs without moving half the skin. Each
+    # following run 0 must rebuild, even at the same step and local atom count.
+    runs = [
+        ("fix sweep moving move linear -250 0 0 units box", 5),
+        ("unfix sweep\nset atom 3 x 0.25", 0),
+        ("set atom 3 type 2", 0),
+        ("set atom 2 x 12 y 12 z 12\nset atom 3 x 1 y 16 z 18", 0),
+        ("set atom 2 x 1.3 y 8.6 z 4.2\nset atom 3 x 22.6 y 6.1 z 5.2", 0),
+    ]
+    script = """units metal
+atom_style atomic
+boundary p p p
+newton on
+read_data system.data
+pair_style curator
+pair_coeff * * model.json Si O
+neighbor 3.0 bin
+neigh_modify every 1 delay 0 check yes
+timestep 0.001
+group moving id 3
+compute q all pressure NULL pair
+compute e all pe/atom pair
+compute s all stress/atom NULL pair
+thermo 1
+thermo_style custom step pe c_q[1] c_q[2] c_q[3] c_q[4] c_q[5] c_q[6] vol
+thermo_modify format float %.16g
+"""
+    for index, (change, steps) in enumerate(runs):
+        script += f"""{change}
+dump d all custom 1 frames.{index} id type x y z fx fy fz c_e c_s[1] c_s[2] c_s[3] c_s[4] c_s[5] c_s[6]
+dump_modify d sort id first yes format float %.16g
+run {steps}
+undump d
+"""
+    (folder / "run.in").write_text(script)
+    return [steps + 1 for _, steps in runs]
+
+
+def _check_frames(folder, stdout, counts, model):
+    lines = stdout.splitlines()
+    headers = [i for i, line in enumerate(lines) if "PotEng" in line and "Volume" in line]
+    assert len(headers) == len(counts), stdout
+    edge_counts = []
+    for run, (header, count) in enumerate(zip(headers, counts)):
+        frames = (folder / f"frames.{run}").read_text().split("ITEM: TIMESTEP\n")[1:]
+        assert len(frames) == count
+        for step, frame in enumerate(frames):
+            thermo = np.fromstring(lines[header + 1 + step], sep=" ")
+            rows = frame.splitlines()
+            assert thermo.shape == (9,) and thermo[0] == int(rows[0]) == (5 if run else step)
+            values = np.loadtxt(rows[8:])
+            np.testing.assert_array_equal(values[:, 0], [1, 2, 3])
+            np.testing.assert_array_equal(values[:, 1], [1, 2, 2 if run >= 2 else 1])
+            atoms = Atoms([SPECIES[int(t) - 1] for t in values[:, 1]], positions=values[:, 2:5],
+                          cell=INITIAL.cell, pbc=True)
+            edges, expected = _reference(model, atoms)
+            edge_counts.append(edges)
+            actual = dict(energy=thermo[1], virial=thermo[2:8] * thermo[8] / BAR_A3_PER_EV,
+                          forces=values[:, 5:8], atomic_energy=values[:, 8],
+                          atomic_virial=-values[:, 9:15] / BAR_A3_PER_EV)
+            for key, reference in expected.items():
+                np.testing.assert_allclose(actual[key], reference, atol=3.e-5, rtol=3.e-5,
+                                           err_msg=f"run {run}, step {int(thermo[0])}, {key}")
+    # Zero physical edges with a populated skin and with an empty skin.
+    assert edge_counts == [4, 4, 2, 2, 0, 0, 4, 4, 0, 4]
+
+
+@pytest.mark.parametrize("family", ["mtp", "nep"])
+@pytest.mark.parametrize("mode", ["exact", "full"])
+def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, mode):
+    env = dict(os.environ, CURATOR_DESC_NEIGHBORS=mode, CURATOR_DESC_REPORT_NEIGHBOR_STATS="1")
+    env.setdefault("CURATOR_CUDA_MEMORY_FRACTION", "0.55")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    import torch
+    from curator.simulate.lammps_package import export_lammps_package
+
+    model = _model(family)
+    export_lammps_package(model, tmp_path, species=SPECIES, backend="native_cuda", reference_fallback=False)
+    counts = _input(tmp_path)
+    assert not torch.cuda.is_initialized()
+    command = [EXECUTABLE, "-k", "on", "g", "1", "-sf", "kk", "-pk", "kokkos", "neigh", "half",
+               "newton", "on", "-in", "run.in"]
+    result = subprocess.run(command, cwd=tmp_path, env=env, text=True, timeout=90,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert result.returncode == 0, result.stdout
+    assert "Curator selected backend: native_cuda" in result.stdout
+    _check_frames(tmp_path, result.stdout, counts, model)
+    records = [json.loads(line.split(" ", 1)[1]) for line in result.stdout.splitlines()
+               if line.startswith("CURATOR_DESC_NEIGHBOR_STATS ")]
+    assert len(records) == 1, result.stdout
+    stats, = records
+    assert stats["mode"] == stats["path"] == mode
+    assert stats["global_rebuilds"] == len(counts)
+    assert stats["full_edges"] == 6
+    assert stats["processed_edges"] == (4 if mode == "exact" else 6)
+    assert stats["full_skin_steps"] == (sum(counts) if mode == "full" else 0)
+    assert stats["exact_compactions"] == (sum(counts) if mode == "exact" else 0)
+    exact = (stats["min_exact_edges"], stats["max_exact_edges"], stats["exact_edges"])
+    assert exact == ((0, 4, 4) if mode == "exact" else (None, None, None))
