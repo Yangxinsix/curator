@@ -221,3 +221,57 @@ def test_cuda_mtp_analytic_update_on_current_stream(rank, correlation, mode, mon
         torch.cuda.empty_cache()
     for expected, actual in zip(*values, strict=True):
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.skipif(not CUDA_NATIVE, reason="set CURATOR_TEST_CUDA=1 on a CUDA host with nvcc")
+@pytest.mark.parametrize("cutoff_fn", ["polynomial", "cosine"])
+def test_cuda_mtp_irregular_rows_and_edge_only(cutoff_fn, monkeypatch, cuda_guard):
+    # Include a center without neighbors, several shorter than one warp and
+    # one spanning multiple passes through the block. Ghost neighbors repeat.
+    torch.manual_seed(142)
+    lengths = torch.tensor([0, 1, 19, 47, 128, 179])
+    n = len(lengths)
+    types = torch.arange(n + 8) % 4
+    centers = torch.repeat_interleave(torch.arange(n), lengths)
+    neighbors = torch.randint(n, len(types), centers.shape)
+    edges = torch.stack((centers, neighbors), dim=1)
+    diff = torch.randn(len(edges), 3)
+    diff[-2:] = torch.tensor([[0., 0., 0.], [5., 0., 0.]])
+    model = MTP(cutoff=5., cutoff_fn=cutoff_fn, n_max=3, max_level=12,
+                species=["Li", "O", "P", "Fe"], avg_num_neighbors=48.).requires_grad_(False)
+    model.atomic_bias.normal_()
+    atomic, features = model._reference_from_geometry(
+        edges, diff.requires_grad_(), types, n, model.linear_coefficients, model.atomic_bias,
+    )
+    gradient, = torch.autograd.grad(atomic.sum(), diff)
+    forces = torch.zeros(len(types), 3)
+    forces.index_add_(0, centers, gradient)
+    forces.index_add_(0, neighbors, -gradient)
+    expected = (atomic.detach(), gradient, forces, features.detach())
+
+    model.cuda()
+    backend = _NativeMTPBackend()
+    extension = backend._load_extension()
+    basis = model.embeddings["radial"].basis
+    ptr = torch.cat((torch.zeros(1, dtype=torch.long), lengths.cumsum(0)))
+    args = (ptr.cuda(), centers.cuda(), neighbors.cuda(), diff.detach().cuda(), types.cuda(),
+            basis.bessel_weights, model.linear_coefficients, model.atomic_bias, *backend._packed(model),
+            n, model.cutoff, basis.prefactor, model.cutoff_power, model.avg_num_neighbors.item(),
+            model.n_max, cutoff_fn == "cosine", (), True)
+
+    def evaluate(fn):
+        return tuple(x.cpu() for x in fn(*args))
+
+    monkeypatch.setenv("CURATOR_MTP_SERIAL", "1")
+    serial = evaluate(extension.evaluate_edges)
+    monkeypatch.delenv("CURATOR_MTP_SERIAL")
+    previous = torch.get_deterministic_debug_mode()
+    try:
+        torch.set_deterministic_debug_mode("error")
+        deterministic = evaluate(extension.evaluate_edges)
+        torch.testing.assert_close(deterministic, serial, rtol=0., atol=0.)
+        torch.set_deterministic_debug_mode("default")
+        for fn, targets in ((extension.evaluate_edges, expected[:2]), (extension.evaluate, expected)):
+            torch.testing.assert_close(evaluate(fn), targets, atol=1e-5, rtol=1e-4)
+    finally:
+        torch.set_deterministic_debug_mode(previous)
