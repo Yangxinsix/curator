@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from ase.calculators.calculator import PropertyNotImplementedError
 from ase.io import read
 from ase.io.trajectory import TrajectoryReader
 
@@ -32,11 +33,11 @@ class Frame:
         if atoms.calc is not None:
             try:
                 targets["energy"] = atoms.get_potential_energy()
-            except RuntimeError:
+            except PropertyNotImplementedError:
                 pass
             try:
                 targets["forces"] = atoms.get_forces(apply_constraint=False)
-            except RuntimeError:
+            except PropertyNotImplementedError:
                 pass
         weight = float(atoms.info.get("weight", 1.0))
         if not np.isfinite(weight) or weight < 0:
@@ -45,6 +46,8 @@ class Frame:
             raise ValueError("Non-finite energy or force label")
         pos, cell = atoms.positions, atoms.cell.array
         edges, shifts = native_edges(pos, cell, atoms.pbc, cutoff, max_neighbors)
+        if np.max(np.abs(shifts), initial=0) > np.iinfo(np.int32).max:
+            raise OverflowError("JAX integer cell shifts must fit int32")
         vectors = pos[edges[:, 1]] - pos[edges[:, 0]] + shifts @ cell
         if np.any(np.linalg.norm(vectors, axis=1) == 0):
             raise ValueError("PaiNN cannot normalize zero-length edges")
