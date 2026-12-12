@@ -54,6 +54,7 @@ def predict(model, params, batch, outputs=("energy", "forces")):
     Selected Hessian rows and projections use Hessian-vector products, with
     no dense Hessian unless the full matrix is explicitly requested.
     """
+    outputs = (outputs,) if isinstance(outputs, str) else tuple(outputs)
     keys = set(outputs)
     if not keys:
         return {}

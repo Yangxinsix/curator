@@ -169,13 +169,14 @@ def _index(batch, prop):
     return image[None, :, None]
 
 
-def valid_mask(batch, target):
+def valid_mask(batch, target, *, truth=None):
     """Effective scalar observations, independently of graph and domain weights."""
     import jax.numpy as jnp
     from .observables import node_mask, sampled_rows, volume
 
     prop = target.prediction
-    truth = reference(batch, target)
+    if truth is None:
+        truth = reference(batch, target)
     if not target.is_penalty and target.label not in batch.get("targets", {}):
         return jnp.zeros_like(truth, dtype=bool)
     image = batch["_image_index"]
@@ -203,11 +204,11 @@ def valid_mask(batch, target):
     return valid
 
 
-def _layout(batch, target):
+def _layout(batch, target, truth=None):
     import jax.numpy as jnp
 
     graph = _index(batch, target.prediction)
-    valid = valid_mask(batch, target)
+    valid = valid_mask(batch, target, truth=truth)
     if target.loss.startswith("vector_"):
         valid, graph = valid.all(axis=-1), graph.squeeze(axis=-1)
     weight = batch.get("weight", jnp.ones_like(batch["n_atoms"]))
@@ -290,7 +291,7 @@ def errors(predictions, batch, calibration, targets=None):
         truth = reference(batch, target)
         if value.shape != truth.shape:
             raise ValueError(f"{target.name}: expected label shape {value.shape}, got {truth.shape}")
-        valid, graph, weight = _layout(batch, target)
+        valid, graph, weight = _layout(batch, target, truth)
         components = valid[..., None] if target.loss.startswith("vector_") else valid
         if target.is_penalty:
             residual = jnp.where(components, value, 0.)
@@ -302,7 +303,7 @@ def errors(predictions, batch, calibration, targets=None):
             residual = residual / divisor
         mode = target.domain_loss
         if mode == "auto":
-            mode = "physical" if jnp.ndim(calibration.scale) else None
+            mode = "physical" if jnp.asarray(calibration.scale).ndim else None
         if mode and not target.is_penalty and prop != "atomic_charge":
             # Match Torch LitNNP's weighting after computing the standardized loss.
             scale = graph_value(calibration.scale, batch)[graph]
