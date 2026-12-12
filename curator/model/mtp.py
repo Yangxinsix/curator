@@ -112,6 +112,30 @@ def _enumerate_basis(
     return indices, torch.tensor(levels, dtype=torch.long)
 
 
+class _Bessel(BesselBasis):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Direct differentiation of sin(w*r)/r loses curvature near zero.
+        angle = x.unsqueeze(-1) * self.bessel_weights
+        small = angle < 0.05
+        x2 = angle.square()
+        series = 1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 - x2 / 5040.0))
+        safe = torch.where(small, 1.0, angle)
+        return (self.prefactor * self.bessel_weights) * torch.where(
+            small, series, torch.sin(safe) / safe
+        )
+
+
+class _Polynomial(PolynomialCutoff):
+    def forward(self, distance: torch.Tensor) -> torch.Tensor:
+        x = torch.clamp(distance / self.cutoff, max=1.0)
+        y = 1.0 - x
+        # Factor out the triple root at the cutoff for the default power.
+        if self.p == 6.0:
+            return y**3 * (1.0 + x * (3.0 + x * (6.0 + x * (10.0 + x * (15.0 + x * 21.0)))))
+        c = self.p * (self.p + 1.0) * 0.5
+        return 1.0 - x**self.p * (1.0 + y * (self.p + c * y))
+
+
 class MTP(Representation):
     """Strictly local linear Moment Tensor Potential.
 
@@ -158,8 +182,10 @@ class MTP(Representation):
         avg_neighbors = 1.0 if infer_avg_neighbors else float(avg_num_neighbors)
         if avg_neighbors <= 0.0:
             raise ValueError("MTP avg_num_neighbors must be positive")
-        if inference_backend != "reference":
-            raise ValueError("MTP only supports the reference backend")
+        if inference_backend not in {"reference", "auto", "native"}:
+            raise ValueError(
+                "inference_backend must be 'reference', 'auto', or 'native'"
+            )
 
         self.cutoff = float(cutoff)
         self.n_max = int(n_max)
@@ -178,7 +204,7 @@ class MTP(Representation):
         self.model_outputs = [properties.energy]
 
         if self.radial_basis_name == "bessel":
-            basis = BesselBasis(
+            basis = _Bessel(
                 cutoff=self.cutoff,
                 num_basis=self.n_max,
                 sqrt_prefactor=True,
@@ -193,7 +219,7 @@ class MTP(Representation):
             raise ValueError("MTP radial_basis must be bessel, sine, or gaussian")
 
         if self.cutoff_fn_name == "polynomial":
-            cutoff_module = PolynomialCutoff(
+            cutoff_module = _Polynomial(
                 cutoff=self.cutoff,
                 power=self.cutoff_power,
             )
@@ -234,6 +260,13 @@ class MTP(Representation):
 
     def reset_parameters(self) -> None:
         nn.init.normal_(self.linear_coefficients, std=self.descriptor_dim**-0.5)
+
+    @torch.jit.ignore
+    def set_inference_backend(self, name: str) -> "MTP":
+        if name not in {"reference", "auto", "native"}:
+            raise ValueError("MTP backend must be reference, auto, or native")
+        self.inference_backend = name
+        return self
 
     def setup_from_datamodule(self, datamodule: Any) -> None:
         if self._avg_num_neighbors_initialized:
@@ -407,7 +440,40 @@ class MTP(Representation):
         n_local: Optional[int] = None,
         n_ghost: Optional[int] = None,
     ) -> properties.Type:
+        if torch.jit.is_scripting() or self.inference_backend == "reference":
+            return self._forward_reference(data, lammps_data, n_local, n_ghost)
+        return self._forward_native(data, lammps_data, n_local, n_ghost)
+
+    @torch.jit.unused
+    def _forward_native(
+        self,
+        data: properties.Type,
+        lammps_data: Optional[Any] = None,
+        n_local: Optional[int] = None,
+        n_ghost: Optional[int] = None,
+    ) -> properties.Type:
         del lammps_data, n_ghost
+        from curator.model.mtp_backend import evaluate_with_backend
+
+        output = evaluate_with_backend(
+            self.inference_backend, self, data, n_local=n_local
+        )
+        if output is not None:
+            return output
+        return self._forward_reference(data, n_local=n_local)
+
+    def _forward_reference(
+        self,
+        data: properties.Type,
+        lammps_data: Optional[Any] = None,
+        n_local: Optional[int] = None,
+        n_ghost: Optional[int] = None,
+    ) -> properties.Type:
+        del lammps_data, n_ghost
+        if properties.precomputed_edge_energy_gradient in data:
+            del data[properties.precomputed_edge_energy_gradient]
+        if properties.precomputed_forces in data:
+            del data[properties.precomputed_forces]
         self.embeddings["onehot"](data)
         atom_types = data[properties.atomic_types]
         atomic_energy, invariants = self._reference_from_geometry(

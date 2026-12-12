@@ -1,0 +1,4 @@
+# @package _global_
+data:
+  species: auto
+  avg_num_neighbors: auto
