@@ -117,6 +117,8 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         log.debug("Reconstructing external checkpoint model from spec %s", raw_spec)
         with temporary_default_dtype(build_dtype):
             model = load_external_model(raw_spec, device=torch.device("cpu"))
+        if build_dtype is not None:
+            model = model.to(dtype=build_dtype)
         if not isinstance(model, NeuralNetworkPotential):
             raise TypeError(f"Expected NeuralNetworkPotential, got {type(model)}")
         return mark_external_checkpoint_metadata(model, raw_spec)
@@ -176,6 +178,8 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         log.debug("Loading external pretrained model from spec %s", source_path)
         with temporary_default_dtype(build_dtype):
             source_model = load_external_model(source_path, device=torch.device("cpu"))
+        if build_dtype is not None:
+            source_model = source_model.to(dtype=build_dtype)
         if not isinstance(source_model, NeuralNetworkPotential):
             raise TypeError(f"Expected NeuralNetworkPotential, got {type(source_model)}")
         source_model = mark_external_checkpoint_metadata(source_model, source_path)

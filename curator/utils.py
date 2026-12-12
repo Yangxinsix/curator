@@ -71,8 +71,10 @@ def load_trained_model(
 ) -> torch.nn.Module:
     """Load a trained model or checkpoint and return a torch.nn.Module."""
     from curator.layer.wrappers import get_config_wrapper_config, get_model_wrapper_config
+    from curator.layer.wrappers.utils import temporary_default_dtype
     from curator.model.checkpoint_upgrade import _register_legacy_outputspec, _upgrade_legacy_checkpoint_model
     from curator.model.conversion import convert_model_wrapper
+    from curator.model.external import is_external_model_spec, load_external_model
 
     model_file = Path(model_file)
 
@@ -148,25 +150,46 @@ def load_trained_model(
         stored_model.to(device)
         return stored_model
 
-    model_cfg = cfg_copy.model if cfg_copy is not None else obj.get("model_params") or obj.get("model_cfg")
-    model_cfg = _copy_config(model_cfg)
-    if model_cfg is None:
-        raise ValueError("Checkpoint does not contain model parameters to instantiate.")
-    model_cfg = _compose_model_config(
-        model_cfg,
-        data_config=(cfg_copy.data if cfg_copy is not None else obj.get("data_params")),
-        task_config=(cfg_copy.task if cfg_copy is not None and "task" in cfg_copy else None),
-    )
-    _listify_config_field(model_cfg, "input_modules")
-    _listify_config_field(model_cfg, "output_modules")
-    model = instantiate(model_cfg, _convert_="all")
+    external_spec = obj.get("external_model_spec")
+    is_external = isinstance(external_spec, str) and is_external_model_spec(external_spec)
+    saved_dtype = None
+    if is_external:
+        state_dict = obj.get("state_dict")
+        if state_dict is None:
+            raise ValueError("Checkpoint is missing a state_dict.")
+        # Lightning also stores task state; only model.* belongs to the potential.
+        model_state = {name[6:]: value for name, value in state_dict.items() if name.startswith("model.")}
+        if not model_state:
+            model_state = state_dict
+        saved_dtype = next((value.dtype for value in model_state.values()
+                            if torch.is_tensor(value) and value.is_floating_point()), None)
+        with temporary_default_dtype(saved_dtype):
+            model = load_external_model(external_spec, device=torch.device("cpu"))
+        if saved_dtype is not None:
+            model = model.to(dtype=saved_dtype)
+    else:
+        model_cfg = cfg_copy.model if cfg_copy is not None else obj.get("model_params") or obj.get("model_cfg")
+        model_cfg = _copy_config(model_cfg)
+        if model_cfg is None:
+            raise ValueError("Checkpoint does not contain model parameters to instantiate.")
+        model_cfg = _compose_model_config(
+            model_cfg,
+            data_config=(cfg_copy.data if cfg_copy is not None else obj.get("data_params")),
+            task_config=(cfg_copy.task if cfg_copy is not None and "task" in cfg_copy else None),
+        )
+        _listify_config_field(model_cfg, "input_modules")
+        _listify_config_field(model_cfg, "output_modules")
+        model = instantiate(model_cfg, _convert_="all")
 
     if stored_wrapper is not None:
-        model = convert_model_wrapper(model, stored_wrapper)
+        model = convert_model_wrapper(model, stored_wrapper, target_dtype=saved_dtype)
+    if is_external:
+        model._curator_external_model_spec = external_spec
+        model._curator_checkpoint_save_mode = "state_dict"
 
     data_cfg = cfg_copy.data if cfg_copy is not None else obj.get('data_params') if isinstance(obj, dict) else None
     data_cfg = _copy_config(data_cfg)
-    if data_cfg is not None:
+    if data_cfg is not None and not is_external:
         datamodule = instantiate(data_cfg, _convert_="all")
         if hasattr(datamodule, 'setup'):
             datamodule.setup()
@@ -178,10 +201,17 @@ def load_trained_model(
         state_dict = stored_model.state_dict()
     if state_dict is None:
         raise ValueError("Checkpoint is missing a state_dict.")
-    model.load_state_dict(
-        {name.replace("model.", "", 1): value for name, value in state_dict.items()},
-        strict=False,
-    )
+    if is_external:
+        # Buffers can deliberately have different dtypes from the parameters.
+        # Preserve them when the installed Torch supports assignment.
+        from inspect import signature
+        options = {"assign": True} if "assign" in signature(model.load_state_dict).parameters else {}
+        model.load_state_dict(model_state, strict=True, **options)
+    else:
+        model.load_state_dict(
+            {name.removeprefix("model."): value for name, value in state_dict.items()},
+            strict=False,
+        )
     if "energy_derivative_scaling_version" in obj and hasattr(model, "set_energy_derivative_scaling"):
         model.set_energy_derivative_scaling(obj["energy_derivative_scaling_version"])
     model.to(device)
