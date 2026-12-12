@@ -126,20 +126,24 @@ class TrainingStatistics:
             if values is None:
                 continue
             values = np.asarray(values, dtype=float).ravel()
-            if not values.size:
+            # Match observation_layout: missing components do not contribute to
+            # either moments or their denominator, even within a force vector.
+            valid = np.isfinite(values)
+            if not valid.any():
                 continue
-            if not np.isfinite(values).all():
-                raise ValueError(f"Non-finite {key} training label")
-            self._moments.setdefault(key, _Moments()).update(values)
-            if values.size == 1 or (values.size == len(z) and key not in {"energy", "stress", "virial", "dipole"}):
-                if key not in self._fits:
-                    self._fits[key] = _ScalarFit()
-                fit = self._fits[key]
-                if values.size == 1:
-                    fit.add(composition, values[0])
-                else:
-                    for element, value in zip(z.tolist(), values):
-                        fit.add({element: 1}, value)
+            self._moments.setdefault(key, _Moments()).update(values[valid])
+            if key in {"forces", "stress", "virial", "dipole", "ewald_forces", "residual_forces"}:
+                continue
+            if values.size not in (1, len(z)):
+                continue
+            if key not in self._fits:
+                self._fits[key] = _ScalarFit()
+            fit = self._fits[key]
+            if values.size == 1:
+                fit.add(composition, values[0])
+            else:
+                for element, value in zip(z[valid].tolist(), values[valid]):
+                    fit.add({element: 1}, value)
 
     def rms(self, key):
         stats = self._moments[key]

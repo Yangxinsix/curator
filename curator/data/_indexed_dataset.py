@@ -90,11 +90,14 @@ def scan(dataset, transform=None, *, ids=None, split="train", writer=None, index
                 stats.update(numbers, targets, edges or 0)
             if index:
                 pbc = atoms.get(p.pbc)
+                observed = {k: int(torch.isfinite(v).sum()) for k, v in targets.items() if v is not None}
+                meta = sample.get("meta") or {}
                 rows.append(dict(id=ids[i], n_atoms=len(numbers), n_edges=edges,
                                  pbc=[False] * 3 if pbc is None else pbc.reshape(3).tolist(),
                                  elements=sorted(set(numbers.tolist())),
-                                 labels=sorted(k for k, v in targets.items() if v is not None),
-                                 pairs=pointer))
+                                 labels=sorted(k for k, count in observed.items() if count),
+                                 valid_counts=observed, weight=float(sample.get("weight", 1.0)),
+                                 pbc_source=meta.get("pbc_source"), pairs=pointer))
     if writer is not None:
         writer.flush()
     return stats, rows

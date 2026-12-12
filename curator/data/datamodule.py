@@ -2,7 +2,8 @@ import pytorch_lightning as pl
 import torch
 from typing import Union, Optional, List, Dict, Callable, Tuple, Literal
 from dataclasses import replace
-from ._transform import Transform
+from ._transform import Transform, UnitTransform
+from ._type_mapper import TypeMapper
 from ._neighborlist import NeighborListTransform, NativeNeighborList
 from .dataset import collate_atomsdata, AseDataset
 from .atoms_data import AtomsData
@@ -162,10 +163,12 @@ class AtomsDataModule(pl.LightningDataModule):
         self._native = None
         if cache_topology and (not cache_dir or not compute_neighbor_list or data_type == "Bamboo"):
             raise ValueError("cache_topology requires cache_dir and a computed native neighbor list")
-        if cache_dir and any(type(t) is not NativeNeighborList for t in self.transforms):
-            raise ValueError("Static caching does not support custom or stochastic transforms")
-        if cache_dir and len(self.transforms) > 1:
-            raise ValueError("Static caching requires a single neighbor list")
+        if cache_dir:
+            supported = (NativeNeighborList, UnitTransform, TypeMapper)
+            if any(type(t) not in supported for t in self.transforms):
+                raise ValueError("Static caching does not support custom or stochastic transforms")
+            if any(isinstance(t, NativeNeighborList) for t in self.transforms[:-1]):
+                raise ValueError("Static caching requires one final neighbor list after unit conversion")
         neighbor = next((t for t in self.transforms if isinstance(t, NeighborListTransform)), None)
         if neighbor is not None and max_neighbors is not None and neighbor.max_neighbors != max_neighbors:
             raise ValueError("max_neighbors conflicts with the supplied neighbor transform")
@@ -291,7 +294,7 @@ class AtomsDataModule(pl.LightningDataModule):
         # differentiable geometry after fetching each raw frame.
         return factory(datapath, cutoff=self.cutoff, task=data_type.lower(),
                        compute_neighbor_list=self.compute_neighbor_list and not self.cache_topology,
-                       transforms=[] if self.cache_topology else transforms,
+                       transforms=[t for t in transforms if not self.cache_topology or t is not self._native],
                        default_dtype=self.default_dtype, meta={})
 
     def _split_data(self):
@@ -312,20 +315,25 @@ class AtomsDataModule(pl.LightningDataModule):
         self._test_dataset = Subset(self.dataset, self.test_idx) if self.test_idx else None
 
     def _index_splits(self):
-        source = file_fingerprint(self.datapath) if self.datapath is not None else None
+        def source_digest(path):
+            return file_fingerprint(path, allow_slice=self.data_type == "Ase")
+
+        source = source_digest(self.datapath) if self.datapath is not None else None
         for attr, split in (("train", "train"), ("val", "validation"), ("test", "test")):
             dataset = getattr(self, attr + "_dataset")
             if dataset is None:
                 continue
             ids = getattr(self, attr + "_idx")
             options = dict(
-                version=1, source=source or file_fingerprint(getattr(self, attr + "_path")),
+                version=2, source=source or source_digest(getattr(self, attr + "_path")),
                 data_type=self.data_type, split=split, ids=ids if ids is not None else list(range(len(dataset))),
                 domain=getattr(self, "domain_name", "default"),
                 units={"energy": "eV", "forces": "eV/angstrom", "stress": "eV/angstrom^3"},
                 dtype=str(self.default_dtype), cache_topology=self.cache_topology,
                 compute_neighbor_list=self.compute_neighbor_list, neighbor=repr(self._native),
-                transforms=[repr(t) for t in self.transforms],
+                transforms=[{"units": t.unit_dict} if isinstance(t, UnitTransform)
+                            else {"type_map": dict(t.symbol_to_type)} if isinstance(t, TypeMapper)
+                            else repr(t) for t in self.transforms],
             )
             indexed = index_dataset(dataset, self.cache_dir, options, self._native)
             setattr(self, "_" + attr + "_dataset", indexed)
@@ -449,7 +457,13 @@ class AtomsDataModule(pl.LightningDataModule):
         use_atomwise = self.atomwise_normalization if atomwise_normalization is None else atomwise_normalization
         shifts = {atomic_numbers[k] if isinstance(k, str) else k: v
                   for k, v in (per_species_shift or {}).items()}
-        mean, std = self._statistics().scale_shift(property_key, use_atomwise, shifts)
+        try:
+            mean, std = self._statistics().scale_shift(property_key, use_atomwise, shifts)
+        except KeyError:
+            if property_key != properties.energy or not self.scale_forces:
+                raise
+            # Force-only training can still calibrate the shared energy scale.
+            mean, std = 0.0, 1.0
         if property_key == properties.energy and self.scale_forces:
             try:
                 std = self._get_rms(properties.forces) or 1.0

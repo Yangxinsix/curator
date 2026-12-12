@@ -247,3 +247,55 @@ def test_lightning_checkpoint_replays_exactly_20_vs_10_plus_10(tmp_path):
     assert len(full.seen) == 20
     assert full.seen[10:] == restart.seen
     assert torch.equal(full.scale, restart.scale)
+
+
+def test_cache_tracks_units_type_map_and_slices(tmp_path):
+    from curator.data import NativeNeighborList, TypeMapper, UnitTransform
+
+    source = make_dm(tmp_path).datapath
+    units = UnitTransform({p.energy: 2., p.positions: 1.5, p.forces: .25})
+    mapping = TypeMapper(species=["H", "C", "O"])
+    topology = NativeNeighborList(cutoff=2.5)
+    options = dict(datapath=source + "@0:6", transforms=[units, mapping, topology])
+    direct = make_dm(tmp_path, **options)
+    options.update(cache_dir=tmp_path / "cache", cache_topology=True)
+    cached = make_dm(tmp_path, **options)
+    plain = make_dm(tmp_path, **{**options, "transforms": [mapping, topology]})
+    assert cached.train_dataset.directory != plain.train_dataset.directory
+    assert direct._get_scale_shift() == pytest.approx(cached._get_scale_shift())
+    assert cached._get_scale_shift() == pytest.approx((2., np.sqrt(2.) * .25))
+    sample = cached.train_dataset[0]
+    for key in (p.atomic_types, p.positions, p.cell, p.edge_idx, p.edge_diff):
+        torch.testing.assert_close(sample[key], direct.train_dataset[0][key])
+    other = make_dm(tmp_path, **{**options, "datapath": source + "@::-1"})
+    assert cached.train_dataset.directory != other.train_dataset.directory
+    with pytest.raises(ValueError, match="after unit conversion"):
+        make_dm(tmp_path, **{**options, "transforms": [topology, units]})
+
+
+def test_force_only_stats_keep_energy_offset_zero():
+    dm = AtomsDataModule(batch_size=1, scale_forces=True, num_workers=0)
+    dm._train_dataset = [{p.Z: torch.tensor([1]), p.forces: torch.full((1, 3), 2.)}]
+    assert dm._get_scale_shift() == (0., 2.)
+
+
+def test_nonfinite_components_use_the_same_denominator_as_the_loss(tmp_path):
+    records = list(frames())
+    records[0].calc = SinglePointCalculator(
+        records[0], energy=np.nan, forces=np.array([[np.nan, -1., 1.], [2., 2., 2.], [3., np.inf, -3.]]))
+    write(tmp_path / "tiny.traj", records)
+    dm = make_dm(tmp_path, cache_dir=tmp_path / "cache", cache_topology=True)
+    row = dm.train_dataset.frames[0]
+    assert row["labels"] == ["forces"]
+    assert row["valid_counts"] == {"energy": 0, "forces": 7}
+    assert dm._get_scale_shift() == pytest.approx((1.5, np.sqrt((2 + 12 + 18 + 36) / 16)))
+
+
+def test_masked_atomic_and_structure_references_exclude_missing_rows():
+    stats = TrainingStatistics()
+    stats.update([1, 6, 1], {"energy": np.nan, "atomic_energy": [np.nan, 4., 1.]}, 0)
+    stats.update([1, 1], {"energy": 6., "atomic_energy": [3., np.inf]}, 0)
+    assert stats.reference("atomic_energy", is_atomwise=True) == pytest.approx({1: 2., 6: 4.})
+    assert stats.reference("energy") == pytest.approx({1: 3.})
+    assert stats.scale_shift("energy") == pytest.approx((3., 1.))
+    assert stats.rms("atomic_energy") == pytest.approx(np.sqrt(26. / 3.))
