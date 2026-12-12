@@ -122,3 +122,33 @@ def test_projected_teacher_column_keeps_declared_precision(tmp_path):
     db.add_data({**row(), key: [1.00000000001]})
     ds = Sqlite3Dataset(path, columns=[key], default_dtype=torch.float64)
     assert ds[0][key].item() == 1.00000000001
+
+
+def test_runner_import_resets_labels_and_allows_nonperiodic_frames(tmp_path):
+    from ase import units
+    from curator.data.sql_database import write_runner_to_db
+
+    source = tmp_path / "input.data"
+    source.write_text(
+        "begin\n"
+        "lattice 3 0 0\nlattice 0 4 0\nlattice 0 0 5\n"
+        "atom 0 0 0 H 0.5 0 1 0 0\n"
+        "energy 1.5\ncharge 0.5\nend\n"
+        "begin\n"
+        "atom 2 0 0 He 0 0 -1 0 0\n"
+        "end\n"
+    )
+    output = tmp_path / "data.db"
+    write_runner_to_db(source, output)
+    db = QMDatabase(output)
+    periodic, molecule = db[[0, 1]]
+    assert periodic[p.pbc].all()
+    assert periodic[p.energy].item() == pytest.approx(1.5 * units.Hartree)
+    assert periodic[p.total_charge].item() == 0.5
+    np.testing.assert_allclose(periodic[p.cell], np.diag([3., 4., 5.]) * units.Bohr)
+    assert not molecule[p.pbc].any()
+    assert p.cell not in molecule
+    assert p.energy not in molecule
+    assert p.total_charge not in molecule
+    assert molecule[p.positions][0, 0] == pytest.approx(2 * units.Bohr)
+    assert molecule[p.forces][0, 0] == pytest.approx(-units.Hartree / units.Bohr)
