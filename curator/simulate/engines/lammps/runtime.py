@@ -1,0 +1,157 @@
+"""Check the rendered LAMMPS input and launch options for a model package."""
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path
+
+from ...lammps_package import validate_capabilities
+
+
+def _commands(script: str) -> dict[str, list[list[str]]]:
+    commands = {}
+    pending = []
+    for line in script.splitlines():
+        fields = shlex.split(line, comments=True)
+        if not fields:
+            continue
+        pending.extend(fields)
+        if pending[-1] == "&":
+            pending.pop()
+            continue
+        commands.setdefault(pending[0], []).append(pending[1:])
+        pending = []
+    if pending:
+        raise ValueError("Unfinished LAMMPS input continuation.")
+    return commands
+
+
+def _validate_kokkos_options(args: list[str]) -> list[str]:
+    # The accelerated executor asks for its own full list. Kokkos must still
+    # use global half storage to allow Newton pair on.
+    missing = []
+    for key, expected in (("neigh", "half"), ("newton", "on")):
+        if key not in args:
+            missing.extend([key, expected])
+            continue
+        i = args.index(key)
+        if args.count(key) != 1 or args[i + 1:i + 2] != [expected]:
+            raise ValueError(f"Curator requires Kokkos {key} {expected}.")
+    return missing
+
+
+def validate_package_input(
+    script: str, *, manifest: dict, model_file: Path, run_dir: Path, steps: int,
+) -> tuple[str, bool]:
+    """Check actual commands after placeholder substitution, including custom inputs."""
+    commands = _commands(script)
+    if commands.get("units") != [["metal"]]:
+        raise ValueError("Curator model packages require units metal.")
+    if any(args[:1] != ["on"] for args in commands.get("newton", [])):
+        raise ValueError("Curator model packages require newton on.")
+
+    styles = commands.get("pair_style", [])
+    if len(styles) != 1 or not styles[0]:
+        raise ValueError("A model package requires exactly one pair_style curator.")
+    style = styles[0]
+    hybrid = style[0] in {"hybrid", "hybrid/overlay"}
+    candidates = style[1:] if hybrid else style[:1]
+    selected = [name for name in candidates if name in {"curator", "curator/kk"}]
+    if len(selected) != 1:
+        raise ValueError("Curator model packages require pair_style curator (optionally /kk).")
+    coeffs = commands.get("pair_coeff", [])
+    if hybrid:
+        coeffs = [args[:2] + args[3:] for args in coeffs if args[2:3] == selected]
+    if len(coeffs) != 1 or len(coeffs[0]) < 3 or coeffs[0][:2] != ["*", "*"]:
+        raise ValueError("Expected a single pair_coeff * * for the Curator model package.")
+    if (run_dir / coeffs[0][2]).resolve() != model_file.resolve():
+        raise ValueError("pair_coeff must reference the selected model.json via {model_file}.")
+    validate_capabilities(manifest, species=coeffs[0][3:], required_outputs=("energy", "forces"))
+
+    capabilities = manifest["capabilities"]
+    if not capabilities.get("production_md", True) or not capabilities.get("force_closure", True):
+        if steps or "minimize" in commands or any(args[:1] != ["0"] for args in commands.get("run", [])):
+            raise ValueError("Diagnostic Curator models support only run 0.")
+    atom_style = commands.get("atom_style", [["atomic"]])[-1]
+    if atom_style not in (["atomic"], ["charge"], ["full"]):
+        raise ValueError("Curator model packages require atom_style atomic, charge or full.")
+    kokkos = selected[0] == "curator/kk"
+    for args in commands.get("package", []):
+        if args[:1] == ["kokkos"]:
+            if _validate_kokkos_options(args[1:]):
+                raise ValueError("An explicit package kokkos command must set neigh half newton on.")
+            kokkos = True
+    for args in commands.get("suffix", []):
+        if args != ["kk"]:
+            raise ValueError("Only suffix kk is supported in a Curator model package script.")
+        kokkos = True
+    return atom_style[0], kokkos
+
+
+def _mpi_ranks(command: list[str]) -> int:
+    for i, token in enumerate(command):
+        match = re.fullmatch(r"(?:--?np?|--ntasks)=?(\d*)", token)
+        if match:
+            value = match[1] or (command[i + 1] if i + 1 < len(command) else "")
+            if not value.isdecimal():
+                raise ValueError(f"Expected an MPI rank count after {token}.")
+            return int(value)
+    return 1
+
+
+def package_command(command: list[str], manifest: dict, kokkos_requested: bool) -> list[str]:
+    """Preserve launchers and user tuning, filling in missing Kokkos settings once."""
+    if not command or any(flag in command for flag in ("-in", "-i")):
+        raise ValueError("Specify a LAMMPS executable without -in. The engine supplies the input file.")
+    flags = {}
+    for i, flag in enumerate(command):
+        if flag in ("-k", "-kokkos"):
+            key = "kokkos"
+        elif flag in ("-sf", "-suffix"):
+            key = "suffix"
+        elif flag in ("-pk", "-package") and command[i + 1:i + 2] == ["kokkos"]:
+            key = "package"
+        else:
+            continue
+        end = i + 1
+        while end < len(command) and not command[end].startswith("-"):
+            end += 1
+        if key in flags or end == i + 1:
+            raise ValueError(f"Duplicate or incomplete LAMMPS option {flag}.")
+        flags[key] = (end, command[i + 1:end])
+
+    k_end, k_args = flags.get("kokkos", (0, []))
+    _, suffix = flags.get("suffix", (0, []))
+    pk_end, pk_args = flags.get("package", (0, []))
+    kokkos = kokkos_requested or k_args[:1] == ["on"] or suffix == ["kk"] or bool(pk_args)
+    validate_capabilities(
+        manifest, mpi_ranks=_mpi_ranks(command), kokkos=kokkos,
+        use_fallback=manifest["backend"] == "native_cuda" and not kokkos,
+    )
+    if not kokkos:
+        return command
+    if (k_args and k_args[0] != "on") or (suffix and suffix != ["kk"]):
+        raise ValueError("Conflicting Kokkos options. Curator requires -k on and -sf kk.")
+
+    result = list(command)
+    additions = []
+    if not k_args:
+        result.extend(["-k", "on", "g", "1"])
+    else:
+        gpu_options = [i for i, arg in enumerate(k_args) if arg in ("g", "gpus")]
+        if not gpu_options:
+            additions.append((k_end, ["g", "1"]))
+        else:
+            i = gpu_options[0] + 1
+            if len(gpu_options) > 1 or i >= len(k_args) or not k_args[i].isdecimal() or int(k_args[i]) < 1:
+                raise ValueError("Expected one positive Kokkos GPU count after g.")
+    if not suffix:
+        result.extend(["-sf", "kk"])
+    missing = _validate_kokkos_options(pk_args)
+    if pk_args:
+        additions.append((pk_end, missing))
+    else:
+        result.extend(["-pk", "kokkos", *missing])
+    for end, args in sorted(additions, reverse=True):
+        result[end:end] = args
+    return result

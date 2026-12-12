@@ -15,6 +15,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from ...core.context import SimContext
 from ...core.engine import BaseEngine
+from ...lammps_package import is_lammps_package, manifest_path, read_manifest, validate_capabilities
 from .io import (
     convert_lammps_dump_to_trajectory,
     detect_pair_style,
@@ -24,6 +25,7 @@ from .io import (
     touch_empty_file,
     write_lammps_data,
 )
+from .runtime import package_command, validate_package_input
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -89,6 +91,9 @@ class LammpsEngine(BaseEngine):
         self.log_file: Optional[Path] = None
         self.deployed_model_path: Optional[Path] = None
         self.input_source: Optional[str] = None
+        self.model_manifest: Optional[dict[str, Any]] = None
+        self._kokkos_requested = False
+        self._atom_style = "atomic"
 
     def _attach_to_backend(self, fn, interval: int) -> None:
         return
@@ -112,13 +117,41 @@ class LammpsEngine(BaseEngine):
         }
 
     def _resolve_model_file(self, lammps_input: str) -> Optional[Path]:
+        self.model_manifest = None
         if self.model_path is None:
+            if self._use_default_input:
+                raise ValueError("The default LAMMPS input requires a model_path.")
             return None
 
         pair_style = detect_pair_style(lammps_input)
         paths = self.model_path if isinstance(self.model_path, (list, tuple, ListConfig)) else [self.model_path]
-        resolved_paths = [self._resolve_path(path) for path in paths]
+        resolved_paths = []
+        for path in paths:
+            resolved = self._resolve_path(path)
+            # Raw artifacts historically resolve under raw_dir. Also accept a
+            # package path relative to the working directory of the caller.
+            if resolved is not None and not resolved.exists() and is_lammps_package(path):
+                resolved = Path(path).expanduser().resolve()
+            resolved_paths.append(resolved)
         single_path = resolved_paths[0] if len(resolved_paths) == 1 else None
+
+        if any(path is not None and is_lammps_package(path) for path in resolved_paths):
+            if single_path is None:
+                raise ValueError("A LAMMPS model package must be the only model_path.")
+            filename = manifest_path(single_path)
+            self.model_manifest = read_manifest(filename)
+            if self.model_manifest["capabilities"].get("charges"):
+                raise ValueError("QEq requires a charge executor unavailable in this LAMMPS engine.")
+            if self.specorder is None:
+                self._resolved_specorder = list(self.model_manifest["species"])
+            validate_capabilities(
+                self.model_manifest, species=self._resolved_specorder,
+                required_outputs=("virial",) if self._use_default_input else (),
+            )
+            unknown = set(self.atoms.get_chemical_symbols()) - set(self._resolved_specorder)
+            if unknown:
+                raise ValueError(f"Atoms contain species absent from the LAMMPS package: {sorted(unknown)}")
+            return filename
 
         model_kind = "unknown"
         if single_path is not None:
@@ -145,7 +178,7 @@ class LammpsEngine(BaseEngine):
                 ):
                     model_kind = "mliap"
 
-        if pair_style == "curator":
+        if pair_style in {"curator", "curator/kk"}:
             if model_kind == "mliap":
                 raise ValueError(
                     "LAMMPS input requests pair_style curator, but model_path points to an exported MLIAP model."
@@ -198,10 +231,16 @@ class LammpsEngine(BaseEngine):
     def _build_template_variables(self, steps: int) -> dict[str, Any]:
         if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
             raise ValueError("LAMMPS steps must be a non-negative integer.")
-        variables = dict(self.input_variables)
-        if self._use_default_input:
+        numbers = [atomic_numbers[symbol] for symbol in self._resolved_specorder]
+        variables = {
+            "newton": "on" if self.model_manifest else "off",
+            "type_map": self._resolved_specorder if self.model_manifest else numbers,
+            "atom_style": "atomic",
             # In metal units 0.001 ps is 1 fs. A single point needs no integrator.
-            variables["integration"] = "timestep 0.001\nfix curator_nve all nve" if steps else ""
+            "integration": "timestep 0.001\nfix curator_nve all nve" if self._use_default_input and steps else "",
+        }
+        if not self._use_default_input:
+            variables.update(self.input_variables)
         variables.update(
             {
                 "steps": int(steps),
@@ -220,19 +259,27 @@ class LammpsEngine(BaseEngine):
                 "raw_dir": self._resolved_outputs.get("raw_dir"),
                 "specorder": self._resolved_specorder,
                 "elements": self._resolved_specorder,
-                "atomic_numbers": [atomic_numbers[symbol] for symbol in self._resolved_specorder],
+                "atomic_numbers": numbers,
             }
         )
         return variables
 
     def _materialize_input(self, *, steps: int) -> None:
         rendered = render_input(self.input_source, self._build_template_variables(steps))
+        if self.model_manifest:
+            self._atom_style, self._kokkos_requested = validate_package_input(
+                rendered, manifest=self.model_manifest, model_file=self._model_file,
+                run_dir=self.run_dir, steps=steps,
+            )
         self.input_file.parent.mkdir(parents=True, exist_ok=True)
         self.input_file.write_text(rendered)
 
     def _build_command(self) -> list[str]:
+        command = self.command
+        if self.model_manifest:
+            command = package_command(command, self.model_manifest, self._kokkos_requested)
         return [
-            *self.command,
+            *command,
             "-in",
             str(self.input_file),
             "-log",
@@ -240,7 +287,8 @@ class LammpsEngine(BaseEngine):
         ]
 
     def setup(self, ctx: SimContext) -> None:
-        self.ctx = ctx
+        self.ctx = None
+        self._atom_style = "atomic"
         self.atoms = ctx.atoms
         if isinstance(self.atoms, list):
             raise NotImplementedError("LammpsEngine currently supports only a single ASE Atoms object.")
@@ -266,18 +314,21 @@ class LammpsEngine(BaseEngine):
         )
         self._model_file = self._resolve_model_file(self.input_source)
 
+        self._materialize_input(steps=0)
+        command = self._build_command()
         write_lammps_data(
             self.data_file,
             self.atoms,
             specorder=self._resolved_specorder,
             masses=True,
-            atom_style="atomic",
+            atom_style=self._atom_style,
             velocities=self._use_default_input and self.atoms.has("momenta"),
         )
 
-        self._materialize_input(steps=0)
+        self.ctx = ctx
         ctx.state["lammps"] = {
-            "command": self._build_command(),
+            "command": command,
+            "model_manifest": self.model_manifest,
             "input_file": str(self.input_file),
             "data_file": str(self.data_file),
             "dump_file": str(self.dump_file),
@@ -294,6 +345,7 @@ class LammpsEngine(BaseEngine):
         self._materialize_input(steps=steps)
 
         command = self._build_command()
+        self.ctx.state["lammps"]["command"] = command
         self.log.info("Running LAMMPS command: %s", " ".join(command))
         self.stdout_file.parent.mkdir(parents=True, exist_ok=True)
         with self.stdout_file.open("w") as stdout_handle:

@@ -1,3 +1,5 @@
+import hashlib
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -45,7 +47,7 @@ def test_default_input_distinguishes_md_from_single_point(raw_engine, system):
     assert lines[-3:] == ["timestep 0.001", "fix curator_nve all nve", "run 3"]
     assert sum(line.startswith("fix ") for line in lines) == 1
     assert "newton off" in lines
-    assert f"pair_coeff * * {engine.model_path} 8 1" in lines
+    assert f'pair_coeff * * "{engine.model_path}" 8 1' in lines
 
     engine.run(0)
     lines = engine.input_file.read_text().splitlines()
@@ -73,3 +75,183 @@ def test_custom_script_keeps_its_own_integrator(raw_engine, system, tmp_path, in
     engine.run(2)
     assert engine.input_file.read_text() == script.format(integration=thermostat, steps=2)
     assert "Velocities" not in engine.data_file.read_text()
+
+
+@pytest.fixture
+def package(tmp_path):
+    root = tmp_path / "package with spaces"
+    root.mkdir()
+
+    def entry(backend):
+        fmt = {"mliap": "python", "native_cuda": "cdesc", "torchscript": "torchscript"}[backend]
+        payload = root / f"model.{fmt}"
+        payload.write_bytes(b"payload")
+        return {
+            "backend": backend,
+            "runtime": {"mpi": False, "newton": "on"},
+            "payload": {"format": fmt, "path": payload.name, "sha256": hashlib.sha256(b"payload").hexdigest()},
+        }
+
+    def build(backend="mliap", fallback=False, **capabilities):
+        manifest = {
+            "schema": "curator.lammps.model", "version": 1, "units": "metal", "species": ["H", "O"],
+            "cutoff": 4.0, "dtype": "float32",
+            "capabilities": {"outputs": ["energy", "atomic_energy", "forces", "virial"], **capabilities},
+            **entry(backend),
+        }
+        if fallback:
+            manifest["fallback"] = entry("mliap")
+        filename = root / "model.json"
+        filename.write_text(json.dumps(manifest))
+        return filename
+
+    return build
+
+
+@pytest.mark.parametrize("backend", ["native_cuda", "mliap", "torchscript"])
+def test_package_uses_manifest_order_for_missing_species(package, system, tmp_path, backend):
+    filename = package(backend, fallback=backend == "native_cuda")
+    engine = LammpsEngine(model_path=[filename.parent], outputs={"raw_dir": tmp_path / "raw dir"})
+    system.atoms = system.atoms[:1]  # Only oxygen, which must still be type 2.
+    engine.setup(system)
+    assert system.state["lammps"]["model_manifest"]["backend"] == backend
+    assert system.state["lammps"]["specorder"] == ["H", "O"]
+    assert engine._build_command()[:2] == ["lmp", "-in"]
+    engine._materialize_input(steps=3)
+    lines = engine.input_file.read_text().splitlines()
+    assert "newton on" in lines and "pair_style curator" in lines
+    assert f'pair_coeff * * "{filename}" H O' in lines
+    assert lines.count("fix curator_nve all nve") == 1
+    data = read(engine.data_file, format="lammps-data", atom_style="atomic")
+    assert data.arrays["type"].tolist() == [2]
+
+
+def test_package_must_cover_system_and_match_type_order(package, system, tmp_path):
+    filename = package()
+    with pytest.raises(ValueError, match="species order"):
+        LammpsEngine(model_path=filename, outputs={"raw_dir": tmp_path}, specorder=["O", "H"]).setup(system)
+    system.atoms.symbols[0] = "C"
+    with pytest.raises(ValueError, match="absent"):
+        LammpsEngine(model_path=filename, outputs={"raw_dir": tmp_path}).setup(system)
+
+
+def test_package_does_not_skip_payload_verification_or_requirements(package, system, tmp_path):
+    filename = package(outputs=["forces", "energy"])
+    engine = LammpsEngine(model_path=filename, outputs={"raw_dir": tmp_path})
+    with pytest.raises(ValueError, match="virial"):
+        engine.setup(system)
+    (filename.parent / "model.python").write_bytes(b"broken")
+    with pytest.raises(ValueError, match="checksum"):
+        engine.setup(system)
+    engine.model_path = [filename, tmp_path / "other.pt"]
+    with pytest.raises(ValueError, match="only model_path"):
+        engine.setup(system)
+
+
+CUSTOM = """units metal
+atom_style {atom_style}
+newton {setting}
+read_data "{data_file}"
+pair_style curator
+pair_coeff * * "{model_file}" &
+  {elements}
+timestep 0.002
+fix thermostat all nvt temp 300 300 0.1
+run {steps}
+"""
+
+
+@pytest.mark.parametrize("old,new,match", [
+    ("units metal", "units real", "units metal"),
+    ("newton {setting}", "newton off\nnewton {setting}", "newton on"),
+    ("pair_style curator", "pair_style mliap unified", "pair_style curator"),
+    ("pair_coeff", "# pair_coeff", "pair_coeff"),
+    ("{elements}", "{atomic_numbers}", "species order"),
+    ("{model_file}", "other.json", "model.json"),
+    ("run {steps}", "run 3", "run 0"),
+])
+def test_package_rejects_incompatible_rendered_input(package, system, tmp_path, old, new, match):
+    engine = LammpsEngine(
+        model_path=package(production_md=False), outputs={"raw_dir": tmp_path},
+        input_text=CUSTOM.replace(old, new), input_variables={"setting": "on"},
+    )
+    with pytest.raises(ValueError, match=match):
+        engine.setup(system)
+
+
+def test_package_custom_template_keeps_user_integrator(package, system, tmp_path):
+    engine = LammpsEngine(
+        model_path=package(), outputs={"raw_dir": tmp_path},
+        input_text=CUSTOM.replace("curator", "curator/kk"), input_variables={"setting": "on"},
+    )
+    engine.setup(system)
+    engine._materialize_input(steps=3)
+    text = engine.input_file.read_text()
+    assert "timestep 0.002\nfix thermostat all nvt temp 300 300 0.1\nrun 3" in text
+    assert "nve" not in text
+    assert engine._build_command()[1:13] == "-k on g 1 -sf kk -pk kokkos neigh half newton on".split()
+
+
+@pytest.mark.parametrize("command", [
+    "mpirun -np 2 lmp", "mpiexec -n 2 lmp", "srun --ntasks=2 lmp", "srun -n2 lmp",
+])
+def test_package_respects_single_rank_fallback(package, system, tmp_path, command):
+    engine = LammpsEngine(
+        model_path=package("native_cuda", fallback=True), outputs={"raw_dir": tmp_path}, command=command,
+    )
+    with pytest.raises(ValueError, match="MPI rank"):
+        engine.setup(system)
+
+
+def test_native_package_requires_kokkos_or_fallback(package, system, tmp_path):
+    engine = LammpsEngine(model_path=package("native_cuda"), outputs={"raw_dir": tmp_path})
+    with pytest.raises(ValueError, match="fallback"):
+        engine.setup(system)
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("lmp -k on g 2", "lmp -k on g 2 -sf kk -pk kokkos neigh half newton on"),
+    ("lmp -sf kk", "lmp -sf kk -k on g 1 -pk kokkos neigh half newton on"),
+    ("lmp -kokkos on g 2 -suffix kk -package kokkos comm device neigh half",
+     "lmp -kokkos on g 2 -suffix kk -package kokkos comm device neigh half newton on"),
+    ("lmp -k on g 1 -sf kk -pk kokkos neigh half newton on",
+     "lmp -k on g 1 -sf kk -pk kokkos neigh half newton on"),
+])
+def test_kokkos_options_are_completed_once(package, system, tmp_path, command, expected):
+    engine = LammpsEngine(model_path=package("native_cuda"), outputs={"raw_dir": tmp_path}, command=command)
+    engine.setup(system)
+    assert engine._build_command()[:-4] == expected.split()
+    assert engine.command == command.split()
+
+
+@pytest.mark.parametrize("flags", [
+    "-k off -sf kk", "-k on -sf gpu", "-k on -pk kokkos neigh full", "-sf kk -pk kokkos newton off",
+    "-k on g", "-k on g 2 g 2",
+])
+def test_conflicting_kokkos_options_fail_before_launch(package, system, tmp_path, flags):
+    engine = LammpsEngine(model_path=package(), outputs={"raw_dir": tmp_path}, command=f"lmp {flags}")
+    with pytest.raises(ValueError, match="Kokkos"):
+        engine.setup(system)
+
+
+def test_charge_packages_are_unsupported(package, system, tmp_path):
+    engine = LammpsEngine(model_path=package(charges=True), outputs={"raw_dir": tmp_path})
+    with pytest.raises(ValueError, match="QEq"):
+        engine.setup(system)
+    with pytest.raises(RuntimeError, match="setup"):
+        engine.run(0)
+
+
+def test_diagnostic_package_rejects_positive_steps(package, system, tmp_path):
+    engine = LammpsEngine(model_path=package(production_md=False), outputs={"raw_dir": tmp_path})
+    engine.setup(system)
+    with pytest.raises(ValueError, match="run 0"):
+        engine.run(1)
+
+
+def test_relative_package_outside_run_directory(package, system, tmp_path, monkeypatch):
+    filename = package()
+    monkeypatch.chdir(tmp_path)
+    engine = LammpsEngine(model_path=filename.parent.name, outputs={"raw_dir": "raw"})
+    engine.setup(system)
+    assert system.state["lammps"]["model_file"] == str(filename)
