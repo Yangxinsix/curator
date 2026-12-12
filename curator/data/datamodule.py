@@ -325,7 +325,7 @@ class AtomsDataModule(pl.LightningDataModule):
                 continue
             ids = getattr(self, attr + "_idx")
             options = dict(
-                version=1, source=source or source_digest(getattr(self, attr + "_path")),
+                version=2, source=source or source_digest(getattr(self, attr + "_path")),
                 data_type=self.data_type, split=split, ids=ids if ids is not None else list(range(len(dataset))),
                 domain=getattr(self, "domain_name", "default"),
                 units={"energy": "eV", "forces": "eV/angstrom", "stress": "eV/angstrom^3"},
