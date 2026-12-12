@@ -55,7 +55,7 @@ mass * 1.0"""
 fix sweep moving move linear {0.06*r/cfg.timestep} {-0.04*r/cfg.timestep} 0 units box"""
     common = f"""units metal
 atom_style atomic
-atom_modify sort 0 0.0
+atom_modify sort {2 if case == "nve" else 0} 0.0
 boundary p p p
 newton on
 {setup}
@@ -100,6 +100,10 @@ def prepare(cfg):
     model = json.loads(Path(cfg.model).read_text())
     require(model["backend"] == "native_cuda" and model["payload"]["format"] == "cdesc"
             and model["units"] == "metal", "Expected a native CUDA CDESC model.json in metal units")
+    if cfg.ranks[-1] > 1:
+        runtime = model.get("runtime", {})
+        require(runtime.get("mpi") is True and runtime.get("mpi_single_node") is True,
+                "Re-export a native_cuda package with single-node MPI support")
     cfg.species = model["species"]
     cfg.cutoff = model["cutoff"]
     require(isinstance(cfg.species, list) and cfg.species and
@@ -124,12 +128,18 @@ def prepare(cfg):
 
 def read_log(folder, ranks):
     log = (folder / "log.lammps").read_text()
-    require("ERROR:" not in log, f"LAMMPS failed in {folder}")
+    require(not re.search(r"^ERROR(?: on proc \d+)?:", log, re.M), f"LAMMPS failed in {folder}")
     require("Curator selected backend: native_cuda" in log, f"Missing native CUDA backend in {folder}")
     grid = re.search(r"(\d+) by (\d+) by (\d+) MPI processor grid", log)
     require(grid and math.prod(map(int, grid.groups())) == ranks, f"Wrong MPI grid in {folder}")
     require(not re.search(r"(?:^|\s)[+-]?(?:nan|inf(?:inity)?)(?:\s|$)", log, re.I),
             f"Non-finite value in {folder}")
+    if ranks > 1:
+        devices = re.findall(r"Curator native_cuda MPI rank (\d+)/(\d+) Kokkos device \d+ "
+                             r"PCI ([\da-fA-F:.]+) \(gpu/aware off\)", log)
+        require(sorted((int(i), int(n)) for i, n, _ in devices) == [(i, ranks) for i in range(ranks)]
+                and len({pci.lower() for _, _, pci in devices}) == ranks,
+                f"Missing or shared native CUDA devices in {folder}")
     return log
 
 

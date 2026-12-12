@@ -10,6 +10,7 @@ from scripts.benchmarks import lammps_multigpu as bench
 def plan(tmp_path, monkeypatch, mode="both"):
     model = tmp_path / "model.json"
     model.write_text(json.dumps(dict(backend="native_cuda", payload=dict(format="cdesc"),
+                                     runtime=dict(mpi=True, mpi_single_node=True),
                                      units="metal", species=["Si"], cutoff=4.0)))
     data = tmp_path / "box.data"
     data.touch()
@@ -26,18 +27,26 @@ def test_plan_only_and_no_overwrite(tmp_path, monkeypatch):
     for ranks in (1, 2, 4):
         folder = root / f"r{ranks}"
         assert "3407 mom yes rot no dist gaussian loop all" in (folder / "nve/run.in").read_text()
+        assert "atom_modify sort 2 " in (folder / "nve/run.in").read_text()
         assert f"processors {ranks} 1 1" in (folder / "migration/run.in").read_text()
         assert (folder / "scale/run.in").read_text().count("run 100 pre no") == 3
     with pytest.raises(FileExistsError):
         bench.main(args)
     with pytest.raises(ValueError, match="baseline"):
         bench.main(args + ["--ranks", "2", "4"])
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps(dict(json.loads(model.read_text()), runtime={"mpi": False})))
+    with pytest.raises(ValueError, match="Re-export"):
+        bench.main(args)
 
 
 def test_scaling_fixed_size_and_warmup(tmp_path, monkeypatch):
     root, _ = plan(tmp_path, monkeypatch, "scale")
     for ranks in (1, 2, 4):
         log = f"Curator selected backend: native_cuda\n{ranks} by 1 by 1 MPI processor grid\n"
+        if ranks > 1:
+            for i in range(ranks):
+                log += f"Curator native_cuda MPI rank {i}/{ranks} Kokkos device 0 PCI 0000:0{i}:00.0 (gpu/aware off)\n"
         for elapsed in (900, 1, 4, 2):
             log += f"Loop time of {elapsed/ranks} on {ranks} procs for 100 steps with 250 atoms\n"
         path = root / f"r{ranks}/scale/log.lammps"
@@ -47,7 +56,8 @@ def test_scaling_fixed_size_and_warmup(tmp_path, monkeypatch):
     assert report["scale"][4]["speedup"] == 4
     assert report["scale"][2]["efficiency"] == 1
     for replacement in (log.replace("250 atoms", "240 atoms"), log.replace("1.0 on", "nan on"),
-                        log.replace("4 by", "2 by"), log.replace("native_cuda", "mliap")):
+                        log.replace("4 by", "2 by"), log.replace("native_cuda", "mliap"),
+                        log.replace("0000:01", "0000:00"), log.replace("gpu/aware off", "gpu/aware on")):
         path.write_text(replacement)
         with pytest.raises(ValueError):
             bench.summarize(root)
