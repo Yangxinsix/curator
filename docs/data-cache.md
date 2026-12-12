@@ -63,6 +63,13 @@ and one spare atom for dummy endpoints. In the example, two 28-atom frames
 fit within 64 atoms and three graphs. Set `micro_padding=null` to use the
 same sampler with ragged batches.
 
+The loader-level `data.max_neighbors` option uses the same stable NumPy
+distance ordering as the JAX reader on identical input coordinates and
+precision. The cache key records the ordering policy. Existing explicit
+`NativeNeighborList(max_neighbors=...)` transforms retain Torch distance
+ordering. The two can choose different neighbors at a nearly degenerate
+shell boundary. Reuse the original transform for historical checkpoints.
+
 The Lightning CLI sets `use_distributed_sampler=false` and
 `reload_dataloaders_every_n_epochs=1` for bucketed runs. Use the same Trainer
 options in Python. Each rank receives complete batches. Repeated tail batches

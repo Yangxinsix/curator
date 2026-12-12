@@ -7,7 +7,7 @@ from ._type_mapper import TypeMapper
 from ._neighborlist import NeighborListTransform, NativeNeighborList
 from .dataset import collate_atomsdata, AseDataset
 from .atoms_data import AtomsData
-from ._indexed_dataset import fetch_many, index_dataset, scan
+from ._indexed_dataset import PortableNativeNeighborList, fetch_many, index_dataset, scan
 from .sampler import BucketBatchSampler, ReplicaAwareDataset, structure_sizes
 from .padding import PaddedCollate
 from .collate_atoms_data import move_atoms_batch
@@ -177,7 +177,10 @@ class AtomsDataModule(pl.LightningDataModule):
             if cache_topology and neighbor.return_distance:
                 raise ValueError("cache_topology requires return_distance=False")
         elif neighbor is None and self.cutoff is not None and data_type != "Bamboo":
-            self._native = NativeNeighborList(cutoff=self.cutoff, max_neighbors=max_neighbors)
+            # Existing explicit NativeNeighborList transforms retain their Torch
+            # distance ordering. The new loader-level cap is shared with JAX.
+            builder = NativeNeighborList if max_neighbors is None else PortableNativeNeighborList
+            self._native = builder(cutoff=self.cutoff, max_neighbors=max_neighbors)
         if cache_topology and self._native is None:
             raise ValueError("cache_topology requires a cutoff")
         self.compute_neighbor_list = compute_neighbor_list
@@ -331,6 +334,8 @@ class AtomsDataModule(pl.LightningDataModule):
                 units={"energy": "eV", "forces": "eV/angstrom", "stress": "eV/angstrom^3"},
                 dtype=str(self.default_dtype), cache_topology=self.cache_topology,
                 compute_neighbor_list=self.compute_neighbor_list, neighbor=repr(self._native),
+                ordering=("numpy-stable-v1" if isinstance(self._native, PortableNativeNeighborList)
+                          else "torch-native-v1"),
                 transforms=[{"units": t.unit_dict} if isinstance(t, UnitTransform)
                             else {"type_map": dict(t.symbol_to_type)} if isinstance(t, TypeMapper)
                             else repr(t) for t in self.transforms],
