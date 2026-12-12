@@ -375,6 +375,11 @@ void PairCuratorDescKokkos<DeviceType>::init_style()
   request->set_kokkos_host(false);
 }
 
+// Native CUDA kernels address each edge component as 3 * edge + component
+// with signed int indexing. An exact-mode candidate CSR only needs int32
+// offsets until the geometry is compacted and submitted to the kernels.
+static constexpr int64_t max_descriptor_edges = std::numeric_limits<int>::max() / 3;
+
 template <class DeviceType>
 void PairCuratorDescKokkos<DeviceType>::rebuild_topology()
 {
@@ -382,7 +387,7 @@ void PairCuratorDescKokkos<DeviceType>::rebuild_topology()
   const int nall = atom->nlocal + atom->nghost;
   auto *k_list = static_cast<NeighListKokkos<DeviceType> *>(list);
   if (list->inum != nlocal)
-    error->all(FLERR, "curator/kk full list must contain every owned atom");
+    error->one(FLERR, "curator/kk full list must contain every owned atom");
 
   geometry_path_ = choose_geometry_path();
   const bool keep_full = geometry_path_ != GeometryPath::Exact;
@@ -425,7 +430,9 @@ void PairCuratorDescKokkos<DeviceType>::rebuild_topology()
       total_edges);
 
   if (total_edges < 0 || total_edges > std::numeric_limits<int32_t>::max())
-    error->all(FLERR, "curator/kk neighbor list exceeds int32 capacity");
+    error->one(FLERR, "curator/kk neighbor list exceeds int32 capacity");
+  if (keep_full && total_edges > max_descriptor_edges)
+    error->one(FLERR, "curator/kk full list exceeds native CUDA edge indexing capacity");
   num_full_edges_ = static_cast<int>(total_edges);
   if (report_neighbor_stats_) ++global_rebuilds_;
   if (num_full_edges_ > edge_capacity_ || !d_neighbors_.data()) {
@@ -609,8 +616,8 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
       },
       total_exact_edges);
   if (total_exact_edges < 0 || total_exact_edges > num_full_edges_ ||
-      total_exact_edges > std::numeric_limits<int32_t>::max())
-    error->all(FLERR, "curator/kk exact neighbor list exceeds capacity");
+      total_exact_edges > max_descriptor_edges)
+    error->one(FLERR, "curator/kk exact neighbor list exceeds native CUDA edge indexing capacity");
   num_edges_ = static_cast<int>(total_exact_edges);
   if (report_neighbor_stats_) {
     if (exact_compactions_ == 0) {
