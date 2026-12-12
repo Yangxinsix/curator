@@ -1,0 +1,4 @@
+interface:
+  display_name: "Curator Tools"
+  short_description: "Run Curator CLI and Python operations for atomistic ML"
+  default_prompt: "Use $curator-tools to check a trajectory and evaluate a trusted potential."
