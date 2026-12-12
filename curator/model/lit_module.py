@@ -230,7 +230,7 @@ class LitNNP(pl.LightningModule):
     def _summary(self, stage, loader_idx):
         bucket = self._summaries.setdefault(stage, {})
         if loader_idx not in bucket:
-            bucket[loader_idx] = EpochSummary(self.outputs, stage)
+            bucket[loader_idx] = EpochSummary(self.outputs, stage, device=self.device)
         return bucket[loader_idx]
 
     def _log_step(self, stage, loader_idx, batch_idx, losses, counts, metrics):
@@ -348,12 +348,14 @@ class LitNNP(pl.LightningModule):
                 pred = layer.scale(pred, force_process=True)
             if debug:
                 self._log_rescale_debug(stage, batch=normalized_batch, pred=pred, note="post-scale")
-        banks = self._summary(stage, loader_idx).metrics
+        summary = self._summary(stage, loader_idx)
         metrics = {}
         for output in self.outputs:
             # Lightning tracks epochs per stage/domain, independently of train().
             output.reset_loss()
-            metrics.update(output.calculate_metrics(pred, batch, stage, metrics=banks.get(output.name)))
+            metrics.update(output.calculate_metrics(
+                pred, batch, stage, metrics=summary.metrics.get(output.name), physical=summary.physical,
+            ))
         return losses, counts, metrics
 
     def _evaluation_step(self, batch, batch_idx, stage, dataloader_idx):
