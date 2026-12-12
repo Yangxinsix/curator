@@ -67,6 +67,11 @@ class Calibration:
 def make_step(model, calibration, weights, tx, *, clip=10.0, decay=0.995, use_num_updates=True,
               targets=None, return_active=False):
     """Fuse one batch, all derivatives, optimizer and EMA into a single executable."""
+    if clip is not None and (not np.isfinite(clip) or clip < 0):
+        raise ValueError("gradient_clip_val must be finite and nonnegative")
+    if decay is not None and not 0 <= decay <= 1:
+        raise ValueError("EMA decay must lie in [0, 1]")
+
     def loss(params, batch):
         return objective(model, params, batch, calibration, weights, targets)
 
