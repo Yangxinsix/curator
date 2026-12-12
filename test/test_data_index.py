@@ -1,0 +1,143 @@
+"""Portable splits, training-only statistics and immutable Native topology."""
+import json
+
+import numpy as np
+import pytest
+import torch
+from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.io import write
+
+from curator.core.splits import resolve_split
+from curator.core.statistics import TrainingStatistics
+from curator.core.topology import native_edges
+from curator.data import properties as p
+from curator.data.datamodule import AtomsDataModule
+
+
+def test_split_replay_and_validation(tmp_path):
+    path = tmp_path / "split.json"
+    expected = resolve_split(20, num_train=16, num_val=4, seed=123)
+    path.write_text(json.dumps(expected))
+    assert resolve_split(20, split_file=path, num_train=80) == expected
+    for bad in ({"train": [1], "test": [1]}, {"train": [20]}, {"train": [True]},
+                {"train": [3], "val": [1]}, []):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            resolve_split(20, split_file=path)
+    with pytest.raises(ValueError, match="exceed"):
+        resolve_split(20, num_train=19, num_val=2)
+
+
+def test_streaming_reference_is_batch_independent_and_serializable():
+    rng = np.random.default_rng(21)
+    counts = rng.integers(1, 10, (701, 3))
+    counts[:310, 2] = 0
+    values = counts @ np.array([1., -2., 3.]) + rng.normal(size=len(counts))
+    stats = TrainingStatistics()
+    for i, (count, y) in enumerate(zip(counts, values)):
+        stats.update(np.repeat([1, 6, 8], count), {"energy": y}, i)
+        if i == 310:
+            stats = TrainingStatistics.from_dict(json.loads(json.dumps(stats.to_dict())))
+    ref = np.linalg.lstsq(counts, values, rcond=None)[0]
+    expected = (values - counts @ ref) / counts.sum(axis=1)
+    assert stats.reference("energy") == pytest.approx(dict(zip([1, 6, 8], ref)))
+    assert stats.avg_num_neighbors == pytest.approx(sum(range(701)) / counts.sum())
+    assert stats.scale_shift("energy", per_species_shift=stats.reference("energy")) == pytest.approx(
+        (expected.mean(), expected.std(ddof=1)))
+    assert stats.scale_shift("energy", atomwise_normalization=False) == pytest.approx(
+        (values.mean(), values.std(ddof=1)))
+
+
+def frames():
+    for i in range(5):
+        atoms = Atoms(numbers=[1, 6, 1 if i < 3 else 8],
+                      positions=[[0., 0., 0.], [8.7, .1, .2], [.2, .5, .3]],
+                      pbc=[True, i % 2 == 0, False], cell=[[2., 0, 0], [.1, 2., 0], [0, 0, 0]])
+        labels = {"energy": 3. * (i if i < 3 else 1000.)}
+        if i != 1:
+            labels["forces"] = np.full((3, 3), float(i))
+        atoms.calc = SinglePointCalculator(atoms, **labels)
+        yield atoms
+    yield Atoms("H", positions=[[0, 0, 0]])  # no edges, no labels
+
+
+def make_dm(tmp_path, **opts):
+    source = tmp_path / "tiny.traj"
+    if not source.exists():
+        write(source, list(frames()))
+    kwargs = dict(datapath=str(source), batch_size=3, num_workers=0, cutoff=2.5,
+                  num_train=3, num_val=2, num_test=1, train_val_split="sequential",
+                  atomic_energies=None, scale_forces=True, shuffle=False)
+    dm = AtomsDataModule(**{**kwargs, **opts})
+    dm.setup()
+    return dm
+
+
+@pytest.mark.parametrize("limit", [None, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_replay_graph_statistics_and_partial_pbc(tmp_path, limit, dtype, monkeypatch):
+    options = dict(max_neighbors=limit, default_dtype=dtype)
+    regular = make_dm(tmp_path, **options)
+    options.update(cache_dir=tmp_path / "cache", cache_topology=True)
+    cached = make_dm(tmp_path, **options)
+    ctx = cached.build_context(["energy"])
+    assert ctx == regular.build_context(["energy"])
+    assert ctx.species == ["H", "C"]
+    assert ctx.head_scale_shift["energy"] == pytest.approx(dict(mean=1., std=np.sqrt(2.)))
+    if limit:
+        assert ctx.avg_num_neighbors == 2
+    sample = cached.train_dataset[0]
+    edges, shifts = native_edges(sample[p.positions].numpy(), sample[p.cell].numpy(),
+                                 sample[p.pbc].numpy(), 2.5, limit)
+    np.testing.assert_array_equal(edges, sample[p.edge_idx])
+    np.testing.assert_array_equal(shifts, sample["_cell_shift"])
+    for split in ("train", "val", "test"):
+        expected = next(iter(getattr(regular, split + "_dataloader")()))
+        batch = next(iter(getattr(cached, split + "_dataloader")()))
+        assert batch["meta"] == expected["meta"]
+        for k in (p.edge_idx, p.edge_diff, p.n_pairs):
+            torch.testing.assert_close(batch[k], expected[k], rtol=0, atol=0)
+        if split == "train":
+            assert batch["masks"][p.forces].tolist() == [True, False, True]
+            center, neighbor = batch[p.edge_idx].T
+            assert torch.equal(batch[p.image_idx][center], batch[p.image_idx][neighbor])
+            assert ctx.avg_num_neighbors == pytest.approx(len(center) / len(batch[p.Z]))
+        if split == "test":
+            assert len(batch[p.edge_idx]) == 0
+    monkeypatch.setattr("curator.data._indexed_dataset.scan",
+                        lambda *a, **kw: pytest.fail("A cache hit must not rescan"))
+    monkeypatch.setattr("curator.native.neighbor_pairs",
+                        lambda *a, **kw: pytest.fail("A cache hit must not rebuild topology"))
+    warm = make_dm(tmp_path, **options)
+    assert ctx == warm.build_context(["energy"])
+    assert warm.train_dataset.get_pbc(0) == (True, True, False)
+    assert warm.train_dataset.get_n_edges(0) == len(sample[p.edge_idx])
+    assert warm.train_dataset[0][p.edge_diff].equal(sample[p.edge_diff])
+
+
+def test_index_rebuild_for_geometry_and_policy(tmp_path):
+    cache = tmp_path / "cache"
+    options = dict(cache_dir=cache, cache_topology=True)
+    dm = make_dm(tmp_path, **options)
+    changed = make_dm(tmp_path, max_neighbors=1, **options)
+    assert dm.train_dataset.directory != changed.train_dataset.directory
+    modified = list(frames())
+    modified[0].positions[1, 1] += 0.2
+    modified[0].calc = None
+    write(tmp_path / "tiny.traj", modified)
+    again = make_dm(tmp_path, **options)
+    assert again.train_dataset.directory != dm.train_dataset.directory
+    assert again._get_scale_shift()[0] == pytest.approx(1.5)
+    with pytest.raises(ValueError, match="stochastic"):
+        make_dm(tmp_path, transforms=[lambda x: x], **options)
+
+
+def test_data_module_respects_explicit_split_and_train_order(tmp_path):
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"train": [2, 0], "validation": [3, 1]}))
+    dm = make_dm(tmp_path, split_file=split, num_train=24, cache_dir=tmp_path / "cache")
+    assert dm.num_test == 0
+    assert [m["index"] for m in next(iter(dm.train_dataloader()))["meta"]] == [2, 0]
+    assert dm._get_scale_shift()[0] == pytest.approx(1.0)
+    assert [r["id"] for r in dm.train_dataset.frames] == [2, 0]

@@ -131,7 +131,7 @@ class TrainingStatistics:
             if not np.isfinite(values).all():
                 raise ValueError(f"Non-finite {key} training label")
             self._moments.setdefault(key, _Moments()).update(values)
-            if values.size == 1 or (values.size == len(z) and key != "energy"):
+            if values.size == 1 or (values.size == len(z) and key not in {"energy", "stress", "virial", "dipole"}):
                 if key not in self._fits:
                     self._fits[key] = _ScalarFit()
                 fit = self._fits[key]
