@@ -178,8 +178,10 @@ def train(
             if losses["num_obs"] > 0:
                 if on_validation_end is not None:
                     on_validation_end(model, epoch_idx, losses)
-                if scheduler is not None:
+                if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                     scheduler.step(losses["Total_loss"])
+                elif scheduler is not None:
+                    scheduler.step()
         # test
         if test_loader is not None:
             run_epoch(epoch_idx, model, outputs, test_loader, device, rescale_layers, optimizer, 'test', log_frequency)

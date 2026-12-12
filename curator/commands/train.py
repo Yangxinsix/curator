@@ -399,6 +399,7 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
 
     from ..model import LitNNP
     from ..train.distill import prepare_distillation
+    from ..train.management import make_trainer
     from ..utils import (
         CustomFormatter,
         update_config_from_datamodule,
@@ -468,13 +469,14 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
     task.save_configuration(config)
 
     log.debug(f"Instantiating trainer <{config.trainer._target_}>")
-    trainer = instantiate(config.trainer)
+    trainer, management = make_trainer(config.trainer)
+    task.schedule_before_checkpoint = True
     if isinstance(trainer.logger, WandbLogger):
         os.makedirs(trainer.logger.save_dir + "/wandb", exist_ok=True)
 
     trainer.fit(model=task, datamodule=datamodule, ckpt_path=loaded.resume_from)
 
-    save_training_manifest(config, datamodule, task.model, trainer=trainer)
+    save_training_manifest(config, datamodule, task.model, trainer=trainer, management=management)
     if config.deploy_model and trainer.is_global_zero:
         callback = trainer.checkpoint_callback
         best_path = callback.best_model_path if callback is not None else None
@@ -496,27 +498,33 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
 
 def _temporary_loop(config, model, datamodule):
     from hydra.utils import instantiate
+    from ..core.artifacts import training_paths
+    from ..core.training import Policy, TrainingState, Validation, decide, training_record
     from ..train import train as train_loop
     import torch
 
+    if config.get("monitor", "val_total_loss") != "val_total_loss":
+        raise ValueError("curator-tmptrain only monitors val_total_loss. Use curator-train for other monitors.")
     train_loader = datamodule.train_dataloader()
     val_loader = datamodule.val_dataloader()
     test_loader = datamodule.test_dataloader()
     outputs = instantiate(config.task.outputs)
     optimizer = instantiate(config.task.optimizer)(model.parameters())
     scheduler = instantiate(config.task.scheduler)(optimizer=optimizer) if config.task.scheduler else None
-    best = float("inf")
+    policy, state = Policy(), TrainingState()
+    event = Validation(0, 0, None, None, None, {}, eligible=False)
     best_path = Path(config.run_path) / "best_model.pth"
 
     def save_best(current, epoch, losses):
-        nonlocal best
-        score = float(losses["Total_loss"])
-        if score < best:
-            torch.save({"model": current, "epoch": epoch, "val_total_loss": score,
+        nonlocal state, event
+        metrics = {"val_" + name: float(value) for name, value in losses.items() if name != "Total_loss"}
+        metrics["val_total_loss"] = float(losses["Total_loss"])
+        event = Validation(epoch + 1, epoch + 1, None, None, None, metrics)
+        state, decision = decide(policy, state, event)
+        if decision.save_best:
+            torch.save({"model": current, "epoch": epoch, "val_total_loss": state.best,
                         "energy_derivative_scaling_version": current.energy_derivative_scaling_version},
                        best_path)
-            best = score
-
 
     model = train_loop(
         model=model,
@@ -532,9 +540,14 @@ def _temporary_loop(config, model, datamodule):
         on_validation_end=save_best,
     )
 
-    save_training_manifest(config, datamodule, model, best_path=best_path if best < float("inf") else None)
+    best = best_path if state.best is not None else None
+    record = training_record(
+        "temporary", policy, state, event, properties={}, domains={"default": 1.},
+        artifacts=training_paths(config.run_path, training_log="training.log", best=best),
+    )
+    save_training_manifest(config, datamodule, model, best_path=best, training=record)
     if config.deploy_model:
-        if best == float("inf"):
+        if best is None:
             log.warning("Skipping deployment because validation produced no finite score.")
             return
         deploy(

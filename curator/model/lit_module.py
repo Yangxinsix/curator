@@ -255,6 +255,7 @@ class LitNNP(pl.LightningModule):
         summaries = self._summaries.pop(stage, {})
         totals = []
         physical = {}
+        logged = {}
         if stage == "val" and summaries and None not in summaries:
             modules = self.trainer.datamodule.domain_modules
             domains = [(str(name), len(dm.val_dataset)) for name, dm in modules.items()
@@ -266,6 +267,8 @@ class LitNNP(pl.LightningModule):
                 domain = "default" if idx is None else domains[idx][0]
                 physical[domain] = state.physical_totals()
             for name, value in values.items():
+                if stage == "val":
+                    logged[name + suffix] = value
                 self.log(
                     f"{name}{suffix}", value, on_step=False, on_epoch=True,
                     add_dataloader_idx=False, batch_size=1,
@@ -278,11 +281,21 @@ class LitNNP(pl.LightningModule):
             # Keep the historical structure-weighted objective for old monitors.
             sizes = [domains[idx][1] for idx in summaries]
             if sum(sizes):
-                self.log("val_total_loss", sum(v * n for v, n in zip(totals, sizes)) / sum(sizes),
-                         on_epoch=True, batch_size=1)
-        for name, value in summarize(physical).items():
-            self.log(name, totals[0].new_tensor(value, dtype=torch.float64),
-                     on_step=False, on_epoch=True, add_dataloader_idx=False, batch_size=1)
+                logged["val_total_loss"] = sum(v * n for v, n in zip(totals, sizes)) / sum(sizes)
+                logged["val_total_count"] = sum(logged[f"val_total_count/dataloader_idx_{idx}"] for idx in summaries)
+                self.log("val_total_loss", logged["val_total_loss"], on_epoch=True, batch_size=1)
+        if stage == "val":
+            # Keep only this validation. Lightning's callback_metrics can still
+            # contain a score from a previous pass if a label disappeared.
+            self.validation_metrics = {}
+            if logged:
+                values = torch.stack([v.detach().double().reshape(()) for v in logged.values()]).tolist()
+                self.validation_metrics.update(zip(logged, values))
+            scores = summarize(physical)
+            self.validation_metrics.update(scores)
+            for name, value in scores.items():
+                self.log(name, totals[0].new_tensor(value, dtype=torch.float64),
+                         on_step=False, on_epoch=True, add_dataloader_idx=False, batch_size=1)
 
     def training_step(self, batch: Dict, batch_idx: int) -> torch.Tensor:
         # Each loader/domain contributes a separate objective. Within a domain
@@ -566,8 +579,17 @@ class LitNNP(pl.LightningModule):
             and isinstance(self.trainer.val_check_interval, int)
         )
 
+    def _schedule_at_validation(self):
+        # The CLI owns its plateau schedule at full validation boundaries.
+        # Direct Lightning users retain their native epoch scheduler ordering.
+        return self._uses_cross_epoch_validation() or (
+            getattr(self, "schedule_before_checkpoint", False)
+            and self.trainer.val_check_interval == 1.0
+            and self.trainer.check_val_every_n_epoch == 1
+        )
+
     def configure_callbacks(self):
-        if self.scheduler is not None and self._uses_cross_epoch_validation():
+        if self.scheduler is not None and self._schedule_at_validation():
             return [ValidationScheduler(self.scheduler_monitor)]
         return []
 
@@ -596,7 +618,7 @@ class LitNNP(pl.LightningModule):
         self._validation_scheduler = None
         if self.scheduler is not None:
             scheduler = self.scheduler(optimizer=optimizer)
-            if self._uses_cross_epoch_validation() and isinstance(
+            if self._schedule_at_validation() and isinstance(
                 scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
             ):
                 if not self.scheduler_monitor:

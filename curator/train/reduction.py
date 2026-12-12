@@ -236,6 +236,8 @@ class EpochSummary:
         losses, counts = combine_losses([(means, self.counts)], self.stage, sync=True)
         result = dict(losses)
         result.update({k[:-5] + "_count": n.double() for k, n in counts.items() if k in means})
+        if self.stage == "val":
+            result["val_total_count"] = counts["val_total_loss"].double()
         for target, bank in self.metrics.items():
             for name, metric in bank.items():
                 # A replica can have no labels even if its peers have updates.
