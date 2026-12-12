@@ -138,3 +138,21 @@ def test_shifted_painn_keeps_padded_outputs_zero_in_physical_units(per_atom):
     for key, mask in [(p.energy, "graph_mask"), (p.forces, "node_mask")]:
         torch.testing.assert_close(actual[key][padded[mask]], baseline[key])
         assert torch.count_nonzero(actual[key][~padded[mask]]) == 0
+
+
+def test_padding_reconstructs_unwrapped_float32_images_before_rounding():
+    frame = _frame(2, periodic=True)
+    frame.pop(p.edge_diff)
+    frame[p.positions] = torch.tensor([[370000., 0., 0.], [0.125, 0., 0.]])
+    frame[p.cell] = torch.eye(3) * 3.7
+    frame["_cell_shift"] *= 100000
+    padded = micro_pad(collate_atoms_data([frame]), buckets=[dict(graphs=3, atoms=8, edges=16)])
+    # Float32 coordinate differences plus rounded cell translations give
+    # +/-0.125 here. Preserve the cancellation in float64 until the final cast.
+    cell = frame[p.cell][0, 0].double()
+    displacement = (0.125 - 370000. + 100000 * cell).float()
+    expected = torch.stack([displacement, -displacement])
+    torch.testing.assert_close(padded[p.edge_diff][:2, 0], expected, atol=0, rtol=0)
+    rebuilt = PairwiseDistance(compute_distance_from_R=True)(padded.copy())
+    torch.testing.assert_close(rebuilt[p.edge_diff], padded[p.edge_diff], atol=0, rtol=0)
+    assert rebuilt[p.edge_dist][2:].min() > 5.0

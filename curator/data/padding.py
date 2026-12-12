@@ -45,14 +45,15 @@ def prepare_padded_edges(data, cutoff):
     offset = pos.new_tensor([float(cutoff) + 1.0, 0.0, 0.0])
     shifts, diff = data.get(p.cell_displacements), data.get(p.edge_diff)
     delta = pos[edge[:, 1]] - pos[edge[:, 0]]
+    if diff is None and "_cell_shift" in data and p.cell in data:
+        # Preserve Native precision when very large image translations
+        # nearly cancel unwrapped coordinates in a float32 input.
+        cell = data[p.cell].reshape(-1, 3, 3)[data[p.image_idx][edge[:, 0]]]
+        cartesian = torch.einsum("ei,eij->ej", data["_cell_shift"].double(), cell.double())
+        diff = (pos[edge[:, 1]].double() - pos[edge[:, 0]].double() + cartesian).to(pos)
+        shifts = cartesian.to(pos)
     if shifts is None:
-        if diff is not None:
-            shifts = (diff - delta).detach()
-        elif "_cell_shift" in data and p.cell in data:
-            cell = data[p.cell].reshape(-1, 3, 3)[data[p.image_idx][edge[:, 0]]]
-            shifts = torch.einsum("ei,eij->ej", data["_cell_shift"].to(cell), cell)
-        else:
-            shifts = torch.zeros_like(delta)
+        shifts = (diff - delta).detach() if diff is not None else torch.zeros_like(delta)
     if diff is None:
         diff = delta + shifts
     # A masked DDP replica can have arbitrary non-self edges. Cancel even
