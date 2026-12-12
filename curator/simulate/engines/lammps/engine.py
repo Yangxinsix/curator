@@ -4,7 +4,6 @@ import logging
 import shlex
 import shutil
 import subprocess
-import zipfile
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Optional
@@ -18,6 +17,7 @@ from ...core.engine import BaseEngine
 from ...lammps_package import is_lammps_package, manifest_path, read_manifest, validate_capabilities
 from .io import (
     convert_lammps_dump_to_trajectory,
+    detect_model_kind,
     detect_pair_style,
     infer_specorder,
     load_input,
@@ -140,8 +140,6 @@ class LammpsEngine(BaseEngine):
                 raise ValueError("A LAMMPS model package must be the only model_path.")
             filename = manifest_path(single_path)
             self.model_manifest = read_manifest(filename)
-            if self.model_manifest["capabilities"].get("charges"):
-                raise ValueError("QEq requires a charge executor unavailable in this LAMMPS engine.")
             if self.specorder is None:
                 self._resolved_specorder = list(self.model_manifest["species"])
             validate_capabilities(
@@ -153,31 +151,7 @@ class LammpsEngine(BaseEngine):
                 raise ValueError(f"Atoms contain species absent from the LAMMPS package: {sorted(unknown)}")
             return filename
 
-        model_kind = "unknown"
-        if single_path is not None:
-            if zipfile.is_zipfile(single_path):
-                try:
-                    import torch
-
-                    torch.jit.load(single_path, map_location="cpu")
-                except Exception:
-                    pass
-                else:
-                    model_kind = "torchscript"
-            else:
-                try:
-                    import torch
-
-                    loaded = torch.load(single_path, map_location="cpu", weights_only=False)
-                except Exception:
-                    loaded = None
-                if (
-                    loaded is not None
-                    and loaded.__class__.__name__ == "LAMMPS_MLIAP"
-                    and loaded.__class__.__module__.endswith("lammps_mliap_interface")
-                ):
-                    model_kind = "mliap"
-
+        model_kind = detect_model_kind(single_path)
         if pair_style in {"curator", "curator/kk"}:
             if model_kind == "mliap":
                 raise ValueError(

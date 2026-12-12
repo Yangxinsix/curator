@@ -255,3 +255,19 @@ def test_relative_package_outside_run_directory(package, system, tmp_path, monke
     engine = LammpsEngine(model_path=filename.parent.name, outputs={"raw_dir": "raw"})
     engine.setup(system)
     assert system.state["lammps"]["model_file"] == str(filename)
+
+
+@pytest.mark.parametrize("use_zip,protocol", [(True, 2), (True, 5), (False, 2)])
+def test_legacy_wrapper_is_recognized_without_executing_it(tmp_path, monkeypatch, use_zip, protocol):
+    import torch
+    from curator.simulate.engines.lammps.io import detect_model_kind
+    from curator.simulate.lammps_mliap_interface import LAMMPS_MLIAP
+
+    wrapper = object.__new__(LAMMPS_MLIAP)
+    root, nested = tmp_path / "wrapper.pt", tmp_path / "checkpoint.pt"
+    for value, name in [(wrapper, root), ({"model": wrapper}, nested)]:
+        torch.save(value, name, pickle_protocol=protocol, _use_new_zipfile_serialization=use_zip)
+    monkeypatch.setattr(torch, "load", lambda *a, **kw: pytest.fail("must not deserialize"))
+    assert detect_model_kind(root) == "mliap"
+    assert detect_model_kind(nested) == "unknown"
+    assert detect_model_kind(tmp_path) == "unknown"

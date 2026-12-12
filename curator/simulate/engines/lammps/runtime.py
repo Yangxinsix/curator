@@ -69,7 +69,7 @@ def validate_package_input(
     validate_capabilities(manifest, species=coeffs[0][3:], required_outputs=("energy", "forces"))
 
     capabilities = manifest["capabilities"]
-    if not capabilities.get("production_md", True) or not capabilities.get("force_closure", True):
+    if not capabilities.get("production_md", True):
         if steps or "minimize" in commands or any(args[:1] != ["0"] for args in commands.get("run", [])):
             raise ValueError("Diagnostic Curator models support only run 0.")
     atom_style = commands.get("atom_style", [["atomic"]])[-1]

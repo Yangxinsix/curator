@@ -171,3 +171,32 @@ def test_element_references_survive_physical_conversion():
     assert recovered == calibration
     with pytest.raises(ValueError, match="single domain"):
         to_torch(model, params, Calibration(shift=(1., 2.), scale=(1., 2.)))
+
+
+def test_deploy_single_domain_jax_run_uses_ema_and_rejects_capped_graph(tmp_path):
+    from curator.commands.deploy import deploy_main
+    from curator.backends.jax import checkpoint
+    from curator.backends.jax.models import save_weights
+    from curator.simulate.lammps_package import read_manifest
+
+    model = PaiNN(6, 1, 4, 3.5)
+    ema = model.initialize(37, "float32")
+    raw = model.initialize(91, "float32")
+    calibration = Calibration(-0.45, 1.67)
+    run = tmp_path / "jax"
+    path = save_weights(run / "checkpoints" / "best.npz", model, raw, calibration, "float32")
+    info = checkpoint.metadata(path)
+    checkpoint.save(path, info, raw, ema, None)
+    flags = ["--target", "lammps", "--backend", "torchscript", "--target-path",
+             str(tmp_path / "out"), "--element-types", "O", "H"]
+    manifest = deploy_main([str(run), *flags])
+    metadata = read_manifest(manifest)
+    saved = torch.jit.load(str(manifest.parent / metadata["payload"]["path"]))
+    actual = _torch_predict(saved, _batch(np.float32))
+    expected = _torch_predict(to_torch(model, ema, calibration), _batch(np.float32))
+    for name in ("energy", "forces"):
+        torch.testing.assert_close(actual[name], expected[name])
+    info["topology"]["max_neighbors"] = 8
+    checkpoint.save(path, info, raw, ema, None)
+    with pytest.raises(ValueError, match="capped JAX"):
+        deploy_main([str(path), *flags])

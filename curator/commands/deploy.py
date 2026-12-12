@@ -1,5 +1,6 @@
 import argparse
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, List, Mapping, Optional, Union
 
 from omegaconf import DictConfig, OmegaConf
@@ -26,6 +27,10 @@ class DeployOptions:
     element_types: Optional[List[str]] = None
     uncertainty_spec: Optional[dict] = None
     device: Optional[str] = None
+    target: Optional[str] = None
+    backend: str = "auto"
+    head: Optional[int] = None
+    reference_fallback: bool = True
 
 
 def _as_plain_mapping(spec: Optional[Any]) -> dict:
@@ -76,46 +81,20 @@ def resolve_uncertainty_spec(
 
     if method is not None:
         normalized_method = str(method).strip().lower()
-        if normalized_method in ("", "none", "null"):
-            override_plain = {"method": "none"}
-        elif normalized_method == "ensemble":
-            override_plain = merge({"method": "ensemble", "output_keys": None}, override_plain)
-        elif normalized_method == "mahalanobis":
-            default_kernel = "local-full-g" if lammps_mliap or python_object else "local-gnn"
-            override_plain = merge(
-                {
-                    "method": "mahalanobis",
-                    "dataset": None,
-                    "output_keys": None,
-                    "maha": {
-                        "kernel": default_kernel,
-                        "max_structures": None,
-                        "regularization": 1e-6,
-                        "streaming": False,
-                    },
-                },
-                override_plain,
-            )
-        else:
+        if normalized_method not in ("", "none", "null", "ensemble", "mahalanobis"):
             raise ValueError(f"Unknown uncertainty preset '{method}'.")
-    elif dataset is not None and not allow_partial:
-        merged_method = str(
-            override_plain.get("method", base_plain.get("method", ""))
-        ).strip().lower()
-        if merged_method not in {"mahalanobis"}:
-            raise ValueError(
-                "--dataset requires --uncertainty mahalanobis "
-                "or deploy.uncertainty.method=mahalanobis in cfg."
-            )
-
+        override_plain["method"] = normalized_method
     if dataset is not None:
         override_plain["dataset"] = dataset
 
     merged = merge(base_plain, override_plain)
     if not merged:
         return None
-
     normalized_method = str(merged.get("method", "none")).strip().lower()
+    if override_plain.get("dataset") and normalized_method != "mahalanobis":
+        if allow_partial and "method" not in merged:
+            return merged
+        raise ValueError("--dataset requires --uncertainty mahalanobis or its configuration equivalent.")
     if normalized_method in ("", "none", "null"):
         return {"method": "none"}
     merged["method"] = normalized_method
@@ -134,7 +113,7 @@ def resolve_uncertainty_spec(
         maha_cfg.setdefault("streaming", False)
         merged["maha"] = maha_cfg
 
-    if normalized_method == "mahalanobis" and merged.get("dataset") in (None, "", "none", "null"):
+    if not allow_partial and normalized_method == "mahalanobis" and merged.get("dataset") in (None, "", "none", "null"):
         raise ValueError(
             "Mahalanobis deploy needs a reference dataset. "
             "Pass --dataset or set deploy.uncertainty.dataset in cfg."
@@ -145,12 +124,16 @@ def resolve_uncertainty_spec(
 def _parse_args(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(
         description=(
-            "Deploy CURATOR checkpoint(s) to either a TorchScript model for "
-            "pair_style curator or a Python-backed model for pair_style mliap unified."
+            "Export Curator checkpoints as a LAMMPS model package, "
+            "a standalone TorchScript file or a Python model."
         ),
         epilog=(
             "Examples:\n"
-            "  pair_style curator:\n"
+            "  LAMMPS model package (Torch or single-domain JAX PaiNN)\n"
+            "    curator-deploy model.ckpt --target lammps --element-types Li O P Fe --target-path potential\n"
+            "    curator-deploy best.npz --target lammps --backend torchscript --element-types Li O P Fe\n"
+            "\n"
+            "  standalone pair_style curator\n"
             "    curator-deploy model.ckpt --target_path compiled_model.pt\n"
             "\n"
             "  mliap:\n"
@@ -183,7 +166,7 @@ def _parse_args(argv: Optional[List[str]] = None):
     )
     parser.add_argument("model_path", metavar="INPUT_FILE", type=str, nargs="+", help="One or more checkpoint/model paths to export")
     parser.add_argument(
-        "--target_path",
+        "--target_path", "--target-path",
         type=str,
         default="compiled_model.pt",
         help="Output path for the exported model; if left unchanged, --mliap rewrites compiled_model.pt to mliap_model.pt",
@@ -193,6 +176,12 @@ def _parse_args(argv: Optional[List[str]] = None):
     parser.add_argument("--cfg_path", type=str, help="Optional config file; use deploy.uncertainty there for detailed deploy tuning")
     parser.add_argument("--uncertainty", type=str, choices=["none", "ensemble", "mahalanobis"], default=None, help="Convenience uncertainty preset; keep detailed tuning in cfg_path")
     parser.add_argument("--dataset", type=str, default=None, help="Reference dataset for Mahalanobis fitting; not needed for ensemble")
+    parser.add_argument("--target", choices=["lammps"], help="Create a model.json deployment package")
+    parser.add_argument("--backend", choices=["auto", "mliap", "torchscript", "native_cuda"],
+                        help="LAMMPS executor. The default auto uses ML-IAP")
+    parser.add_argument("--head", type=int, help="Domain ID for a multi-domain ML-IAP package")
+    parser.add_argument("--no-reference-fallback", action="store_true",
+                        help="Omit the ML-IAP reference payload for a native CUDA package")
     parser.add_argument("--mliap", action="store_true", help="Export an mliap unified model instead of TorchScript pair_style curator output")
     parser.add_argument("--python-object", action="store_true", help="Save a Python torch model object instead of TorchScript; useful for curator-simulate uncertainty callbacks")
     parser.add_argument("--element-types", type=str, nargs="+", default=None, help="Element symbols in LAMMPS type order; required when --mliap is set")
@@ -201,6 +190,12 @@ def _parse_args(argv: Optional[List[str]] = None):
     args = parser.parse_args(argv)
     if args.mliap and args.python_object:
         parser.error("--python-object cannot be combined with --mliap")
+    if args.target and (args.mliap or args.python_object):
+        parser.error("--target lammps cannot be combined with --mliap or --python-object")
+    if not args.target and (args.backend or args.head is not None or args.no_reference_fallback):
+        parser.error("--backend, --head and --no-reference-fallback require --target lammps")
+    if args.no_reference_fallback and args.backend != "native_cuda":
+        parser.error("--no-reference-fallback requires --backend native_cuda")
     return args
 
 
@@ -324,6 +319,8 @@ def deploy_main(argv: Optional[List[str]] = None):
     args = _parse_args(argv)
     options = DeployOptions(
         model_path=args.model_path,
+        target=args.target, backend=args.backend or "auto", head=args.head,
+        reference_fallback=not args.no_reference_fallback,
         target_path=_resolve_target_path(args.target_path, lammps_mliap=args.mliap, python_object=args.python_object),
         load_weights_only=args.load_weights_only,
         device=args.device,
@@ -332,15 +329,15 @@ def deploy_main(argv: Optional[List[str]] = None):
         lammps_mliap=args.mliap,
         python_object=args.python_object,
         element_types=args.element_types,
-        uncertainty_spec=resolve_uncertainty_spec(
-            method=args.uncertainty,
-            dataset=args.dataset,
-            lammps_mliap=args.mliap,
-            python_object=args.python_object,
-            allow_partial=bool(args.cfg_path),
-        ),
+        # Resolve once after reading deploy.uncertainty from the config. Either
+        # the dataset or the method can be supplied by the command line alone.
+        uncertainty_spec={k: v for k, v in (("method", args.uncertainty), ("dataset", args.dataset))
+                          if v is not None} or None,
     )
     model = deploy(**options.__dict__)
+    if options.target == "lammps":
+        print(f"Deploy succeeded: type=lammps output={model}")
+        return model
     if options.lammps_mliap:
         export_kind = "mliap"
     elif options.python_object:
@@ -349,6 +346,27 @@ def deploy_main(argv: Optional[List[str]] = None):
         export_kind = "torchscript"
     print(f"Deploy succeeded: type={export_kind} output={options.target_path}")
     return model
+
+
+def _jax_input(source) -> bool:
+    if not isinstance(source, (str, Path)):
+        return False
+    path = Path(source).expanduser()
+    return path.suffix == ".npz" or (path.is_dir() and any((path / "checkpoints").glob("*.npz")))
+
+
+def _load_jax_potential(source):
+    """Use the same EMA and calibration as curator-jax-convert on the CPU."""
+    import jax
+
+    from ..backends.jax.interop import to_torch
+    from ..backends.jax.models import enable_x64, load_model
+
+    with enable_x64(), jax.default_device(jax.devices("cpu")[0]):
+        model, params, calibration, info = load_model(source)
+        if info.get("topology", {}).get("max_neighbors") is not None:
+            raise ValueError("Cannot deploy a capped JAX neighbor list with the full LAMMPS pair list.")
+        return to_torch(model, params, calibration)
 
 
 def deploy(
@@ -362,6 +380,11 @@ def deploy(
     element_types: Optional[List[str]] = None,
     uncertainty_spec: Optional[dict] = None,
     device: Optional[str] = None,
+    *,
+    target: Optional[str] = None,
+    backend: str = "auto",
+    head: Optional[int] = None,
+    reference_fallback: bool = True,
 ):
     prepare_cli_environment()
     ensure_resolvers()
@@ -374,6 +397,17 @@ def deploy(
     from ..simulate.uncertainty._deploy import prepare_deploy_uncertainty
     from ..utils import load_models
 
+    package = target == "lammps"
+    if target is not None and not package:
+        raise ValueError(f"Unknown deploy target {target!r}")
+    if package and (lammps_mliap or python_object or return_model):
+        raise ValueError("LAMMPS package deployment returns the manifest path and requires no legacy flags.")
+    if not package and (backend != "auto" or head is not None or not reference_fallback):
+        raise ValueError("A deployment backend, head or reference fallback requires target='lammps'.")
+    if not reference_fallback and backend != "native_cuda":
+        raise ValueError("Only native_cuda deployments support disabling reference fallback.")
+    if package and target_path == "compiled_model.pt":
+        target_path = "lammps_model"
     if python_object and lammps_mliap:
         raise ValueError("python_object cannot be combined with lammps_mliap.")
 
@@ -389,29 +423,40 @@ def deploy(
     uncertainty_spec = resolve_uncertainty_spec(
         base_spec=cfg_uncertainty_spec,
         override_spec=uncertainty_spec,
-        lammps_mliap=lammps_mliap,
+        lammps_mliap=lammps_mliap or package,
         python_object=python_object,
-        allow_partial=True,
     )
 
-    models = load_models(
-        model_path,
-        device=device,
-        load_compiled=False,
-        load_weights_only=load_weights_only,
-        cfg=cfg,
-    )
+    sources = model_path if isinstance(model_path, (list, tuple)) else [model_path]
+    if package and any(_jax_input(source) for source in sources):
+        if len(sources) != 1 or load_weights_only:
+            raise ValueError("JAX deployment expects one JAX checkpoint or run, without --load_weights_only.")
+        models = [_load_jax_potential(sources[0])]
+    else:
+        models = load_models(
+            model_path, device="cpu" if package and device is None else device,
+            load_compiled=False, load_weights_only=load_weights_only, cfg=cfg,
+            require_full_neighbors=package,
+        )
     uncertainty_method = str((uncertainty_spec or {}).get("method", "none")).strip().lower()
     if len(models) > 1:
         model = EnsembleModel(
             models,
-            per_atom_uncertainty=bool(lammps_mliap or uncertainty_method == "ensemble"),
+            per_atom_uncertainty=bool(package or lammps_mliap or uncertainty_method == "ensemble"),
         )
     else:
         model = models[0]
 
     if uncertainty_method not in ("", "none", "null"):
         log.info("Preparing deploy uncertainty via unified registry: %s", uncertainty_method)
+
+    if package:
+        from ..simulate.lammps_package import export_lammps_package
+
+        return export_lammps_package(
+            model, target_path, backend=backend, species=element_types, head=head,
+            uncertainty_spec=uncertainty_spec, reference_fallback=reference_fallback,
+        )
 
     disabled_neighborlist_modules = _disable_internal_neighborlists(model)
 

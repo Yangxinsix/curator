@@ -25,6 +25,9 @@ def cpu(monkeypatch):
     monkeypatch.setenv("CURATOR_FORCE_CPU", "1")
     monkeypatch.setenv("CURATOR_ALLOW_CPU", "1")
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    if python_path := os.environ.get("CURATOR_LAMMPS_PYTHONPATH"):
+        # The embedded interpreter can differ from the training environment.
+        monkeypatch.setenv("PYTHONPATH", python_path)
 
 
 @pytest.fixture
@@ -119,3 +122,44 @@ def test_default_nve_uses_initial_velocity(model, tmp_path):
     from ase.units import fs
     np.testing.assert_allclose(frames[-1].positions - frames[0].positions,
                                atoms.get_velocities() * 3 * fs, atol=6e-6)
+
+
+@pytest.mark.parametrize("backend", ["torchscript", "mliap", "native_cuda"])
+def test_v1_pair_style_and_packaged_fallback(model, tmp_path, backend):
+    from curator.model import MTP
+    from curator.simulate.lammps_package import export_lammps_package
+
+    if backend == "native_cuda":
+        # A CPU launch of the native package must use exactly its bundled reference.
+        model = NeuralNetworkPotential(
+            MTP(cutoff=4., n_max=2, max_level=8, species=["Si"]),
+            [PairwiseDistance()], [GradientOutput(), GlobalRescaleShift([dict(key="energy", scale_by=1.73, shift_by=-.32)])],
+        ).float().eval()
+    atoms = Atoms("Si2", positions=[[.2, .1, .1], [8.85, .67, .82]], cell=[10] * 3, pbc=True)
+    manifest = export_lammps_package(model, tmp_path / "package", species=["Si"], backend=backend)
+    dtype = next(model.parameters()).dtype
+    expected = _export(model, tmp_path)(AseDataReader(cutoff=4., default_dtype=dtype)(atoms))
+    result = _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on")
+    _compare(result, expected, atol=3e-5 if dtype == torch.float32 else 2e-9)
+
+
+def test_cpp_package_contract_is_checked_before_evaluation(model, tmp_path):
+    import json
+    from curator.simulate.lammps_package import export_lammps_package
+
+    atoms = Atoms("Si2", positions=[[1, 1, 1], [2, 2, 2]], cell=[12] * 3, pbc=True)
+    manifest = export_lammps_package(model, tmp_path, species=["Si"], backend="torchscript")
+    original = json.loads(manifest.read_text())
+    _invoke(tmp_path, atoms, package=manifest, mapping="P", newton="on", fail="type order")
+    _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="off", fail="newton pair on")
+    for overrides, error in [
+        ({"version": 2}, "version"),
+        ({"cutoff": 3.5}, "cutoff"),
+        ({"capabilities": {"outputs": ["energy", "forces", "atomic_energy"]}}, "global virial"),
+        ({"payload": {**original["payload"], "path": "../model.pt"}}, "inside the package"),
+        ({"payload": {**original["payload"], "sha256": "a" * 64}}, "checksum mismatch"),
+    ]:
+        manifest.write_text(json.dumps({**original, **overrides}))
+        _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on", fail=error)
+    manifest.write_text('{"version": 1, "version": 2}')
+    _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on", fail="Duplicate key")

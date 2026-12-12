@@ -125,3 +125,63 @@ def test_lammps_rejects_legacy_derivative_scaling():
     model.set_energy_derivative_scaling(0)
     with pytest.raises(ValueError, match="version 1"):
         prepare_lammps_torchscript(model)
+
+
+@pytest.mark.parametrize("backend", ["auto", "torchscript", "native_cuda"])
+def test_lammps_package_cli(tmp_path, backend):
+    from curator.commands.deploy import deploy_main
+    from curator.simulate.lammps_package import read_manifest
+
+    source = tmp_path / "source.pth"
+    potential = _model("mtp").float()
+    potential.output_modules[-1] = GlobalRescaleShift([dict(key="energy", scale_by=1.73, shift_by=-.32)])
+    torch.save(potential, source)
+    target = tmp_path / "package"
+    argv = [str(source), "--target", "lammps", "--target-path", str(target)]
+    if backend != "auto":
+        argv += ["--backend", backend]
+    if backend == "native_cuda":
+        argv.append("--no-reference-fallback")
+    manifest = deploy_main(argv)
+    assert manifest == target / "model.json"
+    info = read_manifest(manifest)
+    assert info["backend"] == ("mliap" if backend == "auto" else backend)
+    assert info["species"] == ["Si"] and "fallback" not in info
+
+
+@pytest.mark.parametrize("flags", [
+    ["--target", "lammps", "--mliap"],
+    ["--target", "lammps", "--python-object"],
+    ["--target", "lammps", "--backend", "torchscript", "--no-reference-fallback"],
+    ["--no-reference-fallback"], ["--backend", "mliap"], ["--head", "0"],
+])
+def test_target_specific_cli_flags(flags):
+    from curator.commands.deploy import _parse_args
+
+    with pytest.raises(SystemExit):
+        _parse_args(["source.pth", *flags])
+
+
+@pytest.mark.parametrize("arguments, configured", [
+    (["--dataset", "cli.traj"], {"method": "mahalanobis"}),
+    (["--uncertainty", "mahalanobis"], {"dataset": "cli.traj"}),
+])
+def test_package_cli_combines_uncertainty_overrides_and_configuration(
+    tmp_path, monkeypatch, arguments, configured,
+):
+    from omegaconf import OmegaConf
+    from curator.commands.deploy import deploy_main
+
+    configured["maha"] = {"kernel": "local-gnn", "regularization": .012}
+    cfg = OmegaConf.create({"deploy": {"uncertainty": configured}})
+    monkeypatch.setattr("curator.config_utils.read_user_config", lambda *args, **kwargs: cfg)
+    monkeypatch.setattr("curator.utils.load_models", lambda *args, **kwargs: [_model("painn")])
+    captured = {}
+    monkeypatch.setattr(
+        "curator.simulate.lammps_package.export_lammps_package",
+        lambda *args, **kwargs: captured.update(kwargs),
+    )
+    deploy_main(["training.ckpt", "--target", "lammps", "--cfg_path", str(tmp_path / "u.yaml"), *arguments])
+    spec = captured["uncertainty_spec"]
+    assert spec["dataset"] == "cli.traj" and spec["method"] == "mahalanobis"
+    assert spec["maha"]["kernel"] == "local-gnn" and spec["maha"]["regularization"] == .012
