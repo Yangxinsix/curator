@@ -143,10 +143,16 @@ PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp
     d_benchmark_virial_ = Kokkos::View<EV_FLOAT, DeviceType>("curator_desc:benchmark_virial");
   if (profile_stages_) {
     for (auto &event : profile_events_) {
-      const cudaError_t status = cudaEventCreateWithFlags(&event, cudaEventDefault);
-      if (status != cudaSuccess)
+      cudaEvent_t created = nullptr;
+      const cudaError_t status = cudaEventCreateWithFlags(&created, cudaEventDefault);
+      if (status != cudaSuccess) {
+        // The destructor will not run if this constructor fails.
+        for (auto previous : profile_events_)
+          if (previous) cudaEventDestroy(previous);
         throw std::runtime_error(fmt::format("Could not create curator/kk profiling event: {}",
                                              cudaGetErrorString(status)));
+      }
+      event = created;
     }
   }
 }
