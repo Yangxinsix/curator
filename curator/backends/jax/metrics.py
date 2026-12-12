@@ -1,75 +1,199 @@
-"""Aggregate the validation objective over observations and report ASE units."""
+"""Accumulate the standardized objective and report physical errors in ASE units."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from functools import partial
 
 import jax
 import numpy as np
 
+from . import objectives, observables
 from .data import collate
-from .step import errors, reduce_loss
 
 
-def evaluator(model, calibration):
+_DEFAULT = (objectives.Target("energy", per_atom=True), objectives.Target("forces"))
+_UNITS = {
+    "energy": "eV", "atomic_energy": "eV", "atomic_charge": "e",
+    "forces": "eV/Angstrom", "residual_forces": "eV/Angstrom",
+    "stress": "eV/Angstrom^3", "virial": "eV",
+    "energy_hessian": "eV/Angstrom^2", "energy_hessian_sampled": "eV/Angstrom^2",
+    "energy_hessian_projected": "eV/Angstrom^2",
+}
+_NODE = {"atomic_energy", "atomic_charge", "forces", "residual_forces"}
+
+
+def evaluator(model, calibration, targets=None):
+    """Return physical predictions and additive loss parts for each validation batch."""
+    legacy = targets is None
+    targets = _DEFAULT if legacy else tuple(t for t in targets if not t.only_train)
+    outputs = tuple(dict.fromkeys(t.prediction for t in targets))
+
     @jax.jit
     def predict(params, batch):
-        estimates = model.predict(params, batch)
-        return calibration.physical(estimates, batch), errors(estimates, batch, calibration)
+        values = observables.predict(model, params, batch, outputs)
+        predictions = observables.physical(values, batch, calibration)
+        parts = objectives.errors(values, batch, calibration, targets)
+        if legacy:
+            return (predictions["energy"], predictions["forces"]), parts
+        return predictions, parts
 
     return predict
 
 
-def measure(predict, params, frames, batches, buckets, dtype, weights, *, save_to=None):
-    totals = {}
-    records = []
-    for indices in batches:
-        batch = collate([frames[i] for i in indices], buckets, dtype)
-        (e, f), parts = jax.device_get(predict(params, batch))
+@partial(jax.jit, static_argnums=(0, 3))
+def _evaluate(predict, params, batch, targets):
+    """Use the same graph, label and finite-component masks as the objective."""
+    estimates, parts = predict(params, batch)
+    if not isinstance(estimates, Mapping):
+        estimates = dict(zip(("energy", "forces"), estimates))
+    observed = {
+        t.name: (estimates[t.prediction], objectives.reference(batch, t), objectives.valid_mask(batch, t))
+        for t in targets
+    }
+    return observed, parts
+
+
+@dataclass
+class _Errors:
+    count: int = 0
+    absolute: float = 0.0
+    squared: float = 0.0
+
+    def update(self, residual):
+        self.count += residual.size
+        self.absolute += float(np.abs(residual).sum())
+        self.squared += float(np.square(residual).sum())
+
+    def metrics(self, *, prefix="", suffix=""):
+        return {
+            prefix + "mae" + suffix: self.absolute / self.count,
+            prefix + "rmse" + suffix: float(np.sqrt(self.squared / self.count)),
+        }
+
+
+@dataclass
+class _Score:
+    """Only keep aggregates unless the caller requests a predictions archive."""
+    prop: str
+    rows: int = 0
+    components: _Errors = field(default_factory=_Errors)
+    per_atom: _Errors = field(default_factory=_Errors)
+    norms: _Errors = field(default_factory=_Errors)
+    elements: dict = field(default_factory=dict)
+
+    def update(self, residual, valid, n_atoms, numbers=None):
+        self.rows += int(_row_mask(valid).sum())
+        self.components.update(residual[valid])
+        if self.prop == "energy":
+            self.per_atom.update(residual[valid] / n_atoms[valid])
+        if self.prop in ("forces", "residual_forces"):
+            self.norms.update(np.linalg.norm(residual[valid.all(axis=1)], axis=1))
+        if numbers is not None:
+            for z in np.unique(numbers[_row_mask(valid)]):
+                keep = numbers == z
+                score = self.elements.setdefault(int(z), _Score(self.prop))
+                score.update(residual[keep], valid[keep], n_atoms)
+
+    def metrics(self, per_species=False):
+        result = {"count": self.rows, **self.components.metrics()}
+        if self.prop not in ("energy", "atomic_energy", "atomic_charge"):
+            result["component_count"] = self.components.count
+        if self.per_atom.count:
+            result.update(self.per_atom.metrics(suffix="_per_atom"))
+        if self.prop in ("forces", "residual_forces"):
+            result["vector_count"] = self.norms.count
+            if self.norms.count:
+                result.update(self.norms.metrics(prefix="norm_"))
+                if self.elements:
+                    result["norm_mae_by_element"] = {
+                        z: s.norms.absolute / s.norms.count for z, s in self.elements.items() if s.norms.count
+                    }
+        if per_species:
+            result["per_species"] = {z: score.metrics() for z, score in self.elements.items()}
+        return result
+
+
+def _row_mask(valid):
+    return valid if valid.ndim == 1 else valid.any(axis=tuple(range(1, valid.ndim)))
+
+
+def _unpad(prop, value, graphs, nodes, image):
+    if prop in _NODE:
+        return value[nodes]
+    if prop == "energy_hessian":
+        # Keep one 3x3 block per within-structure atom pair in row-major order.
+        blocks = nodes[:, None] & nodes[None, :] & (image[:, None] == image[None, :])
+        return value.transpose(0, 2, 1, 3)[blocks]
+    if prop in ("energy_hessian_projected", "energy_hessian_sampled"):
+        # Atom-major packing supports different probe counts in different batches.
+        return value[:, nodes, :].transpose(1, 0, 2).reshape(-1, 3)
+    return value[graphs]
+
+
+def measure_batches(predict, params, batches, targets, weights, *, save_to=None):
+    """Evaluate already collated batches. Return metrics and mergeable loss totals.
+
+    Per-species numerators and counts stay indexed by atomic number until all
+    batches have been combined. Physical MAE and RMSE are always unweighted.
+    """
+    if not isinstance(weights, Mapping):
+        weights = {target.name: weight for target, weight in zip(targets, weights, strict=True)}
+    targets = tuple(t for t in targets if not t.only_train)
+    selected = {t.name: weights[t.name] for t in targets}
+    scores = {t.name: _Score(t.prediction) for t in targets}
+    totals, records = {}, []
+    count = 0
+    for batch in batches:
+        observations, parts = jax.device_get(_evaluate(predict, params, batch, targets))
         for key, value in parts.items():
-            totals[key] = totals.get(key, 0) + value.item()
-        nodes = batch["node_mask"]
-        graphs = batch["graph_mask"]
-        records.append({
-            "energy_pred": e[graphs],
-            "energy_true": batch["targets"]["energy"][graphs],
-            "energy_mask": batch["masks"]["energy"][graphs],
-            "forces_pred": f[nodes],
-            "forces_true": batch["targets"]["forces"][nodes],
-            "forces_mask": batch["masks"]["forces"][batch["_image_index"][nodes]],
-            "atomic_numbers": batch["atomic_numbers"][nodes],
-            "n_atoms": batch["n_atoms"][graphs],
-        })
-    if not records:
+            # Species-balanced objectives have one sum and count per element.
+            value = value.astype(np.float64 if key.endswith("_sum") else np.int64)
+            totals[key] = totals.get(key, 0) + (value if value.ndim else value.item())
+        graphs = np.asarray(batch["graph_mask"])
+        image = np.asarray(batch["_image_index"])
+        nodes = np.asarray(batch["node_mask"]) & graphs[image]
+        n_atoms = np.asarray(batch["n_atoms"])[graphs]
+        numbers = np.asarray(batch["atomic_numbers"])[nodes]
+        count += len(n_atoms)
+        record = {"n_atoms": n_atoms, "atomic_numbers": numbers}
+        for key in ("frame_index", "_domain"):
+            if save_to is not None and key in batch:
+                record[key] = np.asarray(batch[key])[graphs]
+        for target in targets:
+            key, prop = target.name, target.prediction
+            pred, true, mask = (
+                _unpad(prop, array, graphs, nodes, image) for array in observations[key]
+            )
+            residual = np.subtract(pred, true, dtype=np.float64, where=mask, out=np.zeros(pred.shape))
+            scores[key].update(residual, mask, n_atoms, numbers if prop in _NODE else None)
+            if save_to is not None:
+                record[key + "_pred"] = pred
+                record[key + "_true"] = np.where(mask, true, 0.)
+                record[key + "_mask"] = _row_mask(mask)
+                if mask.ndim > 1:
+                    record[key + "_component_mask"] = mask
+                if prop in ("energy_hessian_projected", "energy_hessian_sampled"):
+                    record[key + "_num_probes"] = np.full(len(n_atoms), observations[key][0].shape[0])
+        if save_to is not None:
+            records.append(record)
+    if not count:
         raise ValueError("No evaluation frames")
-    arrays = {key: np.concatenate([row[key] for row in records]) for key in records[0]}
-    components = arrays["forces_mask"][:, None] & np.isfinite(arrays["forces_true"])
-    arrays["forces_component_mask"] = components
-    arrays["forces_mask"] = components.any(axis=1)
-    arrays["forces_true"] = np.where(components, arrays["forces_true"], 0.)
     if save_to is not None:
+        arrays = {key: np.concatenate([row[key] for row in records]) for key in records[0]}
         np.savez(save_to, **arrays)
 
-    result = {"num_structures": len(frames), "units": {"energy": "eV", "forces": "eV/Angstrom"}}
-    emask = arrays["energy_mask"]
-    if emask.any():
-        de = (arrays["energy_pred"] - arrays["energy_true"])[emask].astype(np.float64)
-        pa = de / arrays["n_atoms"][emask]
-        result["energy"] = dict(
-            count=len(de), mae=np.abs(de).mean(), rmse=np.sqrt(np.mean(de ** 2)),
-            mae_per_atom=np.abs(pa).mean(), rmse_per_atom=np.sqrt(np.mean(pa ** 2)),
-        )
-    if components.any():
-        diff = (arrays["forces_pred"] - arrays["forces_true"]).astype(np.float64)
-        complete = components.all(axis=1)
-        df = diff[components]
-        score = result["forces"] = dict(
-            count=int(arrays["forces_mask"].sum()), component_count=df.size,
-            vector_count=int(complete.sum()), mae=np.abs(df).mean(), rmse=np.sqrt(np.mean(df ** 2)),
-        )
-        if complete.any():
-            norms = np.linalg.norm(diff[complete], axis=1)
-            numbers = arrays["atomic_numbers"][complete]
-            score.update(
-                norm_mae=norms.mean(), norm_rmse=np.sqrt(np.mean(norms ** 2)),
-                norm_mae_by_element={int(z): norms[numbers == z].mean() for z in np.unique(numbers)},
-            )
-    if any(w and totals[key + "_count"] for w, key in zip(weights, ("energy", "forces"))):
-        result["total_loss"] = float(reduce_loss(totals, weights))
-    return result
+    result = {"num_structures": count, "units": {t.name: _UNITS[t.prediction] for t in targets}}
+    for target in targets:
+        score = scores[target.name]
+        if score.rows:
+            result[target.name] = score.metrics(per_species=target.reduction == "per_species")
+    if any(weight and np.any(totals[key + "_count"]) for key, weight in selected.items()):
+        result["total_loss"] = float(objectives.reduce_loss(totals, selected))
+    return result, totals
+
+
+def measure(predict, params, frames, batches, buckets, dtype, weights, *, save_to=None):
+    """Compatibility entry point for energy and force evaluation."""
+    packed = (collate([frames[i] for i in indices], buckets, dtype) for indices in batches)
+    metrics, _ = measure_batches(predict, params, packed, _DEFAULT, weights, save_to=save_to)
+    return metrics
