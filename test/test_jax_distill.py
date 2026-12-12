@@ -81,7 +81,7 @@ def test_calibrated_offline_online_and_cache(tmp_path):
     restored["train"][0].positions += .1
     with pytest.raises(ValueError, match="geometry mismatch"):
         distill.prepare(cfg, restored)
-    cfg["seed"] += 1
+    (tmp_path / "teacher.npz").write_bytes(b"different teacher")
     with pytest.raises(ValueError, match="Stale teacher metadata"):
         distill.prepare(cfg, _frames())
 
@@ -165,3 +165,73 @@ def test_real_painn_checkpoint_no_external_loader(tmp_path):
     e, f = model.predict(params, jax.device_put(batch))
     np.testing.assert_allclose(result["targets"]["teacher_energy"], 2 * e + batch["n_atoms"], atol=1e-5)
     np.testing.assert_allclose(result["targets"]["teacher_forces"], 2 * f, atol=1e-5)
+
+
+def test_online_sampled_products_match_dense_on_shared_graph(tmp_path):
+    from curator.backends.jax.objectives import Target, reference
+
+    frames = _frames()
+    cfg = _config(tmp_path, "online", SAMPLED, "dynamic", "energy")
+    cfg["task"]["outputs"]["energy_distill"]["only_train"] = False
+    online = distill.prepare(cfg, frames, load_teacher=_teacher)
+    batch = _batch(frames)
+    train = online.apply(batch, step=5)
+    key = "teacher_" + HESSIAN
+    assert train["targets"][key].shape == (4, 5, 3)
+    val = online.apply(batch, step=5, training=False)
+    assert "teacher_energy" in val["targets"]
+    assert key not in val["targets"]
+
+    cfg["task"]["distill"]["mode"] = "offline"
+    dense = distill.prepare(cfg, frames, load_teacher=_teacher).apply(_batch(frames), step=5)
+    assert dense["targets"][key].shape == (5, 3, 5, 3)
+    target = Target("samples", prediction=SAMPLED, label=key)
+    expected = reference(jax.device_put(dense), target)
+    np.testing.assert_allclose(train["targets"][key], expected)
+    np.testing.assert_allclose(train["targets"]["teacher_" + PROJECTED],
+                               dense["targets"]["teacher_" + PROJECTED], atol=1e-6)
+
+
+def test_sqlite_source_geometry_and_id_alignment(tmp_path):
+    import sqlite3
+
+    frames = _frames()
+    path = tmp_path / "old_teacher.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE info(key TEXT, value TEXT)")
+        conn.execute("INSERT INTO info VALUES ('schema.version', '2')")
+        conn.execute("CREATE TABLE data(id INTEGER PRIMARY KEY, atomic_numbers BLOB, positions BLOB, "
+                     "cell BLOB, pbc BLOB, teacher_energy REAL, teacher_forces BLOB)")
+        for i, frame in enumerate(frames["train"]):
+            frame.index = i
+            conn.execute("INSERT INTO data VALUES (?,?,?,?,?,?,?)", (
+                i, frame.numbers.astype("<i4").tobytes(), frame.positions.astype("<f4").tobytes(),
+                frame.cell.astype("<f4").tobytes(), frame.pbc.tobytes(), 7 + i,
+                (-frame.positions).astype("<f4").tobytes(),
+            ))
+    cfg = _config(tmp_path)
+    cfg["task"]["distill"] = {"teacher_labels_path": str(path)}
+    frames["train"].reverse()
+    distill.prepare(cfg, frames)
+    for frame in frames["train"]:
+        assert frame.targets["teacher_energy"] == 7 + frame.index
+        np.testing.assert_allclose(frame.targets["teacher_forces"], -frame.positions)
+    frames["train"][1].positions[0, 0] += .1
+    with pytest.raises(ValueError, match="geometry mismatch"):
+        distill.prepare(cfg, frames)
+
+
+def test_separate_domain_splits_and_checkpoint_protection(tmp_path):
+    frames = _frames()
+    frames["validation"] = _frames()["train"]
+    cfg = _config(tmp_path)
+    cfg["task"]["outputs"]["energy_distill"]["only_train"] = False
+    settings = cfg["task"]["distill"]
+    settings["label_scope"] = "split"
+    distill.prepare(cfg, frames, load_teacher=_teacher, domain="replay")
+    for name in ("train", "val"):
+        assert (tmp_path / "distill_dataset" / "replay" / f"{name}.npz").is_file()
+    settings.update(label_scope="dataset", teacher_labels_path=settings["teacher_model_path"], overwrite=True)
+    with pytest.raises(ValueError, match="must not overwrite"):
+        distill.prepare(cfg, _frames(), load_teacher=_teacher)
+    assert (tmp_path / "teacher.npz").read_bytes() == b"synthetic"

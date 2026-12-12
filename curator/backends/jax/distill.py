@@ -7,6 +7,7 @@ before the student update. Both paths use the same masks and probe vectors.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -16,10 +17,9 @@ import numpy as np
 
 from curator.core.index import file_fingerprint
 
-HESSIAN = "energy_hessian"
+from .labels import ATOM_SHAPES, GRAPH_SHAPES, HESSIAN, PROBES, PROJECTED, SUPPORTED
+
 SAMPLED = HESSIAN + "_sampled"
-PROJECTED = HESSIAN + "_projected"
-PROBES = HESSIAN + "_probe_vectors"
 INDICES = HESSIAN + "_sample_indices"
 _SCHEMA = "curator.jax.teacher.v1"
 
@@ -59,7 +59,7 @@ def _specs(cfg):
         source = item.get("teacher_output_property") or (HESSIAN if student == SAMPLED else student)
         if item.get("teacher_projection_probe_key"):
             source = HESSIAN
-        if source not in ("energy", "forces", "stress", "virial", "atomic_energy", HESSIAN, PROJECTED):
+        if source not in SUPPORTED:
             raise ValueError(f"Unsupported JAX teacher property {source}")
         if student != source and not (source == HESSIAN and student in (SAMPLED, PROJECTED)):
             raise ValueError(f"Incompatible teacher {source} and student {student}")
@@ -89,6 +89,8 @@ def validate(cfg):
         if options:
             raise ValueError("task.distill requires distillation outputs")
         return
+    if any(t.dynamic for t in targets) and any(t.source == PROJECTED for t in targets):
+        raise ValueError("Fixed and dynamic projections require different teacher probes. Choose one.")
     if mode not in ("offline", "online"):
         raise ValueError("task.distill.mode must be offline or online")
     if mode == "online" and (not teacher or options.get("teacher_labels_path")):
@@ -101,7 +103,7 @@ def validate(cfg):
         raise ValueError("task.distill.label_scope must be dataset or split")
     if options.get("overwrite") and options.get("resume"):
         raise ValueError("Choose either task.distill.overwrite or task.distill.resume")
-    if options.get("batch_size") is not None and options["batch_size"] < 1:
+    if options.get("batch_size") is not None and (type(options["batch_size"]) is not int or options["batch_size"] < 1):
         raise ValueError("task.distill.batch_size must be positive")
     probes = task.get("projected_hessian") or {}
     if probes.get("distribution", "rademacher") not in ("gaussian", "rademacher", "sign"):
@@ -165,7 +167,7 @@ def _project(batch, hessian):
     return values
 
 
-def _predictor(load_teacher, path, cfg, outputs, domain):
+def _predictor(load_teacher, path, cfg, domain):
     import jax
     from .observables import physical, predict
     from .models import enable_x64
@@ -192,23 +194,25 @@ def _predictor(load_teacher, path, cfg, outputs, domain):
     if topology.get("max_neighbors") != data.get("max_neighbors"):
         raise ValueError("Teacher and student must share max_neighbors for online graph reuse")
 
-    @jax.jit
-    def infer(parameters, graph):
+    @partial(jax.jit, static_argnames=("outputs",))
+    def infer(parameters, graph, outputs):
         return physical(predict(model, parameters, graph, outputs), graph, calibration)
 
-    def labels(batch):
-        graph = {k: v for k, v in batch.items() if k not in ("targets", "masks", INDICES)}
+    def labels(batch, outputs):
+        graph = {k: v for k, v in batch.items() if k not in ("targets", "masks")}
+        if spec.get("name") == "qeq" and graph["pbc"].any():
+            raise ValueError("JAX QEq teacher requires nonperiodic frames")
         if spec.get("species") and spec.get("name") not in ("painn", "qeq"):
             unseen = set(graph["atomic_numbers"][graph["node_mask"]]) - set(spec["species"])
             if unseen:
                 raise ValueError(f"Unknown JAX teacher species {sorted(unseen)}")
         graph["_domain"] = np.full_like(graph["_domain"], teacher_id)
         dtype = metadata.get("dtype", batch["positions"].dtype)
-        for key in ("positions", "cell", PROBES):
+        for key in ("positions", "cell", "total_charge", PROBES):
             if key in graph:
                 graph[key] = graph[key].astype(dtype, copy=False)
         with enable_x64(np.dtype(dtype) == np.dtype("float64")):
-            result = jax.device_get(infer(params, graph))
+            result = jax.device_get(infer(params, graph, outputs))
         arrays = {}
         for key, value in result.items():
             values = np.asarray(value, dtype=batch["positions"].dtype)
@@ -240,11 +244,15 @@ class Distillation:
         if dynamic or (self.teacher and any(t.source == PROJECTED for t in active)):
             batch[PROBES] = _probes(batch, self.identity["probes"], seed, sequence if dynamic else 0)
         if self.teacher:
-            predictions = self.teacher(batch)
-            for spec in active:
-                key = PROJECTED if spec.dynamic else spec.source
-                batch["targets"]["teacher_" + key] = predictions[key]
-                batch["masks"]["teacher_" + key] = batch["graph_mask"].copy()
+            # Apply the same tangent vectors to both models. Sampled rows cost
+            # O(samples * atoms) storage unless a full matrix is explicitly used.
+            keys = {t.student for t in active}
+            if HESSIAN in keys:
+                keys.discard(SAMPLED)  # objectives.reference selects from the full matrix
+            for key, values in self.teacher(batch, tuple(sorted(keys))).items():
+                column = "teacher_" + (HESSIAN if key == SAMPLED else key)
+                batch["targets"][column] = values
+                batch["masks"][column] = batch["graph_mask"].copy()
         elif dynamic:
             source = "teacher_" + HESSIAN
             key = "teacher_" + PROJECTED
@@ -264,13 +272,13 @@ def _generate(frames, plan, predict, batch_size, dtype):
     # Avoid carrying observed or cached (potentially dense Hessian) labels
     # through teacher inference, even if the source dataset contains them.
     buckets = capacities(frames, batch_size, [])
-    projected = any(t.source == PROJECTED for t in plan.targets)
+    keys = tuple(sorted({t.source for t in plan.targets}))
     for start in range(0, len(frames), batch_size):
         group = frames[start:start + batch_size]
         batch = collate([replace(f, targets={}, probes=None) for f in group], buckets, dtype)
-        if projected:
+        if PROJECTED in keys:
             batch[PROBES] = _probes(batch, plan.identity["probes"], plan.identity["seed"], 0)
-        predictions = predict(batch)
+        predictions = predict(batch, keys)
         for i, nodes in _blocks(batch):
             frame = group[i]
             for key, values in predictions.items():
@@ -279,7 +287,7 @@ def _generate(frames, plan, predict, batch_size, dtype):
                 elif key == PROJECTED:
                     value = values[:, nodes]
                     frame.probes = batch[PROBES][:, nodes].copy()
-                elif key in ("forces", "atomic_energy"):
+                elif key in ATOM_SHAPES:
                     value = values[nodes]
                 else:
                     value = values[i]
@@ -292,7 +300,7 @@ def _geometry(frame):
 
     digest = hashlib.sha256()
     for value, dtype in ((frame.numbers, "<i4"), (frame.positions, "<f8"),
-                         (frame.cell, "<f8"), (frame.pbc, "?")):
+                         (frame.cell, "<f8"), (frame.pbc, "?"), (frame.total_charge, "<f8")):
         digest.update(np.asarray(value, dtype=dtype).tobytes())
     return digest.hexdigest()
 
@@ -348,11 +356,11 @@ def _read_npz(path, columns, expected):
                 values = [block.reshape(n, 3, n, 3) for block, n in zip(blocks, counts)]
             elif key in (PROJECTED, PROBES):
                 values = np.split(array.reshape(-1, int(atoms[-1]), 3), atoms[:-1], axis=1)
-            elif key in ("forces", "atomic_energy"):
-                tail = (3,) if key == "forces" else ()
+            elif key in ATOM_SHAPES:
+                tail = ATOM_SHAPES[key]
                 values = np.split(array.reshape(int(atoms[-1]), *tail), atoms[:-1])
             else:
-                tail = () if key == "energy" else (6,)
+                tail = GRAPH_SHAPES[key]
                 values = array.reshape(len(ids), *tail)
             for (_, _, labels), value in zip(records, values, strict=True):
                 labels[column] = value
@@ -371,7 +379,7 @@ def _write_npz(path, rows, columns, metadata, *, replace):
             arrays[column] = np.concatenate([a.reshape(-1) for a in values])
         elif key in (PROJECTED, PROBES):
             arrays[column] = np.concatenate(values, axis=1)
-        elif key in ("forces", "atomic_energy"):
+        elif key in ATOM_SHAPES:
             arrays[column] = np.concatenate(values)
         else:
             arrays[column] = np.stack(values)
@@ -400,8 +408,11 @@ def _offline(path, frames, plan, generate, options, *, split):
         raise ValueError("task.distill.teacher_labels_path must use .npz or .sqlite")
     if "teacher_" + PROJECTED in columns:
         columns.append(PROBES)
-    metadata = dict(plan.identity, format=_SCHEMA)
-    metadata.pop("files", None)
+    metadata = {key: plan.identity[key] for key in ("teacher_sha256", "dtype", "domain", "topology")
+                if key in plan.identity}
+    metadata.update(format=_SCHEMA, columns=columns)
+    if PROBES in columns:
+        metadata.update(seed=plan.identity["seed"], probes=plan.identity["probes"])
     replace = bool(generate and options.get("overwrite"))
     rows = {}
     if path.exists() and not replace:
@@ -481,9 +492,9 @@ def prepare(cfg, frames, *, load_teacher=None, domain=None):
         from .checkpoint import resolve
         identity["teacher_sha256"] = file_fingerprint(resolve(teacher))[0]["sha256"]
         identity["dtype"] = cfg.get("jax", {}).get("dtype", "float32")
+        identity["topology"] = {key: cfg.get("data", {}).get(key) for key in ("cutoff", "max_neighbors")}
     if mode == "online":
-        keys = tuple(sorted({PROJECTED if t.dynamic else t.source for t in targets}))
-        plan.teacher = _predictor(load_teacher, teacher, cfg, keys, domain)
+        plan.teacher = _predictor(load_teacher, teacher, cfg, domain)
         return plan
 
     active = {k: v for k, v in frames.items() if k == "train" or any(not t.only_train for t in targets)}
@@ -493,8 +504,7 @@ def prepare(cfg, frames, *, load_teacher=None, domain=None):
         def generate(group):
             nonlocal predictor
             if predictor is None:
-                keys = tuple(sorted({t.source for t in targets}))
-                predictor = _predictor(load_teacher, teacher, cfg, keys, domain)
+                predictor = _predictor(load_teacher, teacher, cfg, domain)
             _generate(group, plan, predictor, options.get("batch_size") or 1, identity["dtype"])
 
         identity["files"] = []
