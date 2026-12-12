@@ -101,7 +101,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             return model
         spec = format_external_model_spec(parsed)
         setattr(model, "_curator_external_model_spec", spec)
-        if parsed.scheme in {"matgl", "nequip"}:
+        if parsed.scheme in {"matgl", "nequip", "nequip_hf", "nequip_net"}:
             setattr(model, "_curator_checkpoint_save_mode", "state_dict")
         return model
 
@@ -165,10 +165,10 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         parsed = parse_external_model_spec(source_path)
         if parsed is None:
             raise ValueError(f"Invalid external model spec: {source_path}")
-        if parsed.scheme not in {"mace", "nequip", "matgl"}:
+        if parsed.scheme not in {"mace", "nequip", "nequip_hf", "nequip_net", "matgl"}:
             raise ValueError(
                 "Fine-tuning only supports external pretrained specs for "
-                f"'mace', 'nequip', and 'matgl', got {parsed.scheme!r}."
+                f"'mace', 'nequip', 'nequip_hf', 'nequip_net', and 'matgl', got {parsed.scheme!r}."
             )
         if source_mode == "resume":
             raise ValueError(
