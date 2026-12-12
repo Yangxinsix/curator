@@ -333,18 +333,23 @@ def errors(predictions, batch, calibration, targets=None):
     return totals
 
 
+def loss_terms(totals, weights, xp):
+    """Use the same weighted means in the JIT objective and host-side logs."""
+    result = {}
+    for key, weight in _weights(weights, _DEFAULT).items():
+        count = xp.asarray(totals[key + "_count"])
+        value = xp.asarray(totals[key + "_sum"]) / xp.maximum(count, 1)
+        if count.ndim:
+            value = xp.where(count > 0, value, 0.).sum() / xp.maximum((count > 0).sum(), 1)
+        result[key] = weight * value
+    return result
+
+
 def reduce_loss(totals, weights):
     """Normalize once per objective after summing every logical batch part."""
     import jax.numpy as jnp
 
-    result = 0.
-    for key, weight in _weights(weights, _DEFAULT).items():
-        count = jnp.asarray(totals[key + "_count"])
-        value = jnp.asarray(totals[key + "_sum"]) / jnp.maximum(count, 1)
-        if count.ndim:
-            value = jnp.where(count > 0, value, 0.).sum() / jnp.maximum((count > 0).sum(), 1)
-        result = result + weight * value
-    return result
+    return sum(loss_terms(totals, weights, jnp).values())
 
 
 def objective(model, params, batch, calibration, weights, targets=None):

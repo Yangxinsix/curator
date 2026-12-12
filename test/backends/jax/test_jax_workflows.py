@@ -135,3 +135,42 @@ def test_pretrained_model_finetune_and_resume_without_source(trajectory, tmp_pat
     model, params, _, _ = load_model(result["last_model_path"], raw=True)
     assert result["lr"] == pytest.approx(.0005 * .99)
     assert model.mode == "lora" and any(np.any(v) for k, v in params.items() if k.endswith("lora_B"))
+
+
+def test_lightning_csv_and_early_stopping(trajectory, tmp_path):
+    import csv
+
+    pytest.importorskip("jax")
+    pytest.importorskip("optax")
+    cfg = config(
+        trajectory, tmp_path, "jax.lightning_logger=true", "jax.torchmetrics=true",
+        "trainer/logger=csv", "trainer.log_every_n_steps=2",
+        "trainer.callbacks.early_stopping.monitor=val_energy_mae",
+        "trainer.callbacks.early_stopping.patience=1", "trainer.callbacks.early_stopping.min_delta=1e5",
+        "trainer.callbacks.model_checkpoint.monitor=val_forces_rmse",
+        "trainer.callbacks.learning_rate_monitor.logging_interval=step",
+        "model.representation.num_features=4", "model.representation.num_interactions=1",
+    )
+    cfg.trainer.max_epochs = 5
+    cfg.trainer.min_epochs = 3
+    result = runner.train(cfg)
+    assert result["epoch"] == 3
+    assert result["step"] == 6
+    with (tmp_path / "logs/curator-train/version_0/metrics.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    updates = [r for r in rows if r["train_total_loss_step"]]
+    assert [int(r["step"]) for r in updates] == [2, 4, 6]
+    assert all(float(r["lr"]) > 0 for r in updates)
+    epochs = [r for r in rows if r["val_total_loss"]]
+    assert len(epochs) == 3
+    assert result["best"] == min(float(r["val_forces_rmse"]) for r in epochs)
+    assert result["stop_best"] == float(epochs[0]["val_energy_mae"])
+    metrics = result["metrics"]
+    last = epochs[-1]
+    assert float(last["val_energy_mae_pa"]) == metrics["energy"]["mae_per_atom"]
+    assert float(last["val_forces_rmse"]) == metrics["forces"]["torchmetrics"]["rmse"]
+    assert int(last["val_forces_count"]) == metrics["forces"]["component_count"]
+    assert float(last["val_total_loss"]) == metrics["total_loss"]
+    assert float(last["train_total_loss"]) == pytest.approx(
+        float(last["train_energy_loss"]) + float(last["train_forces_loss"])
+    )

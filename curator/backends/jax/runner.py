@@ -8,9 +8,10 @@ from pathlib import Path
 from omegaconf import OmegaConf
 
 from curator.core.batching import Bucket
-from .tasks import objectives
 from .data.datasets import domain_configs
 from .registry import model_name
+from .tasks import objectives
+from .train import callbacks
 
 
 def _require(condition, field, reason):
@@ -117,6 +118,13 @@ def _trainer(trainer, options):
         _require(trainer.get(key, 1) == 1, "trainer." + key, "requires 1 (local devices and full epochs)")
     for key in ("devices", "accumulate_grad_batches", "max_epochs"):
         _require(_positive(trainer.get(key, 1)), "trainer." + key, "requires a positive integer")
+    minimum = trainer.get("min_epochs")
+    _require(minimum is None or type(minimum) is int and minimum >= 0,
+             "trainer.min_epochs", "must be a nonnegative integer")
+    callbacks.resolve(trainer)
+    for flag in ("lightning_logger", "torchmetrics"):
+        _require(type(options.get(flag, False)) is bool, "jax." + flag, "must be true or false")
+    _require(_positive(trainer.get("log_every_n_steps", 10)), "trainer.log_every_n_steps", "must be positive")
     steps = trainer.get("max_steps", -1)
     _require(steps == -1 or _positive(steps), "trainer.max_steps", "requires -1 or a positive integer")
     clip = trainer.get("gradient_clip_val")
