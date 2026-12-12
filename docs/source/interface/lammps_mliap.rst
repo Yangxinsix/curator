@@ -4,7 +4,7 @@
 .. _KOKKOS: https://github.com/kokkos/kokkos
 
 Using CURATOR with LAMMPS ML-IAP package
-=================
+========================================
 ML-IAP provided an unified interface for message-passing models and can optimize the performance of these models on GPUs.
 It is possible to run large-scale simulations in LAMMPS with this pacakge.
 

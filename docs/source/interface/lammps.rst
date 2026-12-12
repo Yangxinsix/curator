@@ -45,7 +45,7 @@ The installation is only tested with the following version of LAMMPS:
 
 
 Patch curator into LAMMPS
-------------------------
+-------------------------
 
 .. code-block:: bash
 
