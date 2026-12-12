@@ -262,6 +262,7 @@ class DistillOutput(ModelOutput):
         only_train: bool = True,
         cache_key: Optional[str] = None,
         teacher_projection_probe_key: Optional[str] = None,
+        online_teacher_columns: Optional[Dict[str, str]] = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -288,6 +289,7 @@ class DistillOutput(ModelOutput):
         self.only_train = bool(only_train)
         self.cache_key = cache_key or self.teacher_model_path or self.name
         self.teacher_projection_probe_key = teacher_projection_probe_key
+        self.online_teacher_columns = dict(online_teacher_columns or {})
         self._teacher_state: Dict[str, Any] = {}
         self._student_rescale_layers = []
 
@@ -350,6 +352,10 @@ class DistillOutput(ModelOutput):
                 load_weights_only=False,
                 cfg=self.teacher_cfg,
             )
+            if getattr(self, "online_teacher_columns", None):
+                from .distill import prepare_teacher_model_for_offline_distillation
+
+                prepare_teacher_model_for_offline_distillation(teacher, self.online_teacher_columns)
             teacher.eval()
             for parameter in teacher.parameters():
                 parameter.requires_grad_(False)
@@ -367,14 +373,20 @@ class DistillOutput(ModelOutput):
             return cached
 
         student_value = pred[self.student_property]
-        teacher = self._resolve_teacher_model(student_value)
+        reference = student_value[0] if isinstance(student_value, list) else student_value
+        teacher = self._resolve_teacher_model(reference)
         teacher_input = {
             key: value
             for key, value in target.items()
             if not (isinstance(key, str) and key.startswith("__distill_teacher_cache__"))
         }
-        # Cache physical predictions. Student and teacher scales may differ.
-        teacher_pred = teacher(teacher_input)
+        if properties.energy_hessian_projected in getattr(self, "online_teacher_columns", {}):
+            probes = properties.energy_hessian_probe_vectors
+            teacher_input[probes] = pred[probes]
+        # Differentiate the teacher to obtain derivatives, then keep only physical labels.
+        with torch.enable_grad():
+            teacher_pred = teacher(teacher_input)
+        teacher_pred = {k: v.detach() if torch.is_tensor(v) else v for k, v in teacher_pred.items()}
 
         cache[self.cache_key] = teacher_pred
         return teacher_pred

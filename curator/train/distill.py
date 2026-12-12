@@ -322,13 +322,44 @@ def validate_distillation_sqlite(
     )
 
 
+def _prepare_online(config: DictConfig, settings: DictConfig) -> None:
+    """Wire one lazily loaded teacher to all outputs sharing its batch cache."""
+    outputs = list(iter_distill_outputs(config.task.outputs))
+    if not outputs:
+        raise ValueError("task.distill requires distillation outputs")
+    paths = {str(cfg.teacher_model_path) for cfg in [settings, *outputs] if cfg.get("teacher_model_path")}
+    if len(paths) != 1 or settings.get("teacher_labels_path"):
+        raise ValueError("Online task.distill needs one teacher_model_path and no teacher_labels_path")
+    columns = collect_distill_output_columns(config.task.outputs)
+    if properties.energy_hessian_projected in columns:
+        # The student draws the probes. The teacher must see the same vectors.
+        modules = config.model.output_modules
+        for module in modules.values() if isinstance(modules, DictConfig) else modules:
+            if module.get("_target_") == "curator.layer.EnergyHessianOutput":
+                if properties.energy_hessian_probe_vectors not in module.model_outputs:
+                    module.model_outputs.append(properties.energy_hessian_probe_vectors)
+                probes = config.task.get("projected_hessian") or {}
+                with open_dict(module):
+                    module.normalize_probes = probes.get("normalize", True)
+                    module.probe_distribution = probes.get("distribution", "rademacher")
+    for output in outputs:
+        with open_dict(output):
+            output.teacher_model_path = next(iter(paths))
+            output.online_teacher_columns = columns
+            if settings.get("teacher_cfg") is not None:
+                output.teacher_cfg = settings.teacher_cfg
+
+
 def prepare_distillation(config: DictConfig, logger: Optional[logging.Logger] = None) -> None:
     logger = logger or log
+    distill_cfg = getattr(config.task, "distill", None)
+    if distill_cfg is not None and distill_cfg.get("mode") == "online":
+        _prepare_online(config, distill_cfg)
+        return
     output_columns = collect_distill_output_columns(getattr(config.task, "outputs", None))
     if not output_columns:
         return
 
-    distill_cfg = getattr(config.task, "distill", None)
     if distill_cfg is None:
         raise ValueError("Distill outputs require `task.distill` to be configured.")
 
