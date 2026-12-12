@@ -123,7 +123,11 @@ def test_eager_and_scripted_payloads_preserve_calibrated_outputs_and_type_order(
     assert info["dtype"] == "float64" and info["energy_derivative_scaling_version"] == 1
     assert len(info["parameter_sha256"]) == 64
     assert info["capabilities"]["outputs"] == ["energy", "atomic_energy", "forces", "virial"]
-    assert not info["runtime"]["mpi"]
+    assert info["runtime"]["mpi"] is (backend == "auto")
+    if backend == "auto":
+        validate_capabilities(info, mpi_ranks=4, kokkos=False)
+        with pytest.raises(ValueError, match="brick"):
+            validate_capabilities(info, mpi_ranks=2, kokkos=True)
     payload = tmp_path / info["payload"]["path"]
     vectors = torch.tensor([[.7, -.28, .3], [-.7, .28, -.3]], dtype=torch.double)
     edges = torch.tensor([[0, 1], [1, 0]])
@@ -252,4 +256,30 @@ def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
 
     direct = export_lammps_package(source, tmp_path / "direct", backend="native_cuda", reference_fallback=False)
     assert "fallback" not in read_manifest(direct)
-    assert not (direct.parent / "reference.pt").exists()
+    assert not list(direct.parent.glob("reference*.pt"))
+
+def test_neighbor_limit_checked_before_lammps_disables_internal_graph(tmp_path):
+    from curator.simulate.lammps_package import export_lammps_package
+
+    model = _potential()
+    from curator.data import BatchNeighborList
+    from curator.layer import PairwiseDistance
+
+    model.input_modules[0] = PairwiseDistance(
+        compute_neighbor_list=True, cutoff=4., batch_neighbor_list=BatchNeighborList(4., max_neighbors=8),
+    )
+    with pytest.raises(ValueError, match="max_neighbors"):
+        export_lammps_package(model, tmp_path)
+
+
+def test_multiple_exports_are_isolated_from_source_and_each_other(tmp_path):
+    from curator.simulate.lammps_package import export_lammps_package
+
+    source = tmp_path / "model.pt"
+    source.write_bytes(b"original checkpoint")
+    first = export_lammps_package(_potential(), tmp_path / "first.json")
+    other = _potential()
+    other.output_modules[-1].shifts[0].shift.fill_(23.0)
+    second = export_lammps_package(other, tmp_path / "second.json")
+    assert source.read_bytes() == b"original checkpoint"
+    assert read_manifest(first)["payload"]["path"] != read_manifest(second)["payload"]["path"]

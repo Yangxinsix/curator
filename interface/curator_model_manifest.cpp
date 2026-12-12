@@ -68,7 +68,7 @@ std::string sha256(const fs::path &path)
 
 struct Entry {
   std::string backend, path;
-  bool mpi, kokkos, mpi_kokkos;
+  bool mpi, kokkos, mpi_kokkos, mpi_host_only;
 };
 
 Entry read_entry(const json &entry, const fs::path &root)
@@ -96,7 +96,7 @@ Entry read_entry(const json &entry, const fs::path &root)
   require(sha256(path) == expected, "Curator payload checksum mismatch: " + name);
   (void) runtime.value("uncertainty_bridge_required", false);
   return {backend, path.string(), runtime.at("mpi").get<bool>(), runtime.value("kokkos_required", false),
-          runtime.value("mpi_requires_kokkos_halo", false)};
+          runtime.value("mpi_requires_kokkos_halo", false), runtime.value("mpi_host_only", false)};
 }
 
 json parse(const std::string &path)
@@ -175,7 +175,7 @@ Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda)
   require(!entry.kokkos || kokkos, "Selected Curator model requires Kokkos");
   model.backend = entry.backend;
   model.payload = entry.path;
-  model.mpi = entry.mpi && (!entry.mpi_kokkos || kokkos);
+  model.mpi = entry.mpi && (!entry.mpi_kokkos || kokkos) && (!entry.mpi_host_only || !kokkos);
   return model;
 }
 

@@ -108,8 +108,6 @@ void PairCurator::create_executor()
       coefficients.push_back(legacy_ ? s : std::to_string(curator::atomic_number(s)));
   } else if (model_.backend == "mliap") {
 #ifdef CURATOR_HAS_MLIAP
-    if (comm->nprocs > 1 && !use_kokkos_)
-      throw std::runtime_error("Distributed Curator ML-IAP requires Kokkos halo exchange");
 #ifdef CURATOR_HAS_KOKKOS
     if (use_kokkos_) executor_ = new PairMLIAPKokkos<LMPDeviceType>(lmp);
     else

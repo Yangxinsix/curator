@@ -48,7 +48,7 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
     runtime = entry.get("runtime")
     if not isinstance(runtime, dict) or type(runtime.get("mpi")) is not bool:
         raise ValueError("LAMMPS runtime must declare MPI support.")
-    for key in ("kokkos_required", "mpi_requires_kokkos_halo", "uncertainty_bridge_required"):
+    for key in ("kokkos_required", "mpi_requires_kokkos_halo", "mpi_host_only", "uncertainty_bridge_required"):
         if key in runtime and type(runtime[key]) is not bool:
             raise ValueError(f"LAMMPS runtime flag {key} must be boolean.")
     if runtime.get("newton", "on") != "on":
@@ -164,6 +164,8 @@ def validate_capabilities(
         raise ValueError("mpi_ranks must be a positive integer.")
     if mpi_ranks > 1 and not runtime["mpi"]:
         raise ValueError("This model executor supports one MPI rank.")
+    if mpi_ranks > 1 and kokkos and runtime.get("mpi_host_only"):
+        raise ValueError("Multi-rank ML-IAP is validated with the host brick communicator only.")
     if kokkos is False and (entry["backend"] == "native_cuda" or runtime.get("kokkos_required")
                             or (mpi_ranks > 1 and runtime.get("mpi_requires_kokkos_halo"))):
         raise ValueError("This model executor requires Kokkos.")
@@ -177,6 +179,7 @@ def _prepare_model(model, species, head, backend, uncertainty_spec):
     from ase.data import atomic_numbers
     from curator.data import properties as p
     from curator.commands.deploy import _disable_internal_neighborlists
+    from curator.utils import require_full_neighbor_list
     from curator.data._uncertainty import collect_uncertainty_outputs
     from curator.layer import ChargeEquilibration, GradientOutput, Strain
     from curator.model import EnsembleModel, NeuralNetworkPotential
@@ -232,6 +235,7 @@ def _prepare_model(model, species, head, backend, uncertainty_spec):
                 del member.input_modules[i]
         if hasattr(member.representation, "set_inference_backend"):
             member.representation.set_inference_backend("reference")
+    require_full_neighbor_list(model)
     _disable_internal_neighborlists(model)
     if len(members) > 1:
         if any(any(collect_uncertainty_outputs(m)) for m in members):
@@ -354,11 +358,15 @@ def _save_torchscript(model, metadata, path, graph, reference):
     _check(p.virial, output[p.virial], virial)
 
 
-def _runtime(backend, capabilities):
+def _runtime(backend, metadata):
     import sys
     import torch
 
+    capabilities = metadata["capabilities"]
     python = backend == "mliap"
+    uncertainty = bool(capabilities["scalar_uncertainty"] or capabilities["per_atom_uncertainty"])
+    mpi_host = (python and metadata["family"] in {"painn", "mtp", "nep"}
+                and metadata["ensemble_size"] == 1 and metadata["head"] is None and not uncertainty)
     native = backend == "native_cuda"
     packages = ["CURATOR"]
     if python:
@@ -366,10 +374,10 @@ def _runtime(backend, capabilities):
     if native:
         packages.append("KOKKOS")
     return dict(
-        mpi=False, newton="on", kokkos_required=native,
+        mpi=mpi_host, mpi_host_only=mpi_host, newton="on", kokkos_required=native,
         ghost_semantics="local_periodic_fold" if backend == "torchscript" else "owned_energy_ghost_reverse",
         python_required=python, libtorch_required=True, required_lammps_packages=packages,
-        uncertainty_bridge_required=bool(capabilities["scalar_uncertainty"] or capabilities["per_atom_uncertainty"]),
+        uncertainty_bridge_required=uncertainty,
         python=f"{sys.version_info.major}.{sys.version_info.minor}", pytorch=torch.__version__,
         cuda=torch.version.cuda, libtorch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
     )
@@ -384,7 +392,12 @@ def _parameter_fingerprint(model):
 
 
 def _payload(path, backend):
-    return dict(format=_FORMATS[backend], path=path.name, sha256=_sha256(path))
+    checksum = _sha256(path)
+    # Publishing another manifest in the same directory must not invalidate
+    # the previous deployment or overwrite an input named model.pt.
+    name = f"{path.stem}-{checksum}{path.suffix}"
+    path.rename(path.with_name(name))
+    return dict(format=_FORMATS[backend], path=name, sha256=checksum)
 
 
 def export_lammps_package(
@@ -392,7 +405,7 @@ def export_lammps_package(
     uncertainty_spec=None, head: int | None = None, reference_fallback: bool = True,
     total_charge: float = 0., diagnostic_only: bool = False,
 ) -> Path:
-    """Publish a calibrated single-rank model, keeping the source unchanged.
+    """Publish a calibrated LAMMPS model, keeping the source unchanged.
 
     Auto uses ML-IAP. Native CUDA is opt-in and can include a CPU ML-IAP
     reference from the same weights. TorchScript is an explicit single-model
@@ -432,9 +445,9 @@ def export_lammps_package(
                 fallback = directory / "reference.pt"
                 _save_mliap(source, metadata, fallback, None, graph, types, reference)
                 metadata["fallback"] = dict(backend="mliap", payload=_payload(fallback, "mliap"),
-                                            runtime=_runtime("mliap", metadata["capabilities"]))
+                                            runtime=_runtime("mliap", metadata))
         metadata["payload"] = _payload(payload, backend)
-        metadata["runtime"] = _runtime(backend, metadata["capabilities"])
+        metadata["runtime"] = _runtime(backend, metadata)
         staged = directory / "model.json"
         staged.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         read_manifest(staged)
