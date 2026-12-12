@@ -8,6 +8,8 @@ if os.environ.get("MKL_THREADING_LAYER", "").upper() == "INTEL":
     import numpy as _numpy  # noqa: F401
 
 _EXPORTS = {
+    "buckets": ("plan_buckets",),
+    "tuning": ("tune_buckets",),
     "config": ("prepare_config", "resolve_config"),
     "data": ("inspect_dataset",),
     "models": ("list_models", "inspect_model", "load_model"),

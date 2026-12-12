@@ -43,6 +43,7 @@ print(choice["selected"])
 |---|---|---|
 | Configure | `resolve_config`, `prepare_config` | Preview as a JSON-compatible dictionary or get a composed DictConfig for execution. |
 | Data | `inspect_dataset`, `index_trajectory`, `resolve_split` | Sample up to 100 frames by default. `limit=None` or CLI `--all` scans the selection. Label counts cover inspected frames. |
+| Graph batches | `plan_buckets`, `tune_buckets` | Preview graph capacities on CPU or [compare training policies](auto-bucketing.md) with serial runs. Only the latter starts training. |
 | Models | `list_models`, `inspect_model`, `load_model` | The offline registry retains unknown element support with a warning. Inspection reads metadata by default. Loading a trusted checkpoint can execute Python. External adapters may download weights. |
 | Inference | `predict` | Torch models or ASE calculators. Returns raw forces before constraints and uses ASE units. Use `out=directory` for streaming JSONL. Frame indices are relative to the selection, and stored frame IDs are retained. |
 | Evaluation | `evaluate`, `evaluate_config` | Compare predictions with valid labels. Omit `out` to keep metrics only. Use `training_backend="jax"` with a JAX checkpoint, plus `domain` or `properties` as needed. |

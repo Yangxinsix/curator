@@ -1,0 +1,29 @@
+# Run from the repository root with a new run_path for each invocation.
+training_backend: jax
+device: cpu
+deploy_model: false
+run_path: runs/auto-buckets
+seed: 3407
+data:
+  datapath: example/LiFePO4.traj
+  split_file: benchmarks/lifepo4_split.json
+  batch_size: 4
+  val_batch_size: 4
+  batching: auto
+  bucketing:
+    max_buckets: 6
+    target_utilization: 0.85
+  max_atoms_per_batch: 112
+  max_edges_per_batch: 4800
+  bucket_seed: 3407
+trainer:
+  accelerator: cpu
+  devices: 1
+  max_epochs: 3
+  num_sanity_val_steps: 0
+  enable_progress_bar: false
+  enable_model_summary: false
+  logger: false
+jax:
+  compilation_cache_dir: runs/jax-compile-cache
+  compilation_cache_min_compile_time_secs: 1.0

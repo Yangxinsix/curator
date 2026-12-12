@@ -22,19 +22,35 @@ def inspect_main(argv=None):
     size = dataset.add_mutually_exclusive_group()
     size.add_argument("--limit", type=int, default=100, help="Maximum number of frames (default 100)")
     size.add_argument("--all", action="store_true", help="Inspect the entire input")
+    buckets = sub.add_parser(
+        "buckets", help="Preview graph buckets for the selected frames",
+        description="Count directed neighbors on CPU for all selected frames without splitting train and validation.",
+    )
+    buckets.add_argument("datapath", metavar="DATA", nargs="+", help="ASE or Curator SQLite file, optionally @slice")
+    buckets.add_argument("--batch-size", type=int, default=8, help="Maximum frames per batch (default 8)")
+    buckets.add_argument("--cutoff", type=float, default=5.0, help="Neighbor cutoff in angstroms (default 5)")
+    buckets.add_argument("--max-buckets", type=int, default=6, help="Maximum graph shapes (default 6)")
+    buckets.add_argument("--target-utilization", type=float, default=0.85, help="Desired utilization (default 0.85)")
+    buckets.add_argument("--max-atoms-per-batch", type=int)
+    buckets.add_argument("--max-edges-per-batch", type=int, help="Maximum directed edges per batch")
+    buckets.add_argument("--bucket-by-pbc", action="store_true", help="Group by periodic axes")
+    buckets.add_argument("--bucket-width", type=int, help="Group by atom count in bins of this width")
+    buckets.add_argument("--max-neighbors", type=int, help="Limit neighbors per atom before counting edges")
     models = sub.add_parser("models", help="List available foundation model specifications offline")
     models.add_argument("--elements", nargs="+")
     models.add_argument("--backend")
     model = sub.add_parser("model", help="Inspect a model identifier, checkpoint or training run")
     model.add_argument("model")
     model.add_argument("--load", action="store_true", help="Load trusted local weights for a deeper probe")
-    for command in (dataset, models, model):
+    for command in (dataset, buckets, models, model):
         command.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
     def inspect():
         if args.kind == "dataset":
             return api.inspect_dataset(args.data, limit=None if args.all else args.limit)
+        if args.kind == "buckets":
+            return api.plan_buckets(**{k: v for k, v in vars(args).items() if k not in ("kind", "json")})
         if args.kind == "models":
             return api.list_models(elements=args.elements, backend=args.backend)
         return api.inspect_model(args.model, load=args.load)
@@ -61,7 +77,11 @@ def predict_main(argv=None):
 def _configured(command, argv=None):
     """Leave the native Hydra path intact for ordinary runs, help and multirun."""
     args = list(sys.argv[1:] if argv is None else argv)
+    if command == "train" and "--tune-buckets" in args:
+        return _tune_buckets(args)
     if "-h" in args or "--help" in args:
+        if command == "train":
+            print("Use curator-train --tune-buckets --help to compare automatic bucket policies.")
         print("Curator options: --dry-run previews one resolved job without running it.\n"
               "                 --json writes a single result to stdout.\n"
               "Pass cfg=FILE followed by Hydra overrides such as run_path=out.\n")
@@ -91,6 +111,41 @@ def _configured(command, argv=None):
     from . import hydra_entrypoints
 
     getattr(hydra_entrypoints, command)()
+
+
+def _tune_buckets(argv):
+    def numbers(value):
+        return [int(n) for n in value.split(",")]
+
+    parser = ArgumentParser(description="Compare automatic bucket policies in serial one-device training runs.")
+    parser.add_argument("--tune-buckets", action="store_true", help="Run one trial per candidate")
+    parser.add_argument("--out", required=True, help="New directory for trial runs and tuning.json")
+    parser.add_argument("--batch-sizes", type=numbers, help="Comma-separated sizes, defaults to data.batch_size")
+    parser.add_argument("--max-buckets", type=numbers, help="Comma-separated limits, defaults to 1 and configured limit")
+    parser.add_argument("--include-baseline", action="store_true", help="Also try the default batching policy at each size")
+    parser.add_argument("--epochs", type=int, default=3, help="Full epochs per trial, including one warm-up")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--max-peak-mib", type=int, help="Filter by measured peak GPU allocation after each trial")
+    parser.add_argument("--dry-run", action="store_true", help="Preview candidates without starting workers")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("overrides", nargs="*", help="cfg=FILE and training overrides")
+    parser.json_output = "--json" in argv
+    namespace, unknown = parser.parse_known_intermixed_args(argv)
+    if unknown:
+        parser.json_output = "--json" in argv
+        parser.error("unrecognized arguments: " + " ".join(unknown))
+    args = vars(namespace)
+    args.pop("tune_buckets")
+    json_output = args.pop("json")
+
+    def execute():
+        files = [v[4:] for v in args["overrides"] if v.startswith("cfg=")]
+        if len(files) > 1:
+            raise ValueError("Supply cfg=FILE once")
+        args["overrides"] = [v for v in args["overrides"] if not v.startswith("cfg=")]
+        return api.tune_buckets(files[0] if files else None, **args)
+
+    return run_cli(execute, json_output=json_output)
 
 
 def train_main():
