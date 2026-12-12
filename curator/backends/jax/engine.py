@@ -1,29 +1,21 @@
-"""Deterministic single-device PaiNN training, restart and independent evaluation."""
+"""Deterministic local JAX training, restart and independent evaluation."""
 
 import json
 import logging
 import math
 import shutil
 from dataclasses import asdict
-from pathlib import Path
 
 import jax
 import numpy as np
 import optax
 from omegaconf import OmegaConf
 
-try:
-    from jax import enable_x64
-except ImportError:  # older JAX
-    from jax.experimental import enable_x64
-
-from curator.core.index import file_fingerprint
 from curator.core.artifacts import ensure_dir, git_revision, to_jsonable, write_json
-from . import checkpoint
-from .data import capacities, collate, plan, read_frames, statistics
-from .metrics import evaluator, measure
-from .painn import PaiNN
-from .step import Calibration, make_step, optimizer, reduce_loss
+from . import checkpoint, datasets, finetune, models, objectives, optim, pipeline
+from .data import capacities, plan, read_frames
+from .metrics import evaluator, measure_batches
+from .updates import make_update
 
 
 def _settings(cfg):
@@ -40,6 +32,12 @@ def _settings(cfg):
     return {
         "optimizer": dict(betas=opt.get("betas", [0.9, 0.999]), eps=opt.get("eps", 1e-8),
                           weight_decay=opt.get("weight_decay", 0.)),
+        "amsgrad": opt.get("amsgrad", False),
+        "optimizer_groups": task.get("optimizer_groups"),
+        "devices": trainer.get("devices", 1),
+        "accumulation": trainer.get("accumulate_grad_batches", 1),
+        "warmup_steps": task.get("warmup_steps", 0),
+        "gamma": scheduler.get("gamma") if scheduler.get("_target_", "").endswith("ExponentialLR") else None,
         "step": dict(clip=trainer.get("gradient_clip_val", 10.), decay=decay,
                      use_num_updates=ema.get("use_num_updates", True)),
         "lr": opt.get("lr", 5e-4),
@@ -61,7 +59,9 @@ def _schedule(progress, settings, value):
         progress["bad_epochs"] += 1
     if best is None or value < best:
         progress["best"] = value
-    if progress["lr_best"] is None or value < progress["lr_best"] * (1 - settings["lr_threshold"]):
+    if settings["gamma"] is not None:
+        progress["lr"] *= settings["gamma"]
+    elif progress["lr_best"] is None or value < progress["lr_best"] * (1 - settings["lr_threshold"]):
         progress.update(lr_best=value, lr_bad_epochs=0)
     else:
         progress["lr_bad_epochs"] += 1
@@ -83,122 +83,128 @@ def _count_usage(usage, batch):
         counts[name] += int(mask.sum())
 
 
-def train(cfg):
-    with enable_x64(cfg["jax"]["dtype"] == "float64"):
-        return _train(cfg)
+def _accumulate(totals, parts):
+    for key, value in parts.items():
+        # Per-species losses carry a vector of sums and counts through restart.
+        totals[key] = (np.asarray(totals.get(key, 0)) + value).tolist()
 
 
-def _train(cfg):
-    data, trainer, options = cfg["data"], cfg["trainer"], cfg["jax"]
-    seed = cfg.get("seed", 3407)
-    rep = cfg["model"]["representation"]
-    model = PaiNN(**{k: rep[k] for k in PaiNN.__dataclass_fields__ if k in rep})
-    split_seed = seed if data.get("split_seed") is None else data["split_seed"]
-    topology = dict(cutoff=data["cutoff"], max_neighbors=data.get("max_neighbors"))
-    frames, splits = read_frames(
-        data["datapath"], **topology,
-        split_options=dict(
-            split_file=data.get("split_file"), seed=split_seed, mode=data.get("train_val_split", "random"),
-            num_train=data.get("num_train", .9), num_val=data.get("num_val", .1), num_test=data.get("num_test"),
-        ),
-    )
-    train_frames, val_frames = frames["train"], frames["validation"]
-    cal, stats = statistics(
-        train_frames, normalize=data.get("normalization", True), scale_forces=data.get("scale_forces", True)
-    )
-    calibration = Calibration(**cal)
-    dtype = options["dtype"]
-    size = data.get("batch_size", 8)
-    budgets = {k: data.get(k) for k in ("max_atoms_per_batch", "max_edges_per_batch")}
-    buckets = capacities(train_frames + val_frames, size, options["buckets"], **budgets)
-    val_batches = plan(val_frames, size, buckets, **budgets)
-    weights = [cfg["task"]["loss_weights"][name] for name in ("energy", "forces")]
+def _validate(predict, ema, streams, targets, weights, step):
+    results, totals = {}, {}
+    for name, stream in streams.items():
+        results[name], parts = measure_batches(
+            predict, ema, stream.validation(targets, step), targets, weights,
+        )
+        _accumulate(totals, parts)
+    if len(results) == 1:
+        result = pipeline.by_domain(results)
+    else:
+        active = {t.name: weights[t.name] for t in targets}
+        if not any(w and np.any(totals[k + "_count"]) for k, w in active.items()):
+            raise ValueError("Validation requires labeled data")
+        result = dict(domains=results, total_loss=float(objectives.reduce_loss(totals, active)),
+                      num_structures=sum(d["num_structures"] for d in results.values()))
+    if "total_loss" not in result or not math.isfinite(result["total_loss"]):
+        raise ValueError("Validation requires a finite loss on labeled data")
+    return result
+
+
+def train(cfg, *, devices=1):
+    with models.enable_x64(cfg["jax"]["dtype"] == "float64"):
+        return _train(cfg, devices)
+
+
+def _train(cfg, devices):
+    seed, dtype = cfg.get("seed", 3407), cfg["jax"]["dtype"]
+    domains, streams = pipeline.prepare(cfg, seed)
+    model, spec, calibration, initial = models.transfer(cfg, domains, pipeline.calibration(domains), seed, dtype)
+    targets, weights = objectives.from_config(cfg)
+    validation = tuple(t for t in targets if not t.only_train)
     settings = _settings(cfg)
-    tx = optimizer(**settings["optimizer"])
-    step = make_step(model, calibration, weights, tx, **settings["step"])
-    predict = evaluator(model, calibration)
-    # Seed/epoch identify the exact permutation. There is no stochastic model state.
-    shuffle_seed = seed if data.get("shuffle", True) else None
-    identity = dict(
-        format=checkpoint.FORMAT, model=asdict(model), topology=topology,
-        dataset_sha256=file_fingerprint(data["datapath"])[0]["sha256"], splits=splits, dtype=dtype,
-        calibration=cal, weights=weights, settings=settings, seed=seed,
-        sampler=dict(shuffle_seed=shuffle_seed, batch_size=size,
-                     buckets=[asdict(b) for b in buckets], **budgets),
+    groups = settings["optimizer_groups"]
+    tx = optim.optimizer(
+        **settings["optimizer"], amsgrad=settings["amsgrad"], lr=settings["lr"], optimizer_groups=groups,
+        parameter_groups=finetune.parameter_groups(model), trainable=finetune.trainable_mask(model),
     )
-    progress = dict(
-        epoch=0, batch=0, step=0, lr=settings["lr"], best=None, bad_epochs=0,
-        lr_best=None, lr_bad_epochs=0, stop_best=None, train_totals={}, bucket_usage={},
+    update = make_update(model, calibration, weights, tx, targets=targets, devices=devices, **settings["step"])
+    predict = evaluator(model, calibration, targets=validation)
+
+    def field(key):
+        return pipeline.by_domain({name: getattr(d, key) for name, d in domains.items()})
+
+    identity = dict(
+        format=checkpoint.FORMAT, model=spec, topology=field("topology"),
+        dataset_sha256=field("dataset_sha256"), splits=field("splits"), dtype=dtype,
+        calibration=asdict(calibration), weights=weights, targets=[asdict(t) for t in targets],
+        settings=settings, seed=seed, sampler=pipeline.by_domain({k: v.identity() for k, v in streams.items()}),
     )
     root = ensure_dir(cfg.get("run_path", "."))
     directory = ensure_dir(root / "checkpoints")
     best, last = directory / "best.npz", directory / "last.npz"
-    resume = options.get("resume")
+    resume = cfg["jax"].get("resume")
     prior = None
     if resume:
         path = checkpoint.resolve(resume, name="last")
         saved = checkpoint.metadata(path)
-        for key, value in identity.items():
-            if saved[key] != value:
-                raise ValueError(f"Cannot resume JAX checkpoint: {key} changed")
+        checkpoint.verify_resume(saved, identity)
         params, ema, state = checkpoint.restore(path, model, dtype, tx)
         progress = saved["progress"]
         prior = path.with_name("best.npz")
     else:
-        params = model.initialize(seed, dtype)
+        params = model.initialize(seed, dtype) if initial is None else initial
         ema, state = params, tx.init(params)
-
+        progress = dict(
+            epoch=0, batch=0, step=0, lr=optim.schedule_lr(settings["lr"], groups),
+            best=None, bad_epochs=0, lr_best=None, lr_bad_epochs=0, stop_best=None,
+            train_totals={}, bucket_usage={},
+        )
+    del initial
     info = dict(
-        **identity, progress=progress, statistics=stats, backend="jax", commit=git_revision(),
-        units={"energy": "eV", "forces": "eV/Angstrom"}, jax_version=jax.__version__,
-        optax_version=optax.__version__, device=str(jax.config.jax_default_device), fallback=None,
+        **identity, progress=progress, statistics=field("statistics"), backend="jax", commit=git_revision(),
+        units={"energy": "eV", "forces": "eV/Angstrom", "stress": "eV/Angstrom^3", "virial": "eV"},
+        jax_version=jax.__version__, optax_version=optax.__version__,
+        device=str(jax.config.jax_default_device), fallback=None,
         best_model_path=str(best), last_model_path=str(last),
     )
-    max_epochs = trainer.get("max_epochs", 1)
-    max_steps = trainer.get("max_steps", -1)
+    max_epochs = cfg["trainer"].get("max_epochs", 1)
+    max_steps = cfg["trainer"].get("max_steps", -1)
     if progress["epoch"] >= max_epochs or 0 <= max_steps <= progress["step"]:
         raise ValueError("Increase trainer.max_epochs or trainer.max_steps to run additional steps")
     if prior is not None and progress["best"] is not None:
         if not prior.is_file():
-            # The last checkpoint is sufficient to restore the full training state.
             info["fallback"] = "Prior best.npz unavailable. Selecting best among resumed epochs."
             progress["best"] = None
         elif prior.resolve() != best.resolve():
             shutil.copyfile(prior, best)
     OmegaConf.save(OmegaConf.create(cfg), root / "config.yaml")
-    write_json(root / "split.json", splits)
+    write_json(root / "split.json", identity["splits"])
+    width = settings["devices"] * settings["accumulation"]
     with (root / "train.log").open("a" if resume else "w", encoding="utf-8") as log:
         while progress["epoch"] < max_epochs:
-            batches = plan(train_frames, size, buckets, seed=shuffle_seed, epoch=progress["epoch"], **budgets)
             totals = progress["train_totals"]
-            for idx in range(progress["batch"], len(batches)):
-                selected = [train_frames[i] for i in batches[idx]]
-                progress["batch"] = idx + 1
-                if not any(f.weight and w and key in f.targets for f in selected
-                           for key, w in zip(("energy", "forces"), weights)):
-                    continue
-                batch = collate(selected, buckets, dtype)
-                _count_usage(progress["bucket_usage"], batch)
-                params, ema, state, loss, parts = step(
-                    params, ema, state, batch, progress["lr"], progress["step"]
+            for stop, complete, batches in pipeline.epoch_windows(streams, progress, width, targets):
+                progress["batch"] = stop
+                rate = progress["lr"] * min(1., (progress["step"] + 1) / max(1, settings["warmup_steps"]))
+                params, ema, state, loss, parts, used = update(
+                    params, ema, state, batches, rate, progress["step"]
                 )
+                if not bool(used):
+                    continue
                 if not math.isfinite(float(loss)):
                     raise FloatingPointError("Non-finite JAX training loss")
-                for key, value in jax.device_get(parts).items():
-                    totals[key] = totals.get(key, 0) + value.item()
+                for batch in batches:
+                    _count_usage(progress["bucket_usage"], batch)
+                _accumulate(totals, jax.device_get(parts))
                 progress["step"] += 1
                 if progress["step"] == max_steps:
                     break
             if not totals:
-                raise ValueError("No valid weighted energy or force labels in the training split")
-            metrics = measure(predict, ema, val_frames, val_batches, buckets, dtype, weights)
-            if "total_loss" not in metrics or not math.isfinite(metrics["total_loss"]):
-                raise ValueError("Validation requires a finite loss on labeled data")
-            complete = progress["batch"] == len(batches)
-            row = dict(epoch=progress["epoch"], step=progress["step"], lr=progress["lr"],
-                       train_total_loss=float(reduce_loss(totals, weights)), complete=complete,
-                       val_total_loss=metrics["total_loss"], energy_count=totals["energy_count"],
-                       forces_count=totals["forces_count"])
+                raise ValueError("No valid weighted labels in the training split")
+            metrics = _validate(predict, ema, streams, validation, weights, progress["step"])
+            row = dict(epoch=progress["epoch"], step=progress["step"], lr=rate, complete=complete,
+                       train_total_loss=float(objectives.reduce_loss(totals, weights)),
+                       val_total_loss=metrics["total_loss"],
+                       **{k: int(np.sum(v)) for k, v in totals.items() if k.endswith("_count")})
             print(json.dumps(row), file=log, flush=True)
             logging.getLogger(__name__).info(
                 "JAX step %d, training loss %.6g, validation loss %.6g",
@@ -208,7 +214,6 @@ def _train(cfg):
             if complete:
                 progress.update(epoch=progress["epoch"] + 1, batch=0, train_totals={})
                 is_best = _schedule(progress, settings, metrics["total_loss"])
-            # A mid-epoch max_steps checkpoint must not advance the scheduler.
             if is_best:
                 checkpoint.save(best, info, params, ema, state)
             checkpoint.save(last, info, params, ema, state)
@@ -221,27 +226,50 @@ def _train(cfg):
     return to_jsonable(dict(best_model_path=best, last_model_path=last, metrics=metrics, **progress))
 
 
+def _evaluation_targets(info, properties):
+    valid = {"energy", "forces", "atomic_energy", "stress", "virial"}
+    if info["model"].get("name") == "qeq":
+        valid.update(("atomic_charge", "residual_forces"))
+    if properties and (not isinstance(properties, list) or not set(properties).issubset(valid)):
+        raise ValueError(f"Choose jax.properties from {sorted(valid)}")
+    weights = info["weights"]
+    if isinstance(weights, list):
+        weights = dict(zip(("energy", "forces"), weights))
+    targets = [objectives.Target(**t) for t in info.get("targets", [])]
+    selected = {t.prediction: t for t in targets if not t.only_train and t.prediction in valid
+                and not t.label.startswith("teacher_")}
+    names = properties or list(selected) or ["energy", "forces"]
+    targets = tuple(selected.get(k, objectives.Target(k, per_atom=k == "energy")) for k in dict.fromkeys(names))
+    return targets, {t.name: weights.get(t.name, 1.) for t in targets}
+
+
 def evaluate(cfg):
     path = checkpoint.resolve(cfg["model_path"])
-    info = checkpoint.metadata(path)
+    model, params, calibration, info = models.load_model(path)
     dtype, options = info["dtype"], cfg["evaluator"]
     root = ensure_dir(cfg.get("run_path", "."))
-    with enable_x64(dtype == "float64"):
-        model = PaiNN(**info["model"])
-        params = checkpoint.restore(path, model, dtype)
-        calibration = Calibration(**info["calibration"])
-        frames, _ = read_frames(cfg["datapath"], **info["topology"])
+    names = info["model"].get("domains", ["default"])
+    domain = cfg["jax"].get("domain") or (names[0] if len(names) == 1 else None)
+    if domain not in names:
+        raise ValueError(f"Set jax.domain to one of {names}")
+    topology = info["topology"] if len(names) == 1 else info["topology"][domain]
+    targets, weights = _evaluation_targets(info, cfg["jax"].get("properties"))
+    with models.enable_x64(dtype == "float64"):
+        frames, _ = read_frames(cfg["datapath"], **topology, domain_id=names.index(domain))
         frames = frames["evaluation"]
+        models.check_species(info["model"], frames)
         size = options.get("batch_size", 8)
         buckets = capacities(frames, size, cfg["jax"]["buckets"])
-        batches = plan(frames, size, buckets)
-        metrics = measure(
-            evaluator(model, calibration), params, frames, batches, buckets, dtype, info["weights"],
+        batches = (pipeline.collate([frames[i] for i in ids], buckets, dtype, targets)
+                   for ids in plan(frames, size, buckets))
+        metrics, _ = measure_batches(
+            evaluator(model, calibration, targets=targets), params, batches, targets, weights,
             save_to=root / "results.npz" if options.get("save_data") else None,
         )
     write_json(root / "metrics.json", metrics)
     write_json(root / "evaluation.json", dict(
-        backend="jax", checkpoint=path, format=info["format"], dtype=dtype,
-        calibration=info["calibration"], dataset_sha256=file_fingerprint(cfg["datapath"])[0]["sha256"],
+        backend="jax", checkpoint=path, format=info["format"], dtype=dtype, domain=domain,
+        properties=[t.prediction for t in targets], calibration=info["calibration"],
+        dataset_sha256=datasets.dataset_sha256(cfg["datapath"]),
     ))
     return to_jsonable(metrics)

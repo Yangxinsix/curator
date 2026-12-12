@@ -152,3 +152,38 @@ def save_weights(path, model, params, calibration, dtype):
                 weights={"energy": 1., "forces": 100.}, weights_only=True)
     checkpoint.save(path, info, params, params, None)
     return path
+
+
+def transfer(cfg, domains, calibration, seed, dtype):
+    """Initialize a run from weights, or retain a pretrained model's calibration."""
+    source = cfg.get("model_path")
+    if not source:
+        model, spec = build_model(cfg, domains)
+        return model, spec, calibration, None
+    old, params, old_calibration, info = load_model(source["path"])
+    old, params = finetune.merge_lora(old, params)
+    original = info["model"]
+    if isinstance(old, MultiDomain) and old.names != tuple(domains):
+        raise ValueError("Weight transfer requires matching domain names and order")
+    if source["mode"] == "model":
+        spec = dict(original)
+        if "name" not in spec:
+            spec = dict(name="painn", representation=spec, species=[], avg_num_neighbors=1.)
+        spec.update(domains=list(domains), finetune=cfg.get("finetune"), wrapper=cfg.get("wrapper"))
+        model = model_from_spec(spec)
+        for domain in domains.values():
+            check_species(spec, domain.train)
+            check_species(spec, domain.validation)
+            cutoff = max(model.cutoff, spec["representation"].get("angular_cutoff") or 0)
+            if cutoff > domain.topology["cutoff"]:
+                raise ValueError("data.cutoff must cover the pretrained model's cutoff")
+        calibration = old_calibration
+    else:
+        model, spec = build_model(cfg, domains)
+        if spec.get("name", "painn") not in ("painn", "qeq") and spec.get("species") != original.get("species"):
+            raise ValueError("Weight transfer requires matching species and ordering")
+    if len(domains) > 1 and not isinstance(old, MultiDomain):
+        old = MultiDomain(old, tuple(domains))
+        params = old._expand(params)
+    params = finetune.initialize_from(model, old, params, seed=seed, dtype=dtype)
+    return model, spec, calibration, params
