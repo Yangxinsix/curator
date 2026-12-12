@@ -183,35 +183,32 @@ class ExternalBackboneRepresentation(Representation):
     def _build_native_batch(self, data: properties.Type):
         raise NotImplementedError
 
-    def _resolve_feature_tensor(self, native_batch, backbone_output) -> torch.Tensor:
+    def _resolve_feature_tensor(self, native_batch, backbone_output) -> tuple[torch.Tensor, bool]:
+        """Return the features and whether their field explicitly identifies edges."""
         if self._feature_capture is not None and self._feature_capture.value is not None:
             captured = self._feature_capture.value
             if torch.is_tensor(captured):
-                return captured
+                return captured, False
             if isinstance(captured, (list, tuple)):
                 for value in captured:
                     if torch.is_tensor(value):
-                        return value
+                        return value, False
+        keys = dict.fromkeys((*self.node_feature_keys, *self.edge_feature_keys, *self.feature_keys))
         for container in (backbone_output, native_batch):
             if container is None:
                 continue
-            value = self._resolve_feature_tensor_from_container(container)
-            if value is not None:
-                return value
+            for key in keys:
+                value = _batch_get(container, key)
+                if torch.is_tensor(value):
+                    return value, key in self.edge_feature_keys
         raise ValueError(
             f"Unable to resolve latent features for {type(self).__name__}. "
             f"Set `feature_layer` to an explicit module name."
         )
 
-    def _resolve_feature_tensor_from_container(self, container) -> Optional[torch.Tensor]:
-        keys = dict.fromkeys((*self.node_feature_keys, *self.edge_feature_keys, *self.feature_keys))
-        for key in keys:
-            value = _batch_get(container, key)
-            if torch.is_tensor(value):
-                return value
-        return None
-
-    def _coerce_node_features(self, feature_tensor: torch.Tensor, native_batch, data: properties.Type) -> torch.Tensor:
+    def _coerce_node_features(
+        self, feature_tensor: torch.Tensor, native_batch, data: properties.Type, *, from_edges: bool
+    ) -> torch.Tensor:
         num_nodes = int(data[properties.atomic_numbers].shape[0])
         if feature_tensor.dim() == 1:
             feature_tensor = feature_tensor.unsqueeze(-1)
@@ -219,7 +216,9 @@ class ExternalBackboneRepresentation(Representation):
             raise ValueError(
                 f"Expected a rank-2 latent tensor for {type(self).__name__}, got shape {tuple(feature_tensor.shape)}."
             )
-        if feature_tensor.shape[0] == num_nodes:
+        # Adding isolated structures can make the edge and node counts
+        # coincide. An explicitly named edge tensor still needs reduction.
+        if not from_edges and feature_tensor.shape[0] == num_nodes:
             return feature_tensor
 
         edge_index = _batch_get(native_batch, "edge_index")
@@ -307,12 +306,14 @@ class ExternalBackboneRepresentation(Representation):
         except StopIteration:
             backbone_dtype = None
         if backbone_dtype is not None:
-            for key, value in list(native_batch.items()):
+            # FairChem AtomicData supports keys() and indexing but not items().
+            for key in list(native_batch.keys()):
+                value = native_batch[key]
                 if torch.is_tensor(value) and torch.is_floating_point(value):
                     native_batch[key] = value.to(backbone_dtype)
         backbone_output = self.backbone(native_batch)
-        feature_tensor = self._resolve_feature_tensor(native_batch, backbone_output)
-        node_features = self._coerce_node_features(feature_tensor, native_batch, data)
+        feature_tensor, from_edges = self._resolve_feature_tensor(native_batch, backbone_output)
+        node_features = self._coerce_node_features(feature_tensor, native_batch, data, from_edges=from_edges)
         return self.projection(node_features)
 
     def _empty_projection(self, data: properties.Type) -> torch.Tensor:

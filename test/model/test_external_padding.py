@@ -49,6 +49,7 @@ class _Backbone(nn.Module):
         edge = graph["edge_vectors"]
         features = self.scale * (edge.square() + graph["edge_lengths"].mean())
         if "atom_types" in graph:  # Allegro output
+            assert graph["num_atoms"].tolist() == [2, 3]
             return {"edge_features": features}
         assert graph["natoms"].tolist() == [2, 3]
         assert graph["nedges"].tolist() == [2, 6]
@@ -138,3 +139,49 @@ def test_external_validation_and_standalone_adapter_boundary():
     padded.pop("node_mask")
     with pytest.raises(ValueError, match="node_mask"):
         model(padded)
+
+
+def test_fairchem_batch_requires_only_keys_and_indexing(monkeypatch):
+    class AtomicBatch:
+        def __init__(self, data):
+            self.keys = data.keys
+            self.data = data
+
+        def __getitem__(self, key):
+            return self.data[key]
+
+        def __setitem__(self, key, value):
+            self.data[key] = value
+
+        def __contains__(self, key):
+            return key in self.data
+
+    model = _potential(ESENRepresentation).float()
+    convert = model.representation._build_native_batch
+    monkeypatch.setattr(model.representation, "_build_native_batch", lambda data: AtomicBatch(convert(data)))
+    batch = collate_atoms_data([_frame(2), _frame(3)])
+    padded = micro_pad(batch, buckets=[dict(graphs=4, atoms=9, edges=16)])
+    expected = model(batch)
+    result = model(padded)
+    torch.testing.assert_close(result[p.energy][:2], expected[p.energy])
+    torch.testing.assert_close(result[p.forces][:5], expected[p.forces])
+
+
+def test_edge_features_still_reduce_when_batch_has_equal_node_and_edge_counts():
+    class EdgeModel(nn.Module):
+        def forward(self, batch):
+            return {"edge_features": batch["edge_vectors"].square()}
+
+    rep = AllegroRepresentation(backbone=EdgeModel(), species=["H"], cutoff=5., feature_dim=4).double()
+    frame = _frame(3)  # Six directed edges.
+    isolated = _frame(3)
+    for key in (p.edge_idx, p.edge_diff, p.cell_displacements):
+        isolated[key] = isolated[key][:0]
+    isolated[p.n_pairs] = torch.tensor([0])
+    alone = rep(collate_atoms_data([frame]))
+    batch = collate_atoms_data([frame, isolated])  # Six nodes, still six edges.
+    padded = micro_pad(batch, buckets=[dict(graphs=4, atoms=9, edges=16)])
+    for data in (batch, padded):
+        actual = rep(data)
+        torch.testing.assert_close(actual[p.node_feat][:3], alone[p.node_feat])
+        torch.testing.assert_close(actual[p.energy][:1], alone[p.energy])
