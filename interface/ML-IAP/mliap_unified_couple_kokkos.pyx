@@ -7,12 +7,12 @@ import lammps.mliap
 try:
     import cupy
 except ImportError:
-    pass
+    cupy = None
 try:
     import torch
 except ImportError:
     pass
-from libc.stdint cimport uintptr_t
+from libc.stdint cimport uintptr_t, uint64_t
 
 cimport cython
 from cpython.ref cimport PyObject
@@ -41,6 +41,10 @@ cdef extern from "pair_mliap.h" namespace "LAMMPS_NS":
 
 cdef extern from "mliap_data_kokkos.h" namespace "LAMMPS_NS":
     cdef cppclass MLIAPDataKokkosDevice:
+        int mpi_ranks() except +
+        int *get_single_rank_owner_map() except +
+        uint64_t get_owner_map_epoch() except +
+        uintptr_t get_kokkos_cuda_stream()
         # ----- may not need -----
         int size_array_rows
         int size_array_cols
@@ -134,32 +138,44 @@ LOADED_MODEL = None
 def write_only_property(fset):
     return property(fget=None, fset=fset)
 
-cdef create_array(device, void *pointer, shape,is_int):
-    size=1
-    for i in shape:
-        size = size*i
-    if size == 0:
-        xp = cupy if device == 1 else np
-        return xp.empty(shape, dtype=np.int32 if is_int else np.float64)
-    if ( device == 1):
-        mem = cupy.cuda.UnownedMemory(ptr=int( <uintptr_t> pointer), owner=None, size=size)
-        memptr = cupy.cuda.MemoryPointer(mem, 0)
-        type=cupy.double
-        if (is_int):
-            type=cupy.int32
-        return cupy.ndarray(shape, type, memptr=memptr)
-    else:
-        if (len(shape) == 1 ):
-            if (is_int):
-                return np.asarray(<int[:shape[0]]>pointer)
-            else:
-                return np.asarray(<double[:shape[0]]>pointer)
-        else:
-            if (is_int):
-                return np.asarray(<int[:shape[0],:shape[1]]>pointer)
-            else:
-                return np.asarray(<double[:shape[0],:shape[1]]>pointer)
+class _CudaPointerView:
+    """Borrowed CUDA array, valid only during the LAMMPS callback."""
+    def __init__(self, owner, pointer, shape, is_int):
+        self.owner = owner
+        self.__cuda_array_interface__ = {
+            "shape": tuple(shape), "typestr": "<i4" if is_int else "<f8",
+            "data": (pointer, False), "version": 3,
+        }
 
+
+cdef create_array(owner, void *pointer, shape, bint is_int):
+    dtype = np.int32 if is_int else np.float64
+    size = 1
+    for n in shape:
+        size *= n
+    if size == 0:
+        if owner.is_cuda and cupy is None:
+            return torch.empty(shape, dtype=torch.int32 if is_int else torch.float64, device="cuda")
+        return (cupy if owner.is_cuda else np).empty(shape, dtype=dtype)
+    if pointer == NULL:
+        raise ValueError("Cannot expose a NULL ML-IAP buffer")
+    if owner.is_cuda:
+        address = int(<uintptr_t>pointer)
+        if cupy is None:
+            # Let Torch infer the allocation's device. An implicit transfer
+            # would silently redirect writes away from the native storage.
+            result = torch.as_tensor(_CudaPointerView(owner, address, shape, is_int))
+            if not result.is_cuda or result.data_ptr() != address:
+                raise RuntimeError("Torch did not alias the ML-IAP CUDA buffer")
+            return result
+        mem = cupy.cuda.UnownedMemory(
+            ptr=address, owner=owner, size=size * np.dtype(dtype).itemsize,
+        )
+        return cupy.ndarray(shape, dtype, memptr=cupy.cuda.MemoryPointer(mem, 0))
+
+    if is_int:
+        return np.asarray(<int[:size]>pointer).reshape(shape)
+    return np.asarray(<double[:size]>pointer).reshape(shape)
 
 
 # Cython implementation of MLIAPData
@@ -174,6 +190,29 @@ cdef class MLIAPDataPy:
     def is_cuda(self):
         return self.data.dev == 1
 
+    @property
+    def nprocs(self):
+        return self.data.mpi_ranks()
+
+    @property
+    def zero_based_types(self):
+        return True
+
+    @property
+    def single_rank_owner_map(self):
+        cdef int *pointer = self.data.get_single_rank_owner_map()
+        if pointer is NULL:
+            return None
+        return create_array(self, pointer, (self.ntotal,), True)
+
+    @property
+    def owner_map_epoch(self):
+        return self.data.get_owner_map_epoch()
+
+    @property
+    def kokkos_cuda_stream(self):
+        return int(self.data.get_kokkos_cuda_stream())
+
     cdef uintptr_t _device_pointer(self, values, shape) except *:
         if not self.is_cuda:
             raise ValueError("Device writeback requested for host ML-IAP data")
@@ -183,7 +222,7 @@ cdef class MLIAPDataPy:
             if not values.is_cuda or values.dtype != torch.float64 or not values.is_contiguous():
                 raise ValueError("Expected contiguous float64 CUDA tensor")
             return values.data_ptr()
-        if not isinstance(values, cupy.ndarray) or values.dtype != np.float64 or not values.flags.c_contiguous:
+        if cupy is None or not isinstance(values, cupy.ndarray) or values.dtype != np.float64 or not values.flags.c_contiguous:
             raise ValueError("Expected contiguous float64 CUDA array")
         return values.data.ptr
 
@@ -336,7 +375,7 @@ cdef class MLIAPDataPy:
     def f(self):
         if self.data.f is NULL:
             return None
-        return create_array(self.data.dev, self.data.f, [self.ntotal, 3],False)
+        return create_array(self, self.data.f, [self.ntotal, 3],False)
 
 
     @property
@@ -374,7 +413,7 @@ cdef class MLIAPDataPy:
     def eatoms(self):
         if self.data.eatoms is NULL:
             raise ValueError("attempt to set NULL eatoms")
-        return create_array(self.data.dev, self.data.eatoms, [self.nlistatoms],False)
+        return create_array(self, self.data.eatoms, [self.nlistatoms],False)
 
 
     @write_only_property
@@ -405,25 +444,25 @@ cdef class MLIAPDataPy:
     def gamma(self):
         if self.data.gamma is NULL:
             return None
-        return create_array(self.data.dev, self.data.gamma, [self.nlistatoms, self.gama_nnz],False)
+        return create_array(self, self.data.gamma, [self.nlistatoms, self.gama_nnz],False)
 
     @property
     def gamma_row_index(self):
         if self.data.gamma_row_index is NULL:
             return None
-        return create_array(self.data.dev, self.data.gamma_row_index, [self.nlistatoms, self.gamma_nnz],True)
+        return create_array(self, self.data.gamma_row_index, [self.nlistatoms, self.gamma_nnz],True)
 
     @property
     def gamma_col_index(self):
         if self.data.gamma_col_index is NULL:
             return None
-        return create_array(self.data.dev, self.data.gamma_col_index, [self.nlistatoms, self.gamma_nnz],True)
+        return create_array(self, self.data.gamma_col_index, [self.nlistatoms, self.gamma_nnz],True)
 
     @property
     def egradient(self):
         if self.data.egradient is NULL:
             return None
-        return create_array(self.data.dev, self.data.egradient, [self.nelements*self.nparams],False)
+        return create_array(self, self.data.egradient, [self.nelements*self.nparams],False)
 
     # data structures for mliap neighbor list
     # only neighbors strictly inside descriptor cutoff
@@ -436,7 +475,7 @@ cdef class MLIAPDataPy:
     def elems(self):
         if self.data.elems is NULL:
             return None
-        return create_array(self.data.dev, self.data.elems, [self.ntotal],True)
+        return create_array(self, self.data.elems, [self.ntotal],True)
 
     @property
     def nlistatoms(self):
@@ -454,19 +493,19 @@ cdef class MLIAPDataPy:
     def numneighs(self):
         if self.data.numneighs is NULL:
             return None
-        return create_array(self.data.dev, self.data.numneighs, [self.natomneigh],False)
+        return create_array(self, self.data.numneighs, [self.natomneigh], True)
 
     @property
     def iatoms(self):
         if self.data.iatoms is NULL:
             return None
-        return create_array(self.data.dev, self.data.iatoms, [self.natomneigh],True)
+        return create_array(self, self.data.iatoms, [self.natomneigh],True)
 
     @property
     def ielems(self):
         if self.data.ielems is NULL:
             return None
-        return create_array(self.data.dev, self.data.ielems, [self.natomneigh],True)
+        return create_array(self, self.data.ielems, [self.natomneigh],True)
 
     @property
     def npairs(self):
@@ -476,7 +515,7 @@ cdef class MLIAPDataPy:
     def pair_i(self):
         if self.data.pair_i is NULL:
             return None
-        return create_array(self.data.dev, self.data.pair_i, [self.npairs],True)
+        return create_array(self, self.data.pair_i, [self.npairs],True)
 
     @property
     def pair_j(self):
@@ -486,26 +525,26 @@ cdef class MLIAPDataPy:
     def jatoms(self):
         if self.data.jatoms is NULL:
             return None
-        return create_array(self.data.dev, self.data.jatoms, [self.npairs],True)
+        return create_array(self, self.data.jatoms, [self.npairs],True)
 
     @property
     def jelems(self):
         if self.data.jelems is NULL:
             return None
-        return create_array(self.data.dev, self.data.jelems, [self.npairs],True)
+        return create_array(self, self.data.jelems, [self.npairs],True)
 
 
     @property
     def rij(self):
         if self.data.rij is NULL:
             return None
-        return create_array(self.data.dev, self.data.rij, [self.npairs,3],False)
+        return create_array(self, self.data.rij, [self.npairs,3],False)
 
     @property
     def rij_max(self):
         if self.data.rij is NULL:
             return None
-        return create_array(self.data.dev, self.data.rij, [self.nneigh_max,3], False)
+        return create_array(self, self.data.rij, [self.nneigh_max,3], False)
 
     @property
     def nneigh_max(self):

@@ -13,6 +13,7 @@ from curator.data._uncertainty import collect_uncertainty_outputs
 from curator.layer import GradientOutput, GlobalRescaleShift, PairwiseDistance
 from curator.model.base import NeuralNetworkPotential, LitNNP
 from curator.model.ensemble import EnsembleModel
+from curator.model.painn import Painn
 
 import torch
 from ase.data import atomic_numbers
@@ -59,6 +60,30 @@ def timer(name: str, enabled: bool = True):
     finally:
         elapsed = time.perf_counter() - start
         logging.info(f"Timer - {name}: {elapsed*1000:.3f} ms")
+
+class _SynchronousExchange:
+    """Fence halo callbacks on older device bridges with no stream metadata."""
+
+    def __init__(self, data, device):
+        self.data = data
+        self.device = device
+
+    def __getattr__(self, name):
+        return getattr(self.data, name)
+
+    def _exchange(self, method, *args):
+        torch.cuda.synchronize(self.device)
+        try:
+            method(*args)
+        finally:
+            torch.cuda.synchronize(self.device)
+
+    def forward_exchange(self, *args):
+        self._exchange(self.data.forward_exchange, *args)
+
+    def reverse_exchange(self, *args):
+        self._exchange(self.data.reverse_exchange, *args)
+
 
 class LAMMPS_MLIAP(MLIAPUnified):
     """CURATOR integration for LAMMPS using the MLIAP interface."""
@@ -284,17 +309,90 @@ class LAMMPS_MLIAP(MLIAPUnified):
                     "GPU-backed ML-IAP buffers require CUDA Torch. "
                     "Use a host LAMMPS backend for CPU execution."
                 )
-            local_rank = self._local_rank() % max(torch.cuda.device_count(), 1)
-            torch.cuda.set_device(local_rank)
-            device = torch.device(f"cuda:{local_rank}")
+            # Kokkos has already selected a device. The MPI local rank may be
+            # unrelated to the CUDA ordinal after visibility remapping.
+            device_id = torch.cuda.current_device()
+            if data.nlocal:
+                elems = data.elems
+                device_id = elems.device.index if torch.is_tensor(elems) else elems.device.id
+            torch.cuda.set_device(device_id)
+            device = torch.device("cuda", device_id)
         else:
             device = torch.device("cpu")
 
         self.device = device
         self.model = self.model.to(device)
         self._move_kernel_projectors_to_device(self.model, device)
+        self._elem_type_to_z = self._elem_type_to_z.to(device)
+        if device.type == "cuda":
+            # Model copies must finish before the first Kokkos-stream forward.
+            torch.cuda.current_stream(device).synchronize()
+        self._fold_painn = (
+            self.config._get_env_bool("CURATOR_PAINN_SINGLE_RANK", False)
+            and type(self) is LAMMPS_MLIAP
+            and type(getattr(self.model, "representation", None)) is Painn
+            and not self.scalar_uncertainty_output_keys
+            and not self.per_atom_uncertainty_output_keys
+            and not any(getattr(module, "kernels", None) for module in self.model.modules())
+        )
         logging.info(f"CURATOR model initialized on device: {device}")
         self.initialized = True
+
+    @contextmanager
+    def _execution_stream(self, data):
+        """Keep all borrowed reads and writes on the stream that owns the buffers."""
+        if self.device.type != "cuda":
+            yield False
+            return
+        pointer = getattr(data, "kokkos_cuda_stream", None)
+        if pointer is None:
+            # Older wrappers need explicit fences at the input, halo and force
+            # boundaries while the tensors backing native pointers are alive.
+            torch.cuda.synchronize(self.device)
+            yield False
+            return
+        stream = (torch.cuda.ExternalStream(int(pointer), device=self.device)
+                  if pointer else torch.cuda.default_stream(self.device))
+        with torch.cuda.stream(stream):
+            yield True
+
+    def _single_rank_owners(self, data, nlocal, n_ghost):
+        if (not getattr(self, "_fold_painn", False)
+                or getattr(data, "nprocs", None) != 1 or not nlocal
+                or getattr(data, "natomneigh", nlocal) != nlocal):
+            return None
+        if not n_ghost:
+            return torch.arange(nlocal, device=self.device)
+        # The C++ bridge owns and invalidates this array. Reacquire its view
+        # every call since sorting can change owners without changing shapes.
+        array = getattr(data, "single_rank_owner_map", None)
+        if array is None:
+            return None
+        owners = self._to_torch(array)
+        if (owners.shape != (nlocal + n_ghost,) or owners.dtype not in (torch.int32, torch.int64)
+                or owners.device != self.device):
+            raise ValueError("Invalid ML-IAP single-rank owner map")
+        if owners.device.type == "cpu" and (
+            not torch.equal(owners[:nlocal], torch.arange(nlocal))
+            or torch.any((owners < 0) | (owners >= nlocal))
+        ):
+            raise ValueError("ML-IAP single-rank owner map must point to owned atoms")
+        return owners
+
+    @staticmethod
+    def _map_local_tags(data, pair_j, nlocal):
+        """Host wrappers without halo exchange resolve periodic images by tag."""
+        if getattr(data, "nprocs", 1) != 1:
+            raise ValueError("Distributed ML-IAP message passing requires ghost exchange")
+        tags = torch.as_tensor(data.tags, dtype=torch.long)
+        ordered, indices = torch.sort(tags[:nlocal])
+        if ordered.numel() != nlocal or torch.any(ordered[1:] == ordered[:-1]):
+            raise ValueError("ML-IAP requires unique owned atom tags")
+        neighbors = tags.index_select(0, pair_j)
+        slots = torch.searchsorted(ordered, neighbors)
+        if torch.any(slots >= nlocal) or not torch.equal(ordered[slots], neighbors):
+            raise ValueError("MLIAP batch contains ghost neighbors whose tags are not owned locally")
+        return indices[slots]
 
     def compute_forces(self, data):
         natoms = int(data.nlocal)
@@ -319,16 +417,23 @@ class LAMMPS_MLIAP(MLIAPUnified):
         if not self.initialized:
             self._initialize_device(data)
 
-        with timer("total_step", enabled=self.config.debug_time):
+        with self._execution_stream(data) as ordered, timer("total_step", enabled=self.config.debug_time):
             # Local descriptors consume ghost species but do not exchange features.
             use_ghost_exchange = descriptor or exchange
             with timer("prepare_batch", enabled=self.config.debug_time):
-                batch = self._prepare_batch(data, use_ghost_exchange)
+                owners = self._single_rank_owners(data, natoms, n_ghost) if exchange else None
+                if owners is not None:
+                    use_ghost_exchange = False
+                    n_ghost = 0
+                batch = self._prepare_batch(data, use_ghost_exchange, owners)
 
             with timer("model_forward", enabled=self.config.debug_time):
+                model_data = data
+                if exchange and use_ghost_exchange and self.device.type == "cuda" and not ordered:
+                    model_data = _SynchronousExchange(data, self.device)
                 out = self._forward_model(
                     batch=batch,
-                    data=data,
+                    data=model_data,
                     natoms=natoms,
                     n_ghost=n_ghost,
                     use_ghost_exchange=use_ghost_exchange,
@@ -355,7 +460,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
                     )
 
             with timer("update_lammps", enabled=self.config.debug_time):
-                self._write_core_outputs(data, out, natoms)
+                self._write_core_outputs(data, out, natoms, stream_ordered=ordered)
                 self._write_uncertainties(data, out, natoms)
 
     def _call_model(self, model, batch, data, natoms: int, n_ghost: int, use_ghost_exchange: bool):
@@ -381,7 +486,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
             return float(value)
         return None
 
-    def _prepare_batch(self, data, use_ghost_exchange: bool):
+    def _prepare_batch(self, data, use_ghost_exchange: bool, owners=None):
         """Prepare the input batch for the CURATOR model."""
         nlocal = int(data.nlocal)
         count = nlocal
@@ -390,7 +495,11 @@ class LAMMPS_MLIAP(MLIAPUnified):
             if count < nlocal or (count and (data.elems is None or len(data.elems) < count)):
                 raise ValueError("ML-IAP descriptor needs species for local and ghost atoms")
         if count:
-            elems = self._map_element_types(data.elems[:count]).to(self.device)
+            if getattr(data, "zero_based_types", False):
+                types = self._to_torch(data.elems[:count], device=self.device)
+                elems = self._elem_type_to_z.index_select(0, types)
+            else:
+                elems = self._map_element_types(data.elems[:count]).to(self.device)
         else:
             elems = torch.empty(0, dtype=torch.long, device=self.device)
 
@@ -403,17 +512,13 @@ class LAMMPS_MLIAP(MLIAPUnified):
                     or edge_diff.shape != (data.npairs, 3)):
                 raise ValueError("ML-IAP pair arrays disagree with npairs")
             mapped_j = pair_j
-            if not use_ghost_exchange and getattr(data, "ntotal", None) != nlocal:
-                tags = self._to_torch(data.tags, dtype=torch.long).cpu().tolist()
-                owners = {tag: idx for idx, tag in enumerate(tags[:nlocal])}
-                try:
-                    mapped = [owners[tags[j]] for j in pair_j.cpu().tolist()]
-                except KeyError as exc:
-                    raise ValueError(
-                        "MLIAP batch contains ghost neighbors whose tags are not owned locally; "
-                        "the current non-KOKKOS mliap fallback only supports local-owned graph indexing."
-                    ) from exc
-                mapped_j = torch.tensor(mapped, dtype=torch.long, device=self.device)
+            if owners is not None:
+                mapped_j = owners.index_select(0, pair_j).long()
+            elif not use_ghost_exchange and (
+                getattr(data, "ntotal", nlocal) != nlocal
+                or (not hasattr(data, "ntotal") and hasattr(data, "tags"))
+            ):
+                mapped_j = self._map_local_tags(data, pair_j, nlocal)
             edge_index = torch.stack([pair_i, mapped_j], dim=1)
         else:
             edge_index = torch.empty((0, 2), dtype=torch.long, device=self.device)
@@ -452,8 +557,8 @@ class LAMMPS_MLIAP(MLIAPUnified):
             )
 
         batch = {
-            properties.n_atoms: torch.tensor([nlocal], dtype=torch.long, device=self.device),
-            properties.n_pairs: torch.tensor([data.npairs], dtype=torch.long, device=self.device),
+            properties.n_atoms: torch.full((1,), nlocal, dtype=torch.long, device=self.device),
+            properties.n_pairs: torch.full((1,), data.npairs, dtype=torch.long, device=self.device),
             properties.edge_idx: edge_index,
             properties.edge_diff: edge_diff,
             properties.Z: elems,
@@ -463,7 +568,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
             batch[properties.domain_atom] = batch[properties.domain].expand(nlocal)
         return batch
 
-    def _write_core_outputs(self, data, output, natoms):
+    def _write_core_outputs(self, data, output, natoms, *, stream_ordered=False):
         """Write energies in ilist order and force derivatives in original pair order."""
         energies = output[properties.atomic_energy].detach().flatten()
         forces = output[properties.edge_forces].detach()
@@ -496,12 +601,16 @@ class LAMMPS_MLIAP(MLIAPUnified):
         if not data.npairs:
             return  # Pre-existing ML-IAP wrappers may dereference fij[0] unconditionally.
         forces = forces.double().contiguous()
-        if forces.is_cuda:
-            torch.cuda.synchronize(forces.device)
-            data.update_pair_forces(forces)
-            torch.cuda.synchronize(forces.device)
-        else:
+        if not forces.is_cuda:
             data.update_pair_forces(forces.numpy())
+        elif stream_ordered:
+            data.update_pair_forces(forces)
+        else:
+            torch.cuda.synchronize(forces.device)
+            try:
+                data.update_pair_forces(forces)
+            finally:
+                torch.cuda.synchronize(forces.device)
 
     def _write_uncertainties(self, data, output, natoms):
         if hasattr(data, "clear_uncertainties"):

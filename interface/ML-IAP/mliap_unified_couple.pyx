@@ -31,8 +31,12 @@ cdef extern from "pair_mliap.h" namespace "LAMMPS_NS":
         void set_uncertainty_array(const string &, const double *, int)
 
 
+cdef extern from "lmptype.h" namespace "LAMMPS_NS":
+    ctypedef int tagint
+
 cdef extern from "mliap_data.h" namespace "LAMMPS_NS":
     cdef cppclass MLIAPData:
+        int mpi_ranks() except +
         # ----- may not need -----
         int size_array_rows
         int size_array_cols
@@ -77,7 +81,7 @@ cdef extern from "mliap_data.h" namespace "LAMMPS_NS":
         int * pair_i            # index of each i atom for each ij pair
         int * ielems            # element of each atom
         int * itypes            # LAMMPS type of each atom
-        int * tags              # atom tags for owned and ghost atoms
+        tagint * tags              # atom tags for owned and ghost atoms
         int nneigh_max          # number of ij neighbors allocated
         int npairs              # number of ij neighbor pairs
         int * jatoms            # index of each neighbor
@@ -133,6 +137,14 @@ cdef class MLIAPDataPy:
 
     def __cinit__(self):
         self.data = NULL
+
+    @property
+    def nprocs(self):
+        return self.data.mpi_ranks()
+
+    @property
+    def zero_based_types(self):
+        return True
 
     def update_pair_energy(self, eij):
         if self.npairs == 0:
@@ -331,7 +343,9 @@ cdef class MLIAPDataPy:
             return np.empty(0, dtype=np.int32)
         if self.data.tags is NULL:
             return None
-        return np.asarray(<int[:self.ntotal]> &self.data.tags[0])
+        if sizeof(tagint) == 8:
+            return np.asarray(<long long[:self.ntotal]> <void*>self.data.tags)
+        return np.asarray(<int[:self.ntotal]> <void*>self.data.tags)
 
     @property
     def npairs(self):

@@ -122,3 +122,96 @@ def test_dtype_and_selected_domain_survive_deployment():
     assert batch[p.edge_diff].dtype == torch.float64
     assert batch[p.domain].tolist() == [1]
     assert batch[p.domain_atom].tolist() == [1, 1]
+
+
+def periodic_graph(owners, exchange=True, nprocs=1):
+    def forward(src, dst, width):
+        data.calls.append("forward")
+        dst.copy_(src.index_select(0, torch.as_tensor(owners).long()))
+
+    def reverse(src, dst, width):
+        data.calls.append("reverse")
+        dst.zero_().index_add_(0, torch.as_tensor(owners).long(), src)
+
+    forces = []
+    data = SimpleNamespace(
+        nlocal=2, ntotal=4, npairs=3, elems=np.array([0, 1, 1, 0]),
+        pair_i=np.array([0, 1, 0]), pair_j=np.array([2, 3, 3]),
+        rij=np.array([[1.2, .3, -.2], [-1.2, -.3, .2], [.8, -1., .7]]),
+        forces=forces, calls=[], update_pair_forces=forces.append,
+    )
+    if nprocs is not None:
+        data.nprocs = nprocs
+    if exchange:
+        data.forward_exchange = forward
+        data.reverse_exchange = reverse
+        data.single_rank_owner_map = owners
+    else:
+        data.tags = np.array([71, 15, 15, 71])
+    return data
+
+
+@pytest.mark.parametrize("exchange", [True, False])
+def test_periodic_folding_matches_halo_across_same_shape_reordering(monkeypatch, exchange):
+    owners = np.array([0, 1, 1, 0], dtype=np.int32)
+    ref = periodic_graph(owners, nprocs=2)
+    data = periodic_graph(owners, exchange=exchange)
+    # Capture the deployment switch at initialization in the LAMMPS process.
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    reference = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    monkeypatch.setenv("CURATOR_PAINN_SINGLE_RANK", "1")
+    for step in range(2):
+        if step:
+            owners[:] = [0, 1, 0, 1]
+            if not exchange:
+                data.tags[:] = [15, 71, 15, 71]
+        raw_j, raw_rij = data.pair_j.copy(), data.rij.copy()
+        reference.compute_forces(ref)
+        adapter.compute_forces(data)
+        assert data.energy == pytest.approx(ref.energy)
+        np.testing.assert_allclose(data.eatoms, ref.eatoms, atol=1e-6)
+        np.testing.assert_allclose(data.forces[-1], ref.forces[-1], atol=1e-6)
+        np.testing.assert_array_equal(data.pair_j, raw_j)
+        np.testing.assert_array_equal(data.rij, raw_rij)
+        assert not data.calls
+        assert ref.calls[-3:] == ["forward", "forward", "reverse"]
+
+
+@pytest.mark.parametrize("nprocs,enabled", [(None, True), (2, True), (1, False)])
+def test_folding_requires_explicit_switch_and_single_rank_communicator(monkeypatch, nprocs, enabled):
+    if enabled:
+        monkeypatch.setenv("CURATOR_PAINN_SINGLE_RANK", "1")
+    else:
+        monkeypatch.delenv("CURATOR_PAINN_SINGLE_RANK", raising=False)
+    owners = np.array([0, 1, 1, 0], dtype=np.int32)
+    data = periodic_graph(owners, nprocs=nprocs)
+    # The borrowed map is never consulted on these paths.
+    data.single_rank_owner_map = object()
+    LAMMPS_MLIAP(potential(), ["Li", "O"]).compute_forces(data)
+    assert data.calls == ["forward", "forward", "reverse"]
+
+
+def test_local_tag_map_requires_unique_owned_ids():
+    data = periodic_graph(None, exchange=False)
+    data.tags.fill(71)
+    with pytest.raises(ValueError, match="unique"):
+        LAMMPS_MLIAP(potential(), ["Li", "O"]).compute_forces(data)
+
+
+def test_missing_owners_retains_halo_and_malformed_map_fails(monkeypatch):
+    monkeypatch.setenv("CURATOR_PAINN_SINGLE_RANK", "1")
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    data = periodic_graph(np.array([0, 1, 1, 0], dtype=np.int32))
+    del data.single_rank_owner_map
+    adapter.compute_forces(data)
+    assert data.calls == ["forward", "forward", "reverse"]
+    data.single_rank_owner_map = np.array([0, 1, -1, 0], dtype=np.int32)
+    with pytest.raises(ValueError, match="owner map"):
+        adapter.compute_forces(data)
+
+
+def test_native_element_types_are_always_zero_based():
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    data = SimpleNamespace(nlocal=1, ntotal=1, npairs=0, elems=np.array([1], dtype=np.int32),
+                           zero_based_types=True)
+    assert adapter._prepare_batch(data, False)[p.Z].tolist() == [8]
