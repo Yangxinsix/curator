@@ -135,3 +135,38 @@ def test_full_hessian_archive_excludes_cross_graph_pairs(tmp_path):
     with np.load(path) as saved:
         assert saved["energy_hessian_pred"].shape == (5, 3, 3)
         assert saved["energy_hessian_component_mask"].all()
+
+
+def test_configured_per_atom_virial_and_per_species_forces_do_not_change_loss():
+    from curator.backends.jax.objectives import from_config
+
+    hydra = pytest.importorskip("hydra")
+
+    frames = _frames()
+    frames[0].targets["virial"] = [-4., -4., 0., np.nan, 0., 0.]
+    frames[1].targets["virial"] = [0., 0., 0., 0., np.nan, 0.]
+    batch = collate(frames, _BUCKETS, "float32")
+
+    def evaluate(name):
+        cfg = hydra.compose(config_name="train", overrides=[f"task/outputs={name}"])
+        targets, weights = from_config(cfg)
+        assert all(t.reduction == "mean" for t in targets)
+        return measure_batches(evaluator(Harmonic(), _CAL, targets), 1., [batch], targets, weights)[0]
+
+    with hydra.initialize_config_module(config_module="curator.configs", version_base=None):
+        plain = evaluate("energy_force_virial")
+        metrics = evaluate("energy_force_virial_per_species")
+    assert plain["energy"] == metrics["energy"]
+    assert plain["total_loss"] == metrics["total_loss"]
+    assert "mae_per_atom" not in plain["virial"]
+    assert "per_species" not in plain["forces"]
+    virial = metrics["virial"]
+    assert virial["component_count"] == 10
+    assert virial["mae"] == 0.8
+    assert virial["mae_per_atom"] == 0.5
+    assert virial["rmse_per_atom"] == pytest.approx(np.sqrt(9/10))
+    by_z = metrics["forces"]["per_species"]
+    assert by_z[1]["mae"] == 4/5
+    assert by_z[1]["rmse"] == pytest.approx(np.sqrt(10/5))
+    assert by_z[8]["mae"] == 1.
+    assert by_z[8]["rmse"] == pytest.approx(np.sqrt(5/3))
