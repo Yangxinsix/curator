@@ -8,7 +8,8 @@ PROBES = "energy_hessian_probe_vectors"
 PROJECTED = "energy_hessian_projected"
 HESSIAN = "energy_hessian"
 GRAPH_SHAPES = {"energy": (), "stress": (6,), "virial": (6,)}
-ATOM_SHAPES = {"forces": (3,), "atomic_energy": ()}
+ATOM_SHAPES = {"forces": (3,), "atomic_energy": (), "atomic_charge": ()}
+ALIASES = {"atomic_energy": "energies", "atomic_charge": "charges"}
 SUPPORTED = (*GRAPH_SHAPES, *ATOM_SHAPES, HESSIAN, PROJECTED)
 
 
@@ -49,16 +50,17 @@ def read_labels(atoms):
                 fields[key] = getter()
             except PropertyNotImplementedError:
                 pass
-        if "energies" in atoms.calc.results:
-            fields["atomic_energy"] = atoms.calc.results["energies"]
+        for key, alias in ALIASES.items():
+            if alias in atoms.calc.results:
+                fields[key] = atoms.calc.results[alias]
 
     targets = {}
     for prefix in ("", "teacher_"):
         for key in SUPPORTED:
             name = prefix + key
             value = fields[name] if name in fields else _source(atoms, name)
-            if value is None and key == "atomic_energy":
-                value = _source(atoms, prefix + "energies")
+            if value is None and key in ALIASES:
+                value = _source(atoms, prefix + ALIASES[key])
             if value is not None:
                 values = _array(key, value, len(atoms))
                 if np.isfinite(values).any():
