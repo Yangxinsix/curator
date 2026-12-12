@@ -55,11 +55,21 @@ def _periodic_geometry(frame):
     """
     cell = Cell(frame.cell).uncomplete(frame.pbc)
     scaled = cell.scaled_positions(frame.positions)
-    # Keep atoms on a cell face in the same image despite roundoff in solve.
-    offsets = np.floor(scaled + 1.e-10)
+    # A fixed image boundary can split a molecule across a large vacuum
+    # region. If an axis fits inside half a period, choose images near atom
+    # zero and subtract the common origin *before* storing FP32 coordinates.
+    # Leave densely occupied axes in the conventional [0, 1) images.
+    relative = scaled - scaled[0]
+    nearest = np.floor(relative + .5)
+    compact = frame.pbc & (np.ptp(relative - nearest, axis=0) < .5 - 1.e-10)
+    offsets = np.where(compact, nearest, np.floor(scaled + 1.e-10))
     offsets[:, ~frame.pbc] = 0
+    positions = np.asarray(frame.positions, dtype=np.float64)
+    if compact.any():
+        origin = positions[0] if compact.all() else (scaled[0] * compact) @ frame.cell
+        positions = positions - origin
     if not offsets.any():
-        return frame.positions, frame.shifts
+        return positions, frame.shifts
     if not np.all(np.abs(offsets) < 2**53):
         raise OverflowError("Periodic translations exceed exact FP64 integer precision")
     offsets = offsets.astype(np.int64)
@@ -68,7 +78,30 @@ def _periodic_geometry(frame):
     shifts = frame.shifts + offsets[j] - offsets[i]
     if np.max(np.abs(shifts), initial=0) > np.iinfo(np.int32).max:
         raise OverflowError("Wrapped JAX integer cell shifts must fit int32")
-    return frame.positions - offsets @ frame.cell, shifts
+    return positions - offsets @ frame.cell, shifts
+
+
+def _check_fp32_edges(frame, positions, cell, shifts):
+    """Reject collapsed or severely distorted FP32 edges before JIT."""
+    if not len(shifts):
+        return
+    fp32 = np.finfo(np.float32)
+    # Require at least half the significant bits of a single-precision vector.
+    tolerance = np.sqrt(fp32.eps)
+    # Bound roundoff from two coordinates, three shift products and their
+    # additions. Skip a second edge pass if the shortest bond is safe.
+    scale = max(1., np.abs(positions).max(), np.abs(cell).max() * np.abs(shifts).max())
+    if 32 * fp32.eps * scale < tolerance * frame._shortest_edge:
+        return
+    i, j = frame.edges.T
+    vectors = positions[j] - positions[i] + shifts.astype(np.float32) @ cell
+    source = np.asarray(frame.positions, dtype=np.float64)
+    exact = source[j] - source[i] + frame.shifts @ frame.cell
+    error = np.linalg.norm(vectors - exact, axis=1)
+    squared = (vectors ** 2).sum(axis=1)
+    valid = np.isfinite(squared) & (squared >= fp32.tiny)
+    if not np.all(valid & (error <= tolerance * np.linalg.norm(exact, axis=1))):
+        raise ValueError("Cannot resolve edge vectors in FP32. Use jax.dtype=float64.")
 
 
 def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_extra_labels=True):
@@ -114,6 +147,8 @@ def collate(frames, buckets, dtype, *, target_keys=(), num_probes=None, include_
         batch["_image_index"][nodes] = k
         batch["_edge_index"][edges] = frame.edges + i
         batch["_cell_shift"][edges] = shifts
+        if batch["positions"].dtype == np.float32:
+            _check_fp32_edges(frame, batch["positions"][nodes], batch["cell"][k], shifts)
         batch["weight"][k] = frame.weight
         batch["_domain"][k] = frame.domain_id
         batch["domain_weight"][k] = frame.domain_weight

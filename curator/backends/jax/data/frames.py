@@ -1,6 +1,6 @@
 """Static host graphs. Only the connectivity is fixed during differentiation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from numbers import Integral
 
@@ -36,6 +36,8 @@ class Frame:
     index: int = -1
     probes: np.ndarray | None = None
     total_charge: float = 0.
+    # A direct constructor or dataclasses.replace requests a full FP32 check.
+    _shortest_edge: float = field(init=False, default=0., repr=False, compare=False)
 
     @classmethod
     def from_atoms(cls, atoms, cutoff, max_neighbors=None, *, domain_id=0, domain_weight=1.,
@@ -59,10 +61,13 @@ class Frame:
         if np.max(np.abs(shifts), initial=0) > np.iinfo(np.int32).max:
             raise OverflowError("JAX integer cell shifts must fit int32")
         vectors = pos[edges[:, 1]] - pos[edges[:, 0]] + shifts @ cell
-        if np.any(np.linalg.norm(vectors, axis=1) == 0):
+        shortest = float(np.min(np.linalg.norm(vectors, axis=1), initial=np.inf))
+        if shortest == 0:
             raise ValueError("JAX cannot normalize zero-length edges")
-        return cls(atoms.numbers, pos, cell, atoms.pbc, edges, shifts, targets, weight,
-                   domain_id, domain_weight, index, probes, charge)
+        frame = cls(atoms.numbers, pos, cell, atoms.pbc, edges, shifts, targets, weight,
+                    domain_id, domain_weight, index, probes, charge)
+        frame._shortest_edge = shortest
+        return frame
 
 
 def read_frames(path, cutoff, max_neighbors=None, *, split_options=None, domain_id=0,

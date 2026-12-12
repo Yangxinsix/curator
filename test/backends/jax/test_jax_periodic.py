@@ -100,3 +100,75 @@ def test_wire_wraps_only_the_periodic_axis_and_keeps_cell_faces_stable():
     atoms = Atoms("H", positions=[[-1000 * 3.7, -20., 30.]], cell=[3.7, 5., 6.], pbc=[1, 0, 0])
     frame = Frame.from_atoms(atoms, 2.6)
     np.testing.assert_allclose(_pack(frame)["positions"][0], [0., -20., 30.], atol=1.e-10)
+
+
+@pytest.mark.parametrize("length", [50., 1000., 1.e8])
+@pytest.mark.parametrize("center", [0., .5, -.5, .91])
+def test_short_bond_across_cell_faces_and_half_cells(length, center):
+    atoms = Atoms("HH", positions=[[center * length + x, 0., 0.] for x in (-.45, .45)],
+                  cell=[length, 10., 10.], pbc=True)
+    for moves in ([0, 0], [1, -1]):
+        moved = atoms.copy()
+        moved.positions[:, 0] += np.asarray(moves) * length
+        frame = Frame.from_atoms(moved, 2.6)
+        packed = _pack(frame)
+        assert packed["edge_mask"].sum() == 2
+        i, j = packed["_edge_index"][:2].T
+        shifts = packed["_cell_shift"][:2].astype(np.float32)
+        vectors = packed["positions"][j] - packed["positions"][i] + shifts @ packed["cell"][0]
+        np.testing.assert_allclose(vectors, [[.9, 0., 0.], [-.9, 0., 0.]], atol=1.e-7, rtol=0)
+        np.testing.assert_array_equal(frame.positions, moved.positions)
+
+
+@pytest.mark.parametrize("length", [1.e6, 1.e8])
+def test_unrepresentable_distant_clusters_require_higher_precision(length):
+    # A distant FP32 bond can be distorted (0.875 instead of 0.9) or vanish.
+    atoms = Atoms("H4", positions=[[c + x, 0., 0.] for c in (0., length / 2) for x in (-.45, .45)],
+                  cell=[length, 10., 10.], pbc=True)
+    frame = Frame.from_atoms(atoms, 2.6)
+    np.testing.assert_array_equal(_pack(frame, np.float64)["positions"][:4], atoms.positions)
+    with pytest.raises(ValueError, match="float64"):
+        _pack(frame)
+
+
+def test_compact_periodic_images_keep_isolated_bond_derivatives():
+    jax = pytest.importorskip("jax")
+    from curator.backends.jax.models.painn import PaiNN
+    from curator.backends.jax.tasks.observables import predict
+
+    model = PaiNN(num_features=3, num_interactions=1, num_basis=3, cutoff=2.6)
+    params = model.initialize(42, np.float32)
+
+    @jax.jit
+    def evaluate(params, batch):
+        return predict(model, params, batch, ("energy", "forces", "virial", "stress", "energy_hessian"))
+
+    atoms = Atoms("HH", positions=[[-.45, 0., 0.], [.45, 0., 0.]], cell=[1.e8, 10., 10.])
+    # Nonperiodic input preserves the original near-origin coordinates.
+    reference = evaluate(params, _pack(Frame.from_atoms(atoms, 2.6)))
+    atoms.pbc = True
+    actual = evaluate(params, _pack(Frame.from_atoms(atoms, 2.6)))
+    for key, value in actual.items():
+        assert np.isfinite(value).all() and np.any(value)
+        np.testing.assert_allclose(value, reference[key], rtol=2.e-6, atol=0, err_msg=key)
+
+
+def test_sparse_partial_cell_preserves_nonperiodic_coordinates():
+    atoms = Atoms("HH", positions=[[-.45, -30., 2.], [.45, -29.5, 2.]],
+                  cell=[1.e8, 5., 7.], pbc=[True, False, True])
+    moved = atoms.copy()
+    moved.positions[1] += atoms.cell[0] - 7 * atoms.cell[2]
+    for source in (atoms, moved):
+        batch = _pack(Frame.from_atoms(source, 2.6))
+        np.testing.assert_array_equal(batch["positions"][:2, 1], atoms.positions[:, 1])
+        np.testing.assert_allclose(batch["positions"][1] - batch["positions"][0], [.9, .5, 0.])
+        np.testing.assert_array_equal(batch["_cell_shift"][:2], 0)
+
+
+def test_dense_axis_retains_conventional_cell_images():
+    atoms = Atoms("H4", positions=[[x, 0., 0.] for x in (1., 3., 6., 9.)],
+                  cell=[10., 10., 10.], pbc=True)
+    moved = atoms.copy()
+    moved.positions[:, 0] += [1000., -1000., 2000., 0.]
+    batch = _pack(Frame.from_atoms(moved, 2.6))
+    np.testing.assert_array_equal(batch["positions"][:4], atoms.positions)
