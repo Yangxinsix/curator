@@ -9,6 +9,7 @@ from ase.data import atomic_numbers
 from torch import nn
 
 from curator.data import properties
+from curator.model.descriptor.outputs import descriptor_edges, descriptor_outputs
 from curator.layer import (
     BesselBasis,
     CosineCutoff,
@@ -484,31 +485,13 @@ class MTP(Representation):
         atom_types = data[properties.atomic_types]
         atomic_energy, invariants = self._reference_from_geometry(
             data[properties.edge_idx],
-            data[properties.edge_diff],
+            descriptor_edges(data),
             atom_types,
             atom_types.shape[0] if n_local is None else n_local,
             self.linear_coefficients,
             self.atomic_bias,
         )
-        image_idx = data.get(properties.image_idx)
-        if image_idx is None:
-            if data[properties.n_atoms].numel() != 1:
-                raise ValueError("image_idx is required for batched MTP")
-            image_idx = torch.zeros_like(atom_types)
-        if n_local is not None:
-            image_idx = image_idx[:n_local]
-        data[properties.image_idx] = image_idx
-
-        energy = torch.zeros(
-            data[properties.n_atoms].reshape(-1).shape[0],
-            dtype=atomic_energy.dtype,
-            device=atomic_energy.device,
-        )
-        data[properties.atomic_energy] = atomic_energy
-        data[properties.energy] = energy.index_add_(0, image_idx, atomic_energy)
-        data[properties.node_feat] = invariants
-        data[properties.node_embedding] = invariants
-        return data
+        return descriptor_outputs(data, atomic_energy, invariants)
 
     def module_groups(self) -> "OrderedDict[str, List[nn.Module]]":
         return OrderedDict((("embeddings", [self.embeddings]),))
