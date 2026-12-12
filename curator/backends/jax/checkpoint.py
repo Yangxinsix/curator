@@ -9,7 +9,8 @@ import numpy as np
 
 from curator.core.artifacts import to_jsonable
 
-FORMAT = "curator.jax.painn.v1"
+LEGACY_FORMAT = "curator.jax.painn.v1"
+FORMAT = "curator.jax.v2"
 
 
 def resolve(path, name="best"):
@@ -38,13 +39,13 @@ def save(path, metadata, params, ema, state):
 def metadata(path):
     with np.load(path, allow_pickle=False) as archive:
         info = json.loads(str(archive["metadata"]))
-    if info.get("format") != FORMAT or info["calibration"]["version"] != 1:
+    if info.get("format") not in (FORMAT, LEGACY_FORMAT) or info["calibration"]["version"] != 1:
         raise ValueError(f"Unsupported JAX checkpoint format or calibration in {path}")
     return info
 
 
-def restore(path, model, dtype, tx=None):
-    """Evaluation reads only EMA. Resume reconstructs the optimizer from its schema."""
+def restore(path, model, dtype, tx=None, *, raw=False):
+    """Evaluation defaults to EMA. Resume reconstructs the optimizer from its schema."""
     with np.load(path, allow_pickle=False) as archive:
         def array(key, shape, expected_dtype):
             value = archive[key]
@@ -55,10 +56,34 @@ def restore(path, model, dtype, tx=None):
         def parameters(prefix):
             return {name: array(prefix + name, shape, dtype) for name, shape in model.shapes().items()}
 
-        ema = parameters("ema.")
         if tx is None:
-            return ema
+            return parameters("raw." if raw else "ema.")
+        ema = parameters("ema.")
         params = parameters("raw.")
         leaves, tree = jax.tree.flatten(tx.init(params))
         slots = [array(f"opt.{i}", x.shape, x.dtype) for i, x in enumerate(leaves)]
         return params, ema, jax.tree.unflatten(tree, slots)
+
+
+def verify_resume(saved, identity):
+    """Compare data order, model, targets and optimizer before restoring slots."""
+    if saved.get("weights_only") or "progress" not in saved:
+        raise ValueError("A weights-only checkpoint cannot resume training. Use model_path instead.")
+    if saved["format"] == LEGACY_FORMAT:
+        from dataclasses import asdict
+        from .objectives import from_config
+
+        targets, _ = from_config({})
+        saved = {
+            **saved, "format": FORMAT,
+            "weights": dict(zip(("energy", "forces"), saved["weights"])),
+            "targets": [asdict(t) for t in targets],
+            "calibration": {"atomic_energies": None, **saved["calibration"]},
+            "settings": dict(saved["settings"], warmup_steps=0, gamma=None, devices=1,
+                             accumulation=1, optimizer_groups=None, amsgrad=False),
+            "sampler": dict(saved["sampler"], bucket_width=None, bucket_by_pbc=False,
+                            weight=1., distillation=None),
+        }
+    for key, value in to_jsonable(identity).items():
+        if saved.get(key) != value:
+            raise ValueError(f"Cannot resume JAX checkpoint: {key} changed")

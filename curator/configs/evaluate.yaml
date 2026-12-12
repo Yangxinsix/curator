@@ -30,3 +30,5 @@ jax:
   dtype: float32
   buckets: []
   resume: null
+  domain: null
+  properties: []

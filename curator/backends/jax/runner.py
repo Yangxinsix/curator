@@ -1,4 +1,4 @@
-"""Curator entry points. Validate the resolved Hydra config before data or JAX."""
+"""Validate the resolved Hydra configuration before loading JAX or any data."""
 
 import math
 import os
@@ -8,30 +8,130 @@ from pathlib import Path
 from omegaconf import OmegaConf
 
 from curator.core.batching import Bucket
+from . import objectives
+from .datasets import domain_configs
+from .registry import model_name
 
 
 def _require(condition, field, reason):
     if not condition:
-        raise ValueError(f"JAX PaiNN: {field} {reason}")
+        raise ValueError(f"JAX: {field} {reason}")
 
 
 def _path(value, field):
     if isinstance(value, list) and len(value) == 1:
         value = value[0]
-    _require(isinstance(value, (str, Path)) and value, field, "requires a single path")
+    _require(isinstance(value, (str, Path)) and value and ":" not in str(value), field,
+             "requires one JAX run directory or .npz path")
     return str(Path(value).expanduser())
 
 
-def _entries(value):
-    return list(value.values()) if isinstance(value, dict) else value
+def _module(module, field, *supported):
+    _require(isinstance(module, dict) and module.get("_target_", supported[0]) in supported,
+             field, f"supports {', '.join(supported)}")
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _model(cfg):
+    model, data = cfg["model"], cfg["data"]
+    rep = model.setdefault("representation", {})
+    name = model_name(model)
+    _module(model, "model", "curator.model.NeuralNetworkPotential")
+    for key, allowed in [
+        ("input_modules", ("PairwiseDistance",)),
+        ("output_modules", ("GradientOutput", "GlobalRescaleShift", "EnergyHessianOutput", "ChargeEquilibration")),
+    ]:
+        modules = model.get(key, [])
+        for module in modules.values() if isinstance(modules, dict) else modules:
+            _module(module, "model." + key, *["curator.layer." + k for k in allowed])
+            _require(not module.get("scale_trainable") and not module.get("shift_trainable"),
+                     "model." + key, "requires fixed calibration")
+    for key, spec in [("model", model), ("model.representation", rep), ("data", data)]:
+        _require(spec.get("heads", ["energy"]) == ["energy"], key + ".heads",
+                 "requires an energy head. Use data.datapath mappings for domains")
+    if rep.get("cutoff") is None:
+        rep["cutoff"] = data.get("cutoff", 5.)
+    cutoff = rep["cutoff"]
+    _require(math.isfinite(cutoff) and 0 < cutoff <= data.setdefault("cutoff", cutoff),
+             "data.cutoff", "must cover the positive model cutoff")
+    if name in ("painn", "qeq"):
+        if name == "painn":
+            _require(not rep.get("readout"), "model.representation.readout", "requires the default readout")
+        for key in ("num_features", "num_interactions", "num_basis"):
+            _require(_positive(rep.get(key, 1)), "model.representation." + key, "must be a positive integer")
+        for key, default in [("cutoff_fn", "CosineCutoff"), ("radial_basis", "SineBasis")]:
+            basis = rep.get(key) or {}
+            _module(basis, "model.representation." + key, "curator.layer." + default)
+            _require(basis.get("cutoff", cutoff) == cutoff, "model.representation." + key,
+                     "must share the representation cutoff")
+        basis = rep.get("radial_basis") or {}
+        _require(basis.get("num_basis", rep.get("num_basis", 20)) == rep.get("num_basis", 20),
+                 "model.representation.radial_basis.num_basis", "must match num_basis")
+    mode, wrapper = cfg.get("finetune", "full"), cfg.get("wrapper") or {}
+    _require(mode in ("full", "head_only", "lora"), "finetune", "must be full, head_only or lora")
+    _require(not wrapper.get("backend"), "wrapper.backend", "selects Torch layer implementations")
+    _require(wrapper.get("adapter") in (None, "none") or
+             (mode == "lora" and wrapper.get("adapter") == "lora"),
+             "wrapper.adapter", "requires finetune=lora and the lora adapter")
+    return name
+
+
+def _task(cfg, name):
+    task = cfg["task"]
+    _require(task.get("scheduler_monitor", "val_total_loss") == "val_total_loss",
+             "task.scheduler_monitor", "must be val_total_loss")
+    optimizer = task.get("optimizer") or {}
+    _module(optimizer, "task.optimizer", "torch.optim.AdamW")
+    groups = task.get("optimizer_groups") or {}
+    lr = optimizer.get("lr", 5e-4)
+    rates = [lr, *((group or {}).get("lr", lr) for k, group in groups.items() if k != "_delete_")]
+    _require(max(rates) > 0 and all(math.isfinite(v) and v >= 0 for v in rates)
+             and optimizer.get("weight_decay", 0) >= 0, "task.optimizer", "requires an active learning rate")
+    betas = optimizer.get("betas", (0.9, 0.999))
+    _require(len(betas) == 2 and all(0 <= x < 1 for x in betas),
+             "task.optimizer.betas", "requires two decay rates in [0, 1)")
+    scheduler = task.get("scheduler") or {}
+    _module(scheduler, "task.scheduler", "torch.optim.lr_scheduler.ReduceLROnPlateau",
+            "torch.optim.lr_scheduler.ExponentialLR")
+    _require(0 < scheduler.get("factor", 0.5) < 1 and scheduler.get("mode", "min") == "min"
+             and scheduler.get("gamma", 1.) > 0, "task.scheduler", "requires min mode and valid decay rates")
+    _require(task.get("warmup_steps", 0) >= 0, "task.warmup_steps", "must be nonnegative")
+    targets, weights = objectives.from_config(cfg)
+    if any(t.prediction in ("residual_forces", "atomic_charge") for t in targets):
+        _require(name == "qeq", "task.outputs", "requires model=qeq for charges and residual forces")
+    if task.get("distill") or any(t.label.startswith("teacher_") for t in targets):
+        from . import distill
+        distill.validate(cfg)
+    _require(not cfg.get("distill"), "distill", "must be configured under task.distill")
+    _require(any(weights[t.name] for t in targets if not t.only_train),
+             "task.outputs", "requires a validation objective")
+
+
+def _trainer(trainer, options):
+    for key in ("num_nodes", "check_val_every_n_epoch", "val_check_interval",
+                "limit_train_batches", "limit_val_batches"):
+        _require(trainer.get(key, 1) == 1, "trainer." + key, "requires 1 (local devices and full epochs)")
+    for key in ("devices", "accumulate_grad_batches", "max_epochs"):
+        _require(_positive(trainer.get(key, 1)), "trainer." + key, "requires a positive integer")
+    steps = trainer.get("max_steps", -1)
+    _require(steps == -1 or _positive(steps), "trainer.max_steps", "requires -1 or a positive integer")
+    _require(trainer.get("gradient_clip_algorithm", "norm") == "norm",
+             "trainer.gradient_clip_algorithm", "must be norm")
+    _require(trainer.get("strategy") in (None, "auto"), "trainer.strategy",
+             "must be auto. Set trainer.devices for local data parallelism")
+    _require(trainer.get("precision", 32) in (32, "32", "32-true") or (
+                 trainer.get("precision") in (64, "64", "64-true") and options["dtype"] == "float64"),
+             "trainer.precision", "use jax.dtype to select float32 or float64")
+    for key in ("fast_dev_run", "overfit_batches"):
+        _require(not trainer.get(key), "trainer." + key, "use trainer.max_steps for small runs")
 
 
 def validate_config(config, *, evaluate=False):
     """Return a resolved copy. Both command-line and Python users take this path."""
-    if OmegaConf.is_config(config):
-        cfg = OmegaConf.to_container(config, resolve=True)
-    else:
-        cfg = deepcopy(config)
+    cfg = OmegaConf.to_container(config, resolve=True) if OmegaConf.is_config(config) else deepcopy(config)
     options = cfg.setdefault("jax", {})
     _require(options.setdefault("dtype", "float32") in ("float32", "float64"),
              "jax.dtype", "must be float32 or float64")
@@ -41,131 +141,44 @@ def validate_config(config, *, evaluate=False):
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid jax.buckets entry {spec}: {exc}") from exc
     _require(not cfg.get("deploy_model"), "deploy_model", "must be false (no TorchScript export)")
-    _require(not cfg.get("compile"), "compile", "is Torch-specific. JAX steps use jax.jit")
+    _require(not cfg.get("compile"), "compile", "is Torch-specific. JAX uses jax.jit")
     _require(cfg.get("device") in (None, "cpu", "cuda", "gpu"), "device", "must be cpu or gpu")
     if evaluate:
         cfg["model_path"] = _path(cfg.get("model_path"), "model_path")
-        cfg["datapath"] = _path(cfg.get("datapath"), "datapath")
+        _require(cfg.get("datapath"), "datapath", "requires at least one dataset")
         _require(not cfg.get("deploy"), "deploy", "cannot load a Torch deployment")
         evaluator = cfg.setdefault("evaluator", {})
-        _require(evaluator.get("batch_size", 8) > 0, "evaluator.batch_size", "must be positive")
+        _require(_positive(evaluator.get("batch_size", 8)), "evaluator.batch_size", "must be positive")
         _require(not evaluator.get("benchmark"), "evaluator.benchmark", "is Torch-specific")
         return cfg
 
-    data = cfg.setdefault("data", {})
-    model = cfg.setdefault("model", {})
-    rep = model.setdefault("representation", {})
-    task = cfg.setdefault("task", {})
-    trainer = cfg.setdefault("trainer", {})
-    for module, name, expected in [
-        (model, "model", "curator.model.NeuralNetworkPotential"),
-        (rep, "model.representation", "curator.model.Painn"),
-        (rep.get("cutoff_fn"), "model.representation.cutoff_fn", "curator.layer.CosineCutoff"),
-        (rep.get("radial_basis"), "model.representation.radial_basis", "curator.layer.SineBasis"),
-        (data, "data", "curator.data.AtomsDataModule"),
-        (task.get("optimizer"), "task.optimizer", "torch.optim.AdamW"),
-        (task.get("scheduler"), "task.scheduler", "torch.optim.lr_scheduler.ReduceLROnPlateau"),
-    ]:
-        if module is not None:
-            _require(isinstance(module, dict) and module.get("_target_", expected) == expected,
-                     name, f"only supports {expected}")
-    for name, module in [("data", data), ("model", model), ("model.representation", rep)]:
-        _require(module.get("heads", ["energy"]) == ["energy"], name + ".heads",
-                 "requires a single energy head")
-    for key, allowed in (
-        ("input_modules", ["curator.layer.PairwiseDistance"]),
-        ("output_modules", ["curator.layer.GradientOutput", "curator.layer.GlobalRescaleShift"]),
-    ):
-        if key not in model:
-            continue
-        modules = _entries(model[key])
-        _require([m.get("_target_") for m in modules] == allowed,
-                 "model." + key, "only supports the standard PaiNN modules")
-        for module in modules:
-            _require(set(module.get("model_outputs") or []) <= {"energy", "forces"},
-                     "model." + key, "only supports energy and forces")
-            _require(not module.get("scale_trainable") and not module.get("shift_trainable"),
-                     "model." + key, "requires fixed energy calibration")
-    _require(not rep.get("readout"), "model.representation.readout", "requires the default readout")
-    for key in ("num_features", "num_interactions", "num_basis"):
-        n = rep.get(key, 1)
-        _require(type(n) is int and n > 0, "model.representation." + key, "must be a positive integer")
-    cutoff = rep.setdefault("cutoff", data.get("cutoff", 5.0))
-    _require(0 < cutoff <= data.setdefault("cutoff", cutoff),
-             "data.cutoff", "must cover the positive model cutoff")
-    for key in ("cutoff_fn", "radial_basis"):
-        basis = rep.get(key) or {}
-        _require(basis.get("cutoff", cutoff) == cutoff, "model.representation." + key,
-                 "must share the representation cutoff")
-    basis = rep.get("radial_basis") or {}
-    _require(basis.get("num_basis", rep.get("num_basis", 20)) == rep.get("num_basis", 20),
-             "model.representation.radial_basis.num_basis", "must match num_basis")
-    _require(cfg.get("finetune", "full") == "full", "finetune", "must be full")
-    _require(not any((cfg.get("wrapper") or {}).values()), "wrapper", "adapters are unsupported")
-    for group, name, keys in [
-        (task, "task", ["distill", "optimizer_groups", "warmup_steps"]),
-        (data, "data", ["transforms", "rescale_shift_heads", "atomic_energies",
-                        "train_path", "val_path", "test_path", "domain_weights",
-                        "micro_padding", "bucket_width", "bucket_by_pbc", "cache_topology"]),
-        (cfg, "config", ["distill"]),
-    ]:
-        for key in keys:
-            _require(not group.get(key), f"{name}.{key}", "is unsupported")
-    _require(data.get("atomwise_normalization", True), "data.atomwise_normalization", "must be true")
-    _require(task.get("energy_per_atom_loss", True), "task.energy_per_atom_loss", "must be true")
-    _require(task.get("scheduler_monitor", "val_total_loss") == "val_total_loss",
-             "task.scheduler_monitor", "must be val_total_loss")
-    optimizer = task.get("optimizer") or {}
-    _require(optimizer.get("lr", 5e-4) > 0 and optimizer.get("weight_decay", 0) >= 0,
-             "task.optimizer", "requires positive lr and nonnegative weight_decay")
-    _require(len(optimizer.get("betas", (0.9, 0.999))) == 2 and
-             all(0 <= x < 1 for x in optimizer.get("betas", (0.9, 0.999))),
-             "task.optimizer.betas", "requires two decay rates in [0, 1)")
-    scheduler = task.get("scheduler") or {}
-    _require(0 < scheduler.get("factor", 0.5) < 1 and scheduler.get("mode", "min") == "min",
-             "task.scheduler", "requires min mode and a factor between zero and one")
-    outputs = _entries(task.get("outputs", []))
-    if outputs:
-        _require(sorted(o["name"] for o in outputs) == ["energy", "forces"],
-                 "task.outputs", "must be energy and forces")
-        for out in outputs:
-            _require(out.get("loss_fn", {}).get("_target_", "torch.nn.MSELoss") == "torch.nn.MSELoss",
-                     "task.outputs.loss_fn", "must be MSELoss")
-            _require(out.get("per_atom_loss", out["name"] == "energy") == (out["name"] == "energy"),
-                     "task.outputs.per_atom_loss", "must apply to energy only")
-    weights = {"energy": 1., "forces": 100., **task.get("loss_weights", {})}
-    for out in outputs:
-        if "loss_weight" in out:
-            weights[out["name"]] = out["loss_weight"]
-    _require(set(weights) == {"energy", "forces"} and any(weights.values())
-             and all(math.isfinite(w) and w >= 0 for w in weights.values()),
-             "task.loss_weights", "requires nonnegative energy/forces weights and one positive weight")
-    task["loss_weights"] = weights
-    for key in ("devices", "num_nodes", "accumulate_grad_batches", "check_val_every_n_epoch",
-                "val_check_interval", "limit_train_batches", "limit_val_batches"):
-        _require(trainer.get(key, 1) == 1, "trainer." + key, "requires 1 (single device, full epochs)")
-    _require(trainer.get("gradient_clip_algorithm", "norm") == "norm",
-             "trainer.gradient_clip_algorithm", "must be norm")
-    _require(not trainer.get("strategy") or trainer.get("strategy") == "auto",
-             "trainer.strategy", "does not support distributed execution")
-    _require(trainer.get("precision", 32) in (32, "32", "32-true") or (
-                 trainer.get("precision") in (64, "64", "64-true") and options["dtype"] == "float64"),
-             "trainer.precision", "use jax.dtype to select float32 or float64")
-    _require(trainer.get("max_epochs", 1) > 0, "trainer.max_epochs", "must be positive")
+    for key in ("data", "model", "task", "trainer"):
+        cfg.setdefault(key, {})
+    _task(cfg, _model(cfg))
+    _trainer(cfg["trainer"], options)
     if cfg.get("model_path"):
-        resume = cfg["model_path"]
-        _require(isinstance(resume, dict) and resume.get("mode") == "resume"
-                 and not resume.get("transform") and not options.get("resume"),
-                 "model_path", "requires {mode: resume, path: ...} or use jax.resume")
-        options["resume"] = _path(resume.get("path"), "model_path.path")
-        cfg["model_path"] = None
+        source = cfg["model_path"]
+        if not isinstance(source, dict):
+            source = {"mode": "weights", "path": source}
+        mode = source.get("mode", "weights")
+        _require(mode in ("resume", "model", "weights") and not source.get("transform")
+                 and not options.get("resume"), "model_path",
+                 "requires a single JAX source without Torch transforms or jax.resume")
+        path = _path(source.get("path"), "model_path.path")
+        cfg["model_path"] = None if mode == "resume" else {"mode": mode, "path": path}
+        if mode == "resume":
+            options["resume"] = path
+    data = cfg["data"]
+    _module(data, "data", "curator.data.AtomsDataModule", "curator.data.datamodule.DataModuleFactory")
     for key in ("max_atoms_per_batch", "max_edges_per_batch", "max_neighbors"):
         value = data.get(key)
-        _require(value is None or (type(value) is int and
-                 (value > 0 or (key == "max_edges_per_batch" and value == 0))),
+        _require(value is None or _positive(value) or (key == "max_edges_per_batch" and value == 0),
                  "data." + key, "requires a valid integer budget")
-    data["datapath"] = _path(data.get("datapath"), "data.datapath")
-    _require(data.get("batch_size", 8) > 0, "data.batch_size", "must be positive")
+    for domain in domain_configs(data).values():
+        for key in ("transforms", "rescale_shift_heads", "micro_padding"):
+            _require(not domain.get(key), "data." + key, "is unsupported. JAX pads with jax.buckets")
+        _require(domain.get("atomwise_normalization", True), "data.atomwise_normalization", "must be true")
+        _require(_positive(domain.get("batch_size", 8)), "data.batch_size", "must be positive")
     return cfg
 
 
@@ -177,11 +190,14 @@ def _run(config, evaluate):
         import jax
         from . import engine
     except ModuleNotFoundError as exc:
-        if exc.name not in ("jax", "jaxlib", "optax"):
+        if exc.name not in ("jax", "jaxlib", "optax", "e3nn_jax"):
             raise
         raise ImportError("Install curator-torch[jax] for training_backend=jax") from exc
-    with jax.default_device(jax.devices(device)[0]):
-        return engine.evaluate(cfg) if evaluate else engine.train(cfg)
+    count = cfg.get("trainer", {}).get("devices", 1)
+    devices = jax.local_devices(backend=device)
+    _require(len(devices) >= count, "trainer.devices", f"requested {count}, found {len(devices)} local {device}")
+    with jax.default_device(devices[0]):
+        return engine.evaluate(cfg) if evaluate else engine.train(cfg, devices=devices[:count])
 
 
 def train(config):

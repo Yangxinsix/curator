@@ -1,0 +1,102 @@
+"""Host-side domain sampling, optional teacher labels and calibration."""
+
+from dataclasses import asdict, dataclass
+
+from . import data, distill
+from .datasets import training_domains
+from .step import Calibration
+
+
+def by_domain(mapping):
+    """Keep the original single-domain manifest layout."""
+    return next(iter(mapping.values())) if len(mapping) == 1 else mapping
+
+
+def calibration(domains):
+    tables = [d.calibration for d in domains.values()]
+    if len(tables) == 1:
+        return Calibration(**tables[0])
+    refs = None
+    if any(t.get("atomic_energies") is not None for t in tables):
+        refs = [t.get("atomic_energies") or [0.] * 119 for t in tables]
+    return Calibration(shift=[t["shift"] for t in tables], scale=[t["scale"] for t in tables],
+                       atomic_energies=refs)
+
+
+def collate(frames, buckets, dtype, targets, probes=None):
+    keys = {t.label for t in targets if not t.is_penalty}
+    return data.collate(frames, buckets, dtype, target_keys=keys, num_probes=probes)
+
+
+@dataclass
+class Stream:
+    domain: object
+    buckets: list
+    dtype: str
+    size: int
+    seed: int | None
+    budgets: dict
+    teacher: object
+    num_probes: int | None
+
+    def identity(self):
+        cfg = self.domain.config
+        return dict(shuffle_seed=self.seed, batch_size=self.size,
+                    buckets=[asdict(b) for b in self.buckets], **self.budgets,
+                    bucket_width=cfg.get("bucket_width"), bucket_by_pbc=cfg.get("bucket_by_pbc", False),
+                    weight=self.domain.weight, distillation=self.teacher.identity if self.teacher else None)
+
+    def plan(self, epoch):
+        cfg = self.domain.config
+        return data.plan(self.domain.train, self.size, self.buckets, seed=self.seed,
+                         epoch=epoch, bucket_width=cfg.get("bucket_width"),
+                         bucket_by_pbc=cfg.get("bucket_by_pbc", False), **self.budgets)
+
+    def batch(self, indices, targets, step, training=True):
+        frames = self.domain.train if training else self.domain.validation
+        if self.teacher and self.teacher.teacher is not None:
+            targets = [t for t in targets if not t.label.startswith("teacher_")]
+        batch = collate([frames[i] for i in indices], self.buckets, self.dtype, targets, self.num_probes)
+        if self.teacher:
+            batch = self.teacher.apply(batch, step=step, training=training)
+        return batch
+
+    def validation(self, targets, step):
+        for ids in data.plan(self.domain.validation, self.size, self.buckets, **self.budgets):
+            yield self.batch(ids, targets, step, training=False)
+
+
+def prepare(cfg, seed):
+    domains = training_domains(cfg["data"], seed=seed)
+    if not any(d.weight for d in domains.values()):
+        raise ValueError("At least one data domain needs a positive weight")
+    streams = {}
+    for name, domain in domains.items():
+        config = domain.config
+        size = config.get("batch_size", 8)
+        budgets = {k: config.get(k) for k in ("max_atoms_per_batch", "max_edges_per_batch")}
+        frames = domain.train + domain.validation
+        buckets = data.capacities(frames, size, cfg["jax"]["buckets"], **budgets)
+        teacher = distill.prepare(
+            {**cfg, "data": config}, {"train": domain.train, "validation": domain.validation},
+            domain=name if len(domains) > 1 else None,
+        )
+        probes = (cfg["task"].get("projected_hessian") or {}).get("num_probes")
+        shuffle = seed if config.get("shuffle", True) else None
+        streams[name] = Stream(domain, buckets, cfg["jax"]["dtype"], size, shuffle, budgets, teacher, probes)
+    return domains, streams
+
+
+def epoch_windows(streams, progress, width, targets):
+    """Cycle shorter domains, with one batch from each per position in the window."""
+    plans = {name: stream.plan(progress["epoch"]) for name, stream in streams.items()}
+    if any(not plan for plan in plans.values()):
+        raise ValueError("Every training domain needs at least one batch")
+    end = max(map(len, plans.values()))
+    for start in range(progress["batch"], end, width):
+        stop = min(start + width, end)
+        batches = [
+            streams[name].batch(plan[i % len(plan)], targets, progress["step"])
+            for i in range(start, stop) for name, plan in plans.items()
+        ]
+        yield stop, stop == end, batches

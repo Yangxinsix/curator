@@ -13,8 +13,8 @@ from curator.backends.jax import runner
 
 @pytest.mark.parametrize("options, field", [
     ({"deploy_model": True}, "deploy_model"),
-    ({"model": {"representation": {"_target_": "curator.model.MACE"}}}, "model.representation"),
-    ({"trainer": {"devices": 2}}, "trainer.devices"),
+    ({"model": {"representation": {"_target_": "curator.model.Unknown"}}}, "model.representation"),
+    ({"trainer": {"devices": 0}}, "trainer.devices"),
     ({"wrapper": {"adapter": "lora"}}, "wrapper"),
     ({"task": {"distill": {"teacher": "other"}}}, "task.distill"),
     ({"data": {"heads": ["energy", "other"]}}, "data.heads"),
