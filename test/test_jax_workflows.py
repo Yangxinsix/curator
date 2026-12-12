@@ -68,6 +68,17 @@ def test_all_output_presets_compose(trajectory, tmp_path):
             assert "virial" in names
 
 
+@pytest.mark.parametrize("preset", ["energy_force_stress", "energy_force_projected_hessian_distill"])
+def test_qeq_accepts_derivative_output_overrides(trajectory, tmp_path, preset):
+    cfg = config(trajectory, tmp_path, "model=qeq", "task/outputs=" + preset)
+    outputs = runner.validate_config(cfg)["model"]["output_modules"]
+    assert any(m["_target_"] == "curator.layer.ChargeEquilibration" for m in outputs)
+    if "hessian" in preset:
+        assert any(m["_target_"] == "curator.layer.EnergyHessianOutput" for m in outputs)
+    else:
+        assert "stress" in outputs[0]["model_outputs"]
+
+
 def test_domain_readouts_and_evaluation(trajectory, tmp_path):
     pytest.importorskip("jax")
     pytest.importorskip("optax")
