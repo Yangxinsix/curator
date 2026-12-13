@@ -55,12 +55,19 @@ def _selection_sizes(matrix: KernelMatrix, batch_size: int, n_train: int) -> tup
     n_pool = n_total - n_train
     return n_pool, min(batch_size, n_pool)
 
-def max_dist_greedy(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> torch.Tensor:
+def max_dist_greedy(
+    matrix: KernelMatrix,
+    batch_size: int,
+    n_train: int = 0,
+    *,
+    scores: Optional[list[float]] = None,
+) -> torch.Tensor:
     """Greedily select points that maximise the distance to the current set.
 
     When ``n_train`` is provided, the last ``n_train`` columns are considered
     already-selected (training) points and are used to initialise the distance
-    landscape before picking new pool elements.
+    landscape before picking new pool elements. If supplied, ``scores`` receives
+    each selected squared distance (the diagonal for the first unseeded pick).
     """
 
     n_pool, batch_size = _selection_sizes(matrix, batch_size, n_train)
@@ -81,6 +88,8 @@ def max_dist_greedy(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> 
         start_idx = torch.argmax(diag)
 
     selected = [start_idx]
+    if scores is not None:
+        scores.append(float(min_sq_dists[start_idx] if n_train else diag[start_idx]))
     selected_mask = torch.zeros(n_pool, dtype=torch.bool, device=device)
     selected_mask[start_idx] = True
 
@@ -92,6 +101,8 @@ def max_dist_greedy(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> 
         if selected_mask[next_idx]:
             break
         selected.append(next_idx)
+        if scores is not None:
+            scores.append(float(min_sq_dists[next_idx]))
         selected_mask[next_idx] = True
 
     return torch.tensor(selected, device=device, dtype=torch.long)
@@ -101,6 +112,9 @@ def max_det_greedy(
     batch_size: int,
     n_train: int = 0,
     regularization: float = 1e-6,
+    *,
+    absolute_ridge: Optional[float] = None,
+    scores: Optional[list[float]] = None,
 ) -> torch.Tensor:
     """Greedily maximise a regularised kernel determinant at a fixed budget.
 
@@ -108,7 +122,10 @@ def max_det_greedy(
     ``logdet(I + K[S,S] / lambda)`` at a fixed cardinality, where
     ``lambda = regularization * mean(diag(K)[:n_pool])``. A zero pool diagonal
     uses scale 1. The default relative ridge is a numerical-stability rule,
-    not a tuned or empirically optimal selection hyperparameter.
+    not a tuned or empirically optimal selection hyperparameter. Supplying
+    ``absolute_ridge`` overrides ``regularization`` with lambda in kernel units.
+    If supplied, ``scores`` receives the marginal gains in logdet(I + K / lambda)
+    (logdet(K) for an unregularised objective).
 
     The final ``n_train`` columns, when present, are conditioned on first using
     the same regularised kernel. Only pool indices are returned. This maximises
@@ -121,12 +138,13 @@ def max_det_greedy(
     matrix; float64 accumulation cannot repair inaccurate input kernel values.
     """
     n_pool, batch_size = _selection_sizes(matrix, batch_size, n_train)
+    name = "regularization" if absolute_ridge is None else "absolute_ridge"
     try:
-        regularization = float(regularization)
+        regularization = float(regularization if absolute_ridge is None else absolute_ridge)
     except (TypeError, ValueError) as exc:
-        raise ValueError("regularization must be a finite nonnegative number.") from exc
+        raise ValueError(f"{name} must be a finite nonnegative number.") from exc
     if not math.isfinite(regularization) or regularization < 0:
-        raise ValueError("regularization must be a finite nonnegative number.")
+        raise ValueError(f"{name} must be a finite nonnegative number.")
 
     diag = matrix.get_diag().detach().to(dtype=torch.float64)
     n_total = matrix.get_number_of_columns()
@@ -141,6 +159,10 @@ def max_det_greedy(
     else:
         # Taking a raw sum/mean can overflow even if every Kii is finite.
         scale = pool_max * (diag[:n_pool] / pool_max).mean()
+    if absolute_ridge is not None and regularization > 0:
+        regularization = float(scale.new_tensor(regularization) / scale)
+        if not math.isfinite(regularization) or regularization <= 0:
+            raise ValueError("absolute_ridge cannot be represented at this kernel scale.")
     residuals = diag / scale + regularization
     if not torch.isfinite(residuals).all():
         raise ValueError("Kernel scaling overflowed; rescale the kernel before MaxDet.")
@@ -172,6 +194,9 @@ def max_det_greedy(
         used[index] = True
         if step >= n_train:
             selected.append(index)
+            if scores is not None:
+                adjustment = -math.log(regularization) if regularization else math.log(float(scale))
+                scores.append(math.log(float(pivot)) + adjustment)
         if len(selected) == batch_size:
             break
 
@@ -224,7 +249,13 @@ def max_det_greedy_local(matrix: KernelMatrix, batch_size: int, num_atoms: torch
  
     return torch.stack(selected_idx)
 
-def lcmd_greedy(matrix: KernelMatrix, batch_size: int, n_train: int) -> torch.Tensor:
+def lcmd_greedy(
+    matrix: KernelMatrix,
+    batch_size: int,
+    n_train: int,
+    *,
+    scores: Optional[list[float]] = None,
+) -> torch.Tensor:
     """
     Selects batch elements by greedily picking those with the maximum distance in the largest cluster,
     including training points. Assumes that the last ``n_train`` columns of ``matrix`` correspond to training points.
@@ -232,6 +263,8 @@ def lcmd_greedy(matrix: KernelMatrix, batch_size: int, n_train: int) -> torch.Te
     :param matrix: Kernel matrix.
     :param batch_size: Size of the AL batch.
     :param n_train: Number of training structures.
+    :param scores: Optional list for selected squared distances (the diagonal
+        for the first unseeded pick).
     :return: Indices of the selected structures.
     """
     # assumes that the matrix contains pool samples, optionally followed by train samples
@@ -245,6 +278,8 @@ def lcmd_greedy(matrix: KernelMatrix, batch_size: int, n_train: int) -> torch.Te
     selected_mask = torch.zeros(n_pool, dtype=torch.bool, device=sq_dists.device)
     if n_train == 0:
         selected_mask[batch_idxs[0]] = True
+        if scores is not None:
+            scores.append(float(sq_dists[batch_idxs[0]]))
     closest_idxs = torch.zeros((n_pool,), dtype=int, device=sq_dists.device)
     min_sq_dists = matrix.get_sq_dists(batch_idxs[-1])[:n_pool]
     min_sq_dists[selected_mask] = 0
@@ -255,12 +290,14 @@ def lcmd_greedy(matrix: KernelMatrix, batch_size: int, n_train: int) -> torch.Te
         else:
             bincount = torch.bincount(closest_idxs, weights=min_sq_dists, minlength=i)
             max_bincount = torch.max(bincount)
-            scores = torch.where(
+            priorities = torch.where(
                 torch.gather(bincount, 0, closest_idxs) == max_bincount, 
                 min_sq_dists, 
                 torch.zeros_like(min_sq_dists)-float("Inf"))
-            new_idx = torch.argmax(scores.masked_fill(selected_mask, float("-Inf")))
+            new_idx = torch.argmax(priorities.masked_fill(selected_mask, float("-Inf")))
             batch_idxs.append(new_idx)
+            if scores is not None:
+                scores.append(float(min_sq_dists[new_idx]))
             selected_mask[new_idx] = True
         sq_dists = matrix.get_sq_dists(batch_idxs[-1])[:n_pool]
         new_min = sq_dists < min_sq_dists
