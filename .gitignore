@@ -17,6 +17,7 @@ test/*
 !test/test_op_kernel.py
 !test/test_op_maxdet.py
 !test/test_kme_direct.py
+!test/test_kme_mean.py
 !test/test_kme_selection.py
 !test/test_greedy_selection.py
 !test/test_selection_normalization.py
