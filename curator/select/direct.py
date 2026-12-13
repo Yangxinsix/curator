@@ -18,7 +18,7 @@ class DirectSelector:
 
     def __init__(self, matrix, n_train=0, *, n_clusters=None, k=1, threshold=0.5,
                  weighting_pcs=True, selection_criteria="center", random_state=None,
-                 max_threshold_adjustments=20):
+                 max_threshold_adjustments=20, stable_center_ties=False):
         if not hasattr(matrix, "mat"):
             raise ValueError("DIRECT requires a FeatureKernelMatrix with stored features.")
         from sklearn.decomposition import PCA
@@ -36,6 +36,7 @@ class DirectSelector:
         self.threshold = float(threshold)
         self.selection_criteria = selection_criteria
         self.random_state = random_state
+        self.stable_center_ties = stable_center_ties
         self.max_threshold_adjustments = max(operator.index(max_threshold_adjustments), 1)
         self.device = matrix.mat.device
         self.pca_features = None
@@ -69,17 +70,23 @@ class DirectSelector:
         target = int(self.n_clusters) if self.n_clusters is not None else math.ceil(batch_size / self.k)
         target = max(1, min(target, self.n_pool))
         threshold = self.threshold
+        # AgglomerativeClustering needs two subclusters even for one label.
+        cluster_count = None if target == 1 else target
         for _ in range(self.max_threshold_adjustments):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", ConvergenceWarning)
-                model = Birch(n_clusters=target, threshold=threshold).fit(self.pca_features)
+                model = Birch(n_clusters=cluster_count, threshold=threshold).fit(self.pca_features)
             n_subclusters = len(set(model.subcluster_labels_))
             if n_subclusters >= target:
                 break
             threshold *= max(n_subclusters, 1) / target
-        labels = model.predict(self.pca_features)
-        centers = {int(label): center for label, center in
-                   zip(model.subcluster_labels_, model.subcluster_centers_)}
+        if target == 1:
+            labels = np.zeros(self.n_pool, dtype=int)
+            centers = {0: model.subcluster_centers_[-1]}
+        else:
+            labels = model.predict(self.pca_features)
+            centers = {int(label): center for label, center in
+                       zip(model.subcluster_labels_, model.subcluster_centers_)}
         rng = np.random.default_rng(self.random_state)
         selected = []
         for label in sorted(np.unique(labels)):
@@ -87,9 +94,17 @@ class DirectSelector:
             if self.selection_criteria == "random":
                 chosen = rng.choice(members, size=min(self.k, len(members)), replace=False)
             else:
-                center = centers.get(int(label), self.pca_features[members].mean(axis=0))
-                distance = np.linalg.norm(self.pca_features[members] - center, axis=1)
-                ranked = members[np.argsort(distance)]
+                points = self.pca_features[members]
+                midpoint = points.mean(axis=0)
+                center = centers.get(int(label), midpoint)
+                distance = np.linalg.norm(points - center, axis=1)
+                if self.stable_center_ties:
+                    # Midpoint distances may round in opposite directions.
+                    if len(points) == 2 and np.array_equal(center, midpoint):
+                        distance[:] = distance[0]
+                    ranked = members[np.argsort(distance, kind="stable")]
+                else:
+                    ranked = members[np.argsort(distance)]
                 if self.k >= len(members):
                     chosen = ranked
                 else:

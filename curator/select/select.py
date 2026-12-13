@@ -166,8 +166,14 @@ def direct_birch(
     selection_criteria: str = "center",
     random_state: Optional[int] = None,
     max_threshold_adjustments: int = 20,
+    *,
+    stable_center_ties: bool = False,
 ) -> torch.Tensor:
-    """DIRECT-style whole-subset selection; use DirectSelector to reuse PCA."""
+    """DIRECT-style whole-subset selection. Use DirectSelector to reuse PCA.
+
+    Set stable_center_ties to prefer earlier pool indices for equal distances
+    to the cluster center, including exact two-point midpoints.
+    """
     from .direct import DirectSelector
 
     if not hasattr(matrix, "mat"):
@@ -186,7 +192,7 @@ def direct_birch(
         matrix, n_train=n_train, n_clusters=n_clusters, k=k,
         threshold=threshold, weighting_pcs=weighting_pcs,
         selection_criteria=selection_criteria, random_state=random_state,
-        max_threshold_adjustments=max_threshold_adjustments,
+        max_threshold_adjustments=max_threshold_adjustments, stable_center_ties=stable_center_ties,
     ).select(batch_size)
 
 
