@@ -21,6 +21,7 @@ from curator.layer._feature import (
     DistanceMetrics,
     feature_spec_from_object,
 )
+from .kme import select_kme
 from .active_learning import GeneralActiveLearning
 from .filter import (
     Filter,

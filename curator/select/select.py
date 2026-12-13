@@ -319,8 +319,14 @@ def direct_birch(
     selection_criteria: str = "center",
     random_state: Optional[int] = None,
     max_threshold_adjustments: int = 20,
+    *,
+    stable_center_ties: bool = False,
 ) -> torch.Tensor:
-    """DIRECT-style PCA + BIRCH stratified sampling over stored features."""
+    """DIRECT-style PCA + BIRCH stratified sampling over stored features.
+
+    With stable_center_ties, prefer the first pool index for equal distances,
+    including two members whose centroid is exactly their midpoint.
+    """
     if not hasattr(matrix, "mat"):
         raise ValueError("direct_birch requires a FeatureKernelMatrix with stored features.")
     if batch_size <= 0:
@@ -361,11 +367,14 @@ def direct_birch(
         pca_features = pca_features * pca.explained_variance_ratio_[:n_pcs]
 
     current_threshold = float(threshold)
+    # AgglomerativeClustering requires at least two subclusters even when
+    # asking for a single cluster. In that case every label is known.
+    cluster_count = None if target_clusters == 1 else target_clusters
     model = None
     for _ in range(max(int(max_threshold_adjustments), 1)):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ConvergenceWarning)
-            model = Birch(n_clusters=target_clusters, threshold=current_threshold).fit(pca_features)
+            model = Birch(n_clusters=cluster_count, threshold=current_threshold).fit(pca_features)
         n_subclusters = len(set(model.subcluster_labels_))
         if n_subclusters >= target_clusters:
             break
@@ -373,11 +382,16 @@ def direct_birch(
     if model is None:
         raise RuntimeError("BIRCH clustering failed to initialize.")
 
-    labels = model.predict(pca_features)
-    label_centers = {
-        int(label): center
-        for label, center in zip(model.subcluster_labels_, model.subcluster_centers_)
-    }
+    if target_clusters == 1:
+        labels = np.zeros(n_pool, dtype=int)
+        # Match the final subcluster used by the existing label lookup.
+        label_centers = {0: model.subcluster_centers_[-1]}
+    else:
+        labels = model.predict(pca_features)
+        label_centers = {
+            int(label): center
+            for label, center in zip(model.subcluster_labels_, model.subcluster_centers_)
+        }
     rng = np.random.default_rng(random_state)
     selected: list[int] = []
     for label in sorted(np.unique(labels)):
@@ -387,16 +401,22 @@ def direct_birch(
         if selection_criteria == "random":
             size = min(k, cluster_indices.size)
             chosen = rng.choice(cluster_indices, size=size, replace=False)
-        elif k >= cluster_indices.size:
-            center = label_centers.get(int(label), pca_features[cluster_indices].mean(axis=0))
-            distances = np.linalg.norm(pca_features[cluster_indices] - center, axis=1)
-            chosen = cluster_indices[np.argsort(distances)]
         else:
-            center = label_centers.get(int(label), pca_features[cluster_indices].mean(axis=0))
-            distances = np.linalg.norm(pca_features[cluster_indices] - center, axis=1)
-            ranked = cluster_indices[np.argsort(distances)]
-            positions = np.linspace(0, cluster_indices.size - 1, k).astype(int)
-            chosen = ranked[positions]
+            points = pca_features[cluster_indices]
+            midpoint = points.mean(axis=0)
+            center = label_centers.get(int(label), midpoint)
+            distances = np.linalg.norm(points - center, axis=1)
+            if stable_center_ties:
+                # Distances to the exact midpoint can round in opposite directions.
+                if len(points) == 2 and np.array_equal(center, midpoint):
+                    distances[:] = distances[0]
+                order = np.argsort(distances, kind="stable")
+            else:
+                order = np.argsort(distances)
+            chosen = cluster_indices[order]
+            if k < cluster_indices.size:
+                positions = np.linspace(0, cluster_indices.size - 1, k).astype(int)
+                chosen = chosen[positions]
         selected.extend(int(idx) for idx in chosen)
         if len(selected) >= batch_size:
             break
