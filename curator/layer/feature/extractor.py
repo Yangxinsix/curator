@@ -136,7 +136,10 @@ class FeatureExtractor(nn.Module):
             self.hooks.append(layer.register_forward_pre_hook(self.save_segmented_feats_hook))
             return
 
-        layer = self._default_target(layer)
+        self.attach_linear_hooks(self._default_target(layer))
+
+    def attach_linear_hooks(self, layer: nn.Module) -> None:
+        """Capture a resolved tensor head, including Curator scalar layers."""
         self._module_names = {id(module): name for name, module in layer.named_modules()}
         # torch.package restores NequIP classes in a separate namespace.
         # This enables input hooks only. Joint gradients still need a known layout.
