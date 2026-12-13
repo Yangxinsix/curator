@@ -19,6 +19,7 @@ test/*
 !test/test_kme_direct.py
 !test/test_kme_mean.py
 !test/test_kme_selection.py
+!test/test_kme_cli.py
 !test/test_greedy_selection.py
 !test/test_selection_normalization.py
 !test/test_exact_kme_selection.py

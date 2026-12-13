@@ -23,6 +23,7 @@ from curator.layer._feature import (
     normalize_kernel,
 )
 from curator.select.filter import Filter
+from curator.select.q5_pool import Q5_PRESET, ordered_subset, select_q5_pool, uses_q5
 from curator.select.kernel import (
     DiagonalKernelMatrix,
     FeatureKernelMatrix,
@@ -64,6 +65,8 @@ SelectionName = Literal[
     "lcmd_greedy",
     "deterministic_CUR",
     "direct_birch",
+    "op_maxdet", "kernel_maxdet", "fps", "lcmd", "direct",
+    "k1_mean_maxdet", "k1_mean_lcmd", "op_mean_maxdet",
 ]
 
 
@@ -89,21 +92,11 @@ class GeneralActiveLearning:
         target_domain: Optional[Union[str, int]] = None,
         selection_kwargs: Optional[Dict[str, Any]] = None,
     ) -> None:
+        if not models:
+            raise ValueError("Selection requires at least one model.")
         self.models = models
         self.selection = selection
         self.selection_kwargs = dict(selection_kwargs or {})
-        self.feature_specs = [feature_spec_from_object(spec) for spec in feature_specs] if feature_specs else []
-        if not self.feature_specs:
-            raise ValueError("feature_specs must contain at least one feature spec.")
-        available = [spec.kernel_name for spec in self.feature_specs]
-        if len(set(available)) != len(available):
-            raise ValueError(f"feature_specs contain duplicate output names: {available}")
-        self.feature_spec_map = {spec.kernel_name: spec for spec in self.feature_specs}
-        self.selection_feature = normalize_kernel(selection_feature) if selection_feature else available[0]  # type: ignore[arg-type]
-        if self.selection_feature not in available:
-            raise ValueError(
-                f"selection_feature '{self.selection_feature}' not found in feature_specs: {available}"
-            )
         self.target_layer = target_layer
         self.num_layers = num_layers
         self.invariants_only = invariants_only
@@ -118,6 +111,41 @@ class GeneralActiveLearning:
         self.checkpoint_interval = max(int(checkpoint_interval), 0)
         self.structure_filter = structure_filter
         self.target_domain = target_domain
+        self._q5_spec = None
+        if uses_q5(feature_specs):
+            if len(feature_specs) != 1 or len(models) != 1:
+                raise ValueError(f"{Q5_PRESET} requires one feature spec and one model.")
+            if selection_feature not in (None, Q5_PRESET) or num_layers is not None:
+                raise ValueError(f"{Q5_PRESET} requires the complete selected scalar readout.")
+            spec = dict(feature_specs[0])
+            unknown = (spec.keys() - {"preset", "num_features", "seed"}) | (
+                self.selection_kwargs.keys() - {"anchors", "seed"}
+            )
+            if unknown:
+                raise ValueError(f"Unsupported {Q5_PRESET} options: {sorted(unknown)}")
+            for name, value, minimum in (
+                ("data batch_size", batch_size, 1),
+                ("num_features", spec.get("num_features", 2048), 1),
+                ("feature seed", spec.get("seed", 2026092901), 0),
+            ):
+                if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+                    raise ValueError(f"{name} must be an integer >= {minimum}.")
+            self._q5_spec = spec
+            self.selection_feature = Q5_PRESET
+            return
+
+        self.feature_specs = [feature_spec_from_object(spec) for spec in feature_specs] if feature_specs else []
+        if not self.feature_specs:
+            raise ValueError("feature_specs must contain at least one feature spec.")
+        available = [spec.kernel_name for spec in self.feature_specs]
+        if len(set(available)) != len(available):
+            raise ValueError(f"feature_specs contain duplicate output names: {available}")
+        self.feature_spec_map = {spec.kernel_name: spec for spec in self.feature_specs}
+        self.selection_feature = normalize_kernel(selection_feature) if selection_feature else available[0]  # type: ignore[arg-type]
+        if self.selection_feature not in available:
+            raise ValueError(
+                f"selection_feature '{self.selection_feature}' not found in feature_specs: {available}"
+            )
         self._calculators = self._build_calculators(self.models, self.feature_specs)
 
     def select(
@@ -131,6 +159,14 @@ class GeneralActiveLearning:
         normalize_features: bool = False,
         compute_features_only: bool = False,
     ) -> List[int]:
+        if self._q5_spec is not None:
+            if train_set is not None:
+                raise ValueError("Include train_set frames in pool_set and pass their original indices as anchors.")
+            if normalize_features or self.save_features or save_selected_features or compute_features_only:
+                raise ValueError(
+                    f"{Q5_PRESET} uses raw gradients. Disable normalization and H5 feature export. "
+                    "Use Q5NystromMap directly to reuse the atomic embedding."
+                )
         # This opt-in is the historical /variance transform, not /std.
         feature_normalization = "legacy_variance" if normalize_features else "none"
         if normalize_features and train_set is not None:
@@ -142,7 +178,7 @@ class GeneralActiveLearning:
         if save_json is not None and Path(save_json).exists():
             previous = json.loads(Path(save_json).read_text())
             if (
-                previous.get("selection_protocol_version") != 2
+                previous.get("selection_protocol_version") != self._protocol_version
                 or previous.get("feature_normalization") != feature_normalization
             ):
                 raise ValueError(
@@ -161,6 +197,20 @@ class GeneralActiveLearning:
             train_atoms = self._read_trajectory(train_set)
             train_dataset = self._make_dataset(train_atoms)
         filtered_pool, pool_map = self._filter_set(pool_dataset, label="pool")
+
+        output = dict(
+            pool_map=pool_map, feature_normalization=feature_normalization,
+            pool_set=pool_set, train_set=train_set, pool_atoms=pool_atoms,
+            filtered_size=len(filtered_pool), save_json=save_json, save_images=save_images,
+        )
+        if self._q5_spec is not None:
+            selected, options, diagnostics = select_q5_pool(
+                self.models[0], filtered_pool, pool_map=pool_map, pool_size=len(pool_dataset),
+                method=self.selection, spec=self._q5_spec, selection_kwargs=self.selection_kwargs,
+                select_batch_size=select_batch_size, batch_size=self.batch_size, device=self.device,
+                target_layer=self.target_layer, target_domain=self.target_domain,
+            )
+            return self._finish_selection(selected, options, diagnostics=diagnostics, **output)
 
         pool_store = self.save_features
         pool_stats = self._stats(
@@ -278,7 +328,25 @@ class GeneralActiveLearning:
             n_train=n_train,
             num_atoms=num_atoms,
         )
-        selected = idxs.cpu().tolist()
+        selected = self._finish_selection(idxs.cpu().tolist(), selection_kwargs, **output)
+        if save_selected_features:
+            if pool_store is None:
+                raise RuntimeError("save_selected_features requires save_features to be enabled.")
+            if isinstance(save_selected_features, (str, Path)):
+                save_path = Path(save_selected_features)
+            else:
+                save_path = Path("selected_features.h5")
+            self._save_selected_feature_store(pool_store, save_path, selected)
+        return selected
+
+    @property
+    def _protocol_version(self):
+        return 3 if self._q5_spec is not None else 2
+
+    def _finish_selection(
+        self, selected, selection_kwargs, *, pool_map, feature_normalization, pool_set,
+        train_set, pool_atoms, filtered_size, save_json, save_images, diagnostics=None,
+    ):
         if pool_map is not None:
             selected = [pool_map[i] for i in selected]
         if save_json is not None:
@@ -287,7 +355,7 @@ class GeneralActiveLearning:
             payload = {
                 "kernel": self.selection_feature,
                 "selection": self.selection,
-                "selection_protocol_version": 2,
+                "selection_protocol_version": self._protocol_version,
                 "selection_kwargs": selection_kwargs,
                 "feature_normalization": feature_normalization,
                 "feature_store_normalization": "none",
@@ -299,10 +367,12 @@ class GeneralActiveLearning:
                 "summary": {
                     "count": len(selected),
                     "filter_enabled": self.structure_filter is not None,
-                    "pool_size_before": len(pool_dataset),
-                    "pool_size_after": len(filtered_pool),
+                    "pool_size_before": len(pool_atoms),
+                    "pool_size_after": filtered_size,
                 },
             }
+            if diagnostics is not None:
+                payload["diagnostics"] = diagnostics
             with open(save_path, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2)
         if save_images:
@@ -311,14 +381,6 @@ class GeneralActiveLearning:
             else:
                 save_path = Path("selected.traj")
             self._save_selected_images(pool_atoms, selected, save_path)
-        if save_selected_features:
-            if pool_store is None:
-                raise RuntimeError("save_selected_features requires save_features to be enabled.")
-            if isinstance(save_selected_features, (str, Path)):
-                save_path = Path(save_selected_features)
-            else:
-                save_path = Path("selected_features.h5")
-            self._save_selected_feature_store(pool_store, save_path, selected)
         return selected
 
     def _stats(
@@ -447,6 +509,8 @@ class GeneralActiveLearning:
         filtered = dataset
         for filt in filters:
             filtered = filt.filter_dataset(filtered, label=label)
+        if self._q5_spec is not None and filtered is not dataset:
+            return ordered_subset(dataset, filtered)
         return filtered, self._index_map(dataset, filtered)
 
     @staticmethod
@@ -457,6 +521,8 @@ class GeneralActiveLearning:
 
     def _make_dataset(self, atoms):
         cutoff = self.dataset_cutoff if self.dataset_cutoff is not None else 5.0
+        if self._q5_spec is not None:
+            return AseDataset(atoms, cutoff=float(cutoff), transforms=self.transforms, default_dtype=torch.float64)
         return AseDataset(atoms, cutoff=cutoff, transforms=self.transforms)
 
     def _save_selected_images(

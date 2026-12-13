@@ -32,6 +32,7 @@ def select(config: DictConfig):
 
     from ..config_utils import read_user_config
     from ..select import GeneralActiveLearning
+    from ..select.q5_pool import uses_q5
     from ..utils import load_models
 
     if config.cfg is not None:
@@ -113,6 +114,18 @@ def select(config: DictConfig):
             spec["num_features"] = int(n_random_features)
         feature_specs = [spec]
 
+    selection_kwargs = OmegaConf.to_container(
+        OmegaConf.select(config, "selection_kwargs", default={}), resolve=True,
+    ) or {}
+    if uses_q5(feature_specs):
+        # The CLI owns the loaded model. Python callers supply an FP64 eval model.
+        if len(models) != 1:
+            raise ValueError("fg-q5-nystrom requires exactly one model.")
+        models[0].double().eval()
+        selection_kwargs.setdefault("seed", config.get("seed", 3407))
+        if config.get("select_batch_size") is not None:
+            select_batch_size = config.select_batch_size
+
     al = GeneralActiveLearning(
         models=models,
         selection=config.method,
@@ -127,10 +140,7 @@ def select(config: DictConfig):
         transforms=transforms,
         save_features=save_features,
         target_domain=OmegaConf.select(config, "target_domain"),
-        selection_kwargs=OmegaConf.to_container(
-            OmegaConf.select(config, "selection_kwargs", default={}),
-            resolve=True,
-        ),
+        selection_kwargs=selection_kwargs,
     )
     save_json = os.path.join(config.run_path, "selected.json")
     indices = al.select(

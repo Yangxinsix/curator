@@ -170,6 +170,9 @@ curator-deploy model.ckpt --mliap \
 
 Run any command with `--help` for its current options. Hydra-driven commands also accept direct overrides such as `device=cpu`, `run_path=runs/train`, or `trainer.max_epochs=10`.
 
+For KME selection, try the [offline CPU notebook](notebooks/select_with_external_models.ipynb)
+or use the [one-round checkpoint example](curator/select/README.md#kme-v2-in-one-round).
+
 ## Configuration and outputs
 
 CURATOR composes package defaults with a user YAML supplied through `cfg=<path>`. The resolved configuration is saved beside the run artifacts, so every experiment remains inspectable and reproducible.
