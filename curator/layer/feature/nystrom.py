@@ -73,7 +73,7 @@ def _norms(raw: RawFeatures) -> torch.Tensor:
     return sum(a.square().sum(dim=1) * b.square().sum(dim=1) for a, b in raw)
 
 
-def _kernel_block(x: RawFeatures, y: RawFeatures, sigma: float) -> torch.Tensor:
+def _squared_distances(x: RawFeatures, y: RawFeatures) -> torch.Tensor:
     if isinstance(x, torch.Tensor):
         inner = x @ y.T
     else:
@@ -84,7 +84,11 @@ def _kernel_block(x: RawFeatures, y: RawFeatures, sigma: float) -> torch.Tensor:
         raise ValueError("Squared distances overflowed float64; feature magnitudes are too large.")
     if (distance < -1e-12 * norm_sum).any():
         raise ValueError("Squared distances are materially negative; exact kernel contraction failed.")
-    distance.clamp_min_(0)
+    return distance.clamp_min_(0)
+
+
+def _kernel_block(x: RawFeatures, y: RawFeatures, sigma: float) -> torch.Tensor:
+    distance = _squared_distances(x, y)
     # Dividing twice also handles positive sigma whose square underflows.
     return torch.exp_(distance.div_(sigma).div_(sigma).mul_(-0.5))
 
