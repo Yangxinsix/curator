@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch import nn
 
+from ..wrappers.scalar import ScalarLinearLayer
+
 
 def readout_parameter_layout(module: nn.Module) -> Dict[str, Any]:
     """Describe supported native parameters without rejecting legacy features.
@@ -25,9 +27,9 @@ mapping requests it.
         "supported": False,
         "kind": "unsupported",
         "module_type": type(module).__name__,
-        "reason": "Only torch Linear and single-path scalar e3nn Linear readouts are supported.",
+        "reason": "Expected torch Linear, Curator ScalarLinearLayer or single-path scalar e3nn Linear.",
     }
-    if isinstance(module, nn.Linear):
+    if isinstance(module, (nn.Linear, ScalarLinearLayer)):
         layout.update(
             supported=True,
             kind="torch_linear",
@@ -38,6 +40,16 @@ mapping requests it.
             parameter_count=int(module.weight.numel() + (module.bias.numel() if module.bias is not None else 0)),
             coordinate_order="input-major weight outer product, then bias coordinates",
         )
+        if isinstance(module, ScalarLinearLayer):
+            if module.weight_divisor == 0:
+                layout.update(supported=False, reason="ScalarLinearLayer weight_divisor must be nonzero.")
+                return layout
+            layout.update(
+                kind="curator_scalar_linear",
+                weight_scale=module.weight_multiplier / module.weight_divisor,
+                output_scale=module.output_multiplier,
+                has_activation=module.activation is not None,
+            )
         layout.pop("reason")
         return layout
     try:
@@ -81,12 +93,14 @@ def parameter_gradient_factors(
     feats: List[torch.Tensor],
     grads: List[torch.Tensor],
     layouts: Optional[List[Dict[str, Any]]],
+    *,
+    layers: Optional[Dict[str, nn.Module]] = None,
 ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
     """Convert captured ``[input, 1]`` and energy adjoints to true derivatives.
 
-Removing nonexistent biases and applying e3nn's fixed path coefficient are
-chain-rule corrections, not feature rescaling or layer normalization.  The
-output must still be projected jointly before any nonlinear transform.
+    Weight multipliers apply only to the input coordinates. An output
+    multiplier acts on the adjoint and thus affects the bias as well.
+    For a fused activation pass the named layers to evaluate its local VJP.
     """
     if layouts is None:
         raise ValueError("Joint readout-gradient mapping requires readout_layouts from FeatureExtractor.")
@@ -116,13 +130,33 @@ output must still be projected jointly before any nonlinear transform.
         expected_size = (input_width + int(has_bias)) * output_width
         if int(layout["parameter_count"]) != expected_size:
             raise ValueError(f"Readout layer {index} parameter count disagrees with its factors.")
-        if has_bias and scale != 1.0:
+        if has_bias and scale != 1.0 and layout.get("kind") != "curator_scalar_linear":
             raise ValueError("Scaled readout weights with bias require an explicit bias parameterization.")
         if not torch.equal(feat[:, -1], torch.ones_like(feat[:, -1])):
             raise ValueError(f"Readout layer {index} is missing the captured constant bias coordinate.")
+        output_scale = float(layout.get("output_scale", 1.0))
+        if not math.isfinite(output_scale):
+            raise ValueError(f"Readout layer {index} has a nonfinite output scale.")
+        if output_scale != 1.0:
+            grad = grad * output_scale
+        if layout.get("has_activation"):
+            layer = layers.get(layout.get("module_name")) if layers is not None else None
+            if not isinstance(layer, ScalarLinearLayer):
+                raise ValueError("Fused scalar activation requires the original named readout layers.")
+            # A forward hook sees the result after the fused activation.
+            # Replay only its local derivative, leaving parameter grads alone.
+            with torch.no_grad():
+                affine = feat[:, :-1] @ layer._scaled_weight()
+                if has_bias:
+                    affine = affine + layer.bias
+            with torch.enable_grad():
+                affine.requires_grad_()
+                grad, = torch.autograd.grad(layer.activation(affine), affine, grad)
         corrected = feat if has_bias else feat[:, :-1]
         if scale != 1.0:
-            corrected = corrected * scale
+            corrected = feat[:, :-1] * scale
+            if has_bias:
+                corrected = torch.cat((corrected, feat[:, -1:]), dim=1)
         pairs.append((corrected, grad))
         atom_count, device, dtype = feat.shape[0], feat.device, feat.dtype
     return pairs

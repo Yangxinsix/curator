@@ -9,6 +9,7 @@ from torch import nn
 
 from curator.data import properties
 from ..utils import find_layer_by_name_recursive
+from ..wrappers.scalar import ScalarLinearLayer
 from .readout import readout_parameter_layout
 
 logger = logging.getLogger(__name__)
@@ -128,9 +129,13 @@ class FeatureExtractor(nn.Module):
             self.hooks.append(layer.register_forward_pre_hook(self.save_segmented_feats_hook))
             return
 
-        layer = self._default_target(layer)
+        self.attach_linear_hooks(self._default_target(layer))
+
+    def attach_linear_hooks(self, layer: nn.Module, *, include_native_scalar: bool = False) -> None:
+        """Capture a resolved tensor head, optionally including Curator scalar layers."""
+        linear_types = tuple(self._linear_types) + ((ScalarLinearLayer,) if include_native_scalar else ())
         self._module_names = {id(module): name for name, module in layer.named_modules()}
-        linear_modules = [m for m in layer.modules() if isinstance(m, self._linear_types)]
+        linear_modules = [m for m in layer.modules() if isinstance(m, linear_types)]
         if not linear_modules:
             logger.warning("No linear-like submodules found under target layer %s", self.target_layer)
         for child in linear_modules:
