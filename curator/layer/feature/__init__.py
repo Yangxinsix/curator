@@ -11,6 +11,7 @@ from .kme import (
     SketchingKMEAggregator,
 )
 from .kernel import FeatureKernel
+from .q5 import Q5NystromMap
 from .statistics import FeatureStatistics
 from .store import H5Feature
 
@@ -28,6 +29,7 @@ __all__ = [
     "KernelName",
     "MeanAggregator",
     "NystromKMEAggregator",
+    "Q5NystromMap",
     "RandomFourierKMEAggregator",
     "Reduction",
     "SketchingKMEAggregator",
