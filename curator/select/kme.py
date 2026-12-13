@@ -7,11 +7,15 @@ import numpy as np
 import torch
 
 from .kme_direct import select_direct
+from .kme_mean import select_mean
 from .op_kernel import OpCountKernel, select_frame_kernel
 from .op_maxdet import op_maxdet
 
 
-KME_METHODS = ("op_maxdet", "kernel_maxdet", "fps", "lcmd", "direct")
+KME_METHODS = (
+    "op_maxdet", "kernel_maxdet", "fps", "lcmd", "direct",
+    "k1_mean_maxdet", "k1_mean_lcmd", "op_mean_maxdet",
+)
 
 
 def _indices(values, name):
@@ -68,8 +72,10 @@ def select_kme(
     if not batch_size:
         return torch.empty(0, dtype=torch.long), info
     request = dict(anchors=anchors, batch_size=int(batch_size))
-    if method == "op_maxdet":
-        indices, details = op_maxdet(psi, offsets, device=device, **request)
+    if method in ("op_maxdet", "op_mean_maxdet"):
+        indices, details = op_maxdet(psi, offsets, device=device, mean=method == "op_mean_maxdet", **request)
+    elif method in ("k1_mean_maxdet", "k1_mean_lcmd"):
+        indices, details = select_mean(psi, offsets, method=method, device=device, **request)
     else:
         kernel = OpCountKernel(psi, offsets, device=device)
         if method == "direct":
