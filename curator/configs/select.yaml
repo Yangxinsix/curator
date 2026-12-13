@@ -19,6 +19,14 @@ feature_specs:
   - preset: fg-sketch
     seed: ${seed}
 
+# Atomic KME selection with a native scalar readout, using the full ordered pool.
+# Set train_set: null and supply any previous frame indices in anchors.
+# feature_specs: [{preset: fg-q5-nystrom, num_features: 2048, seed: 2026092901}]
+# method: op_maxdet  # Also kernel_maxdet, lcmd, fps, direct
+# selection_kwargs: {anchors: [], seed: 3407}  # Separate DIRECT sampling seed
+# select_batch_size: 4  # Additional frames, excluding anchors
+# See notebooks/select_with_external_models.ipynb for the CPU quickstart.
+#
 # Ablation examples:
 # - Gaussian sketch full-gradient with per-layer RMS norm:
 #   preset: fg-sketch-rms
