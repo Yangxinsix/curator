@@ -1,4 +1,4 @@
-"""CDESC v1 payloads for local NEP and MTP potentials.
+"""CDESC v1 payloads for local atomic potentials.
 
 The header, species and tensor records are little-endian and aligned to eight
 bytes. The native executor hashes the model-specific tensor records in ID
@@ -20,7 +20,10 @@ from curator.layer import (
     AtomwiseReduce, BesselBasis, CosineCutoff, GlobalRescaleShift,
     GradientOutput, PairwiseDistance, PolynomialCutoff,
 )
+from curator.model.ace import ACE
 from curator.model.base import NeuralNetworkPotential
+from curator.model.cace import CACE
+from curator.model.dpa4c import DPA4C
 from curator.model.mtp import MTP
 from curator.model.nep import NEP
 
@@ -28,7 +31,7 @@ from curator.model.nep import NEP
 MAGIC = b"CDESC\0\0\0"
 VERSION = 1
 ENDIAN_MARKER = 0x01020304
-MODEL_KINDS = {"nep": 1, "mtp": 4}
+MODEL_KINDS = {"nep": 1, "ace": 2, "cace": 3, "mtp": 4, "dpa4c": 5}
 _HEADER = struct.Struct("<8sIIIIIIQ")
 _SPECIES = struct.Struct("<II")
 _FIELD = struct.Struct("<IBBHQQ")
@@ -45,10 +48,35 @@ MODEL_FIELD_IDS = {
         "hidden_weight": 102, "hidden_bias": 103, "type_hidden_bias": 104,
         "output_weight": 105, "atomic_bias": 106, "q_222_coefficients": 107,
     },
+    "ace": {
+        "radial_weights": 200, "linear_coefficients": 201, "atomic_bias": 202,
+        "channel_combinations": 203, "combination_offsets": 204, "coupling_indices": 205,
+        "coupling_values": 206, "coupling_offsets": 207, "path_counts": 208,
+        "feature_offsets": 209, "n_max": 210, "correlation": 211, "radial_prefactor": 212,
+        "cutoff_power": 213, "cosine_cutoff": 214,
+    },
+    "cace": {
+        "radial_weights": 300, "element_embedding": 301, "radial_mixing": 302,
+        "cartesian_exponents": 303, "angular_degrees": 304, "term_indices": 305,
+        "term_weights": 306, "term_outputs": 307, "term_orders": 308, "atomic_bias": 309,
+        "num_raw_radial": 310, "num_radial": 311, "num_angular_features": 312,
+        "radial_prefactor": 313, "cutoff_power": 314, "cosine_cutoff": 315,
+        "readout_activation": 316, "readout_dims": 317, "readout_weights": 318,
+        "readout_biases": 319,
+    },
     "mtp": {
         "radial_weights": 400, "linear_coefficients": 401, "atomic_bias": 402,
         "families": 403, "basis_indices": 404, "n_max": 405,
         "radial_prefactor": 406, "cutoff_power": 407, "cosine_cutoff": 408,
+    },
+    "dpa4c": {
+        "profile": 500, "radial_modes": 501, "table_step": 502, "radial_table": 503,
+        "pair_scale": 504, "pair_shift": 505, "type_embedding": 506,
+        "align1": 507, "align2": 508, "proj1": 509, "proj2": 510,
+        "bispectrum_degrees": 511, "bispectrum_indices": 512, "bispectrum_scale": 513,
+        "calibration_mean": 514, "calibration_inv_std": 515, "readout_weights": 516,
+        "readout_biases": 517, "readout_dims": 518, "atomic_bias": 519,
+        "readout_activation": 520,
     },
 }
 
@@ -92,8 +120,8 @@ def _write(path, kind, species, fields) -> str:
 
 
 def _check_model(model) -> list[int]:
-    if type(model) is not NeuralNetworkPotential or type(model.representation) not in (MTP, NEP):
-        raise ValueError("CDESC requires a single MTP or NEP NeuralNetworkPotential")
+    if type(model) is not NeuralNetworkPotential or type(model.representation) not in _EXPORTERS:
+        raise ValueError("CDESC requires a single ACE, CACE, DPA4C, MTP or NEP NeuralNetworkPotential")
     rep = model.representation
     if model.energy_derivative_scaling_version != 1:
         raise ValueError("CDESC requires energy derivative scaling version 1")
@@ -193,21 +221,34 @@ def _nep_fields(rep: NEP) -> dict:
     return fields
 
 
+def _radial_fields(rep, count: int) -> dict:
+    family = type(rep).__name__
+    radial = rep.embeddings["radial"]
+    if rep.radial_basis_name != "bessel" or not isinstance(radial.basis, BesselBasis):
+        raise ValueError(f"CDESC {family} requires the Bessel radial basis")
+    if not 1 <= count <= 32 or radial.basis.prefactor <= 0:
+        raise ValueError(f"CDESC {family} requires 1 to 32 radial weights and a positive prefactor")
+    if radial.basis.bessel_weights.shape != (count,):
+        raise ValueError(f"CDESC {family} radial weight count disagrees with the basis")
+    cutoff = radial.cutoff_fn
+    cosine = rep.cutoff_fn_name == "cosine"
+    polynomial = (rep.cutoff_fn_name == "polynomial" and isinstance(cutoff, PolynomialCutoff)
+                  and cutoff.p == rep.cutoff_power and cutoff.p >= 2.)
+    if not (polynomial or (cosine and isinstance(cutoff, CosineCutoff))) or cutoff.cutoff != rep.cutoff:
+        raise ValueError(f"Unsupported or inconsistent CDESC {family} cutoff")
+    return {
+        "radial_weights": radial.basis.bessel_weights,
+        "radial_prefactor": torch.tensor(radial.basis.prefactor, dtype=torch.float32),
+        "cutoff_power": torch.tensor(rep.cutoff_power, dtype=torch.float32),
+        "cosine_cutoff": torch.tensor(cosine, dtype=torch.uint8),
+    }
+
+
 def _mtp_fields(rep: MTP) -> dict:
     from curator.core.mtp_basis import FAMILIES
     from curator.model.mtp_backend import _NATIVE_BACKEND
 
-    radial = rep.embeddings["radial"]
-    if rep.radial_basis_name != "bessel" or not isinstance(radial.basis, BesselBasis):
-        raise ValueError("CDESC MTP requires the Bessel radial basis")
-    if not 1 <= rep.n_max <= 32 or radial.basis.prefactor <= 0:
-        raise ValueError("CDESC MTP requires 1 <= n_max <= 32 and a positive radial prefactor")
-    cutoff = radial.cutoff_fn
-    cosine = rep.cutoff_fn_name == "cosine"
-    polynomial = (rep.cutoff_fn_name == "polynomial" and isinstance(cutoff, PolynomialCutoff)
-                  and cutoff.p == rep.cutoff_power)
-    if not (polynomial or (cosine and isinstance(cutoff, CosineCutoff))) or cutoff.cutoff != rep.cutoff:
-        raise ValueError("Unsupported or inconsistent CDESC MTP cutoff")
+    fields = _radial_fields(rep, rep.n_max)
     if rep.num_moment_channels != rep.num_elements * rep.n_max:
         raise ValueError("CDESC MTP moment channel count disagrees with the radial basis")
     # Check family arity before the native packer pads unused indices with -1.
@@ -217,16 +258,11 @@ def _mtp_fields(rep: MTP) -> dict:
         if source.ndim != 2 or source.shape[1] != arity or source.dtype != torch.long:
             raise ValueError(f"Invalid CDESC MTP basis array for {name}")
     families, indices = _NATIVE_BACKEND._packed(rep)
-    fields = {
-        "radial_weights": radial.basis.bessel_weights,
-        "linear_coefficients": rep.linear_coefficients,
-        "atomic_bias": rep.atomic_bias,
-        "families": families.int(), "basis_indices": indices.int(),
-        "n_max": torch.tensor(rep.n_max, dtype=torch.int32),
-        "radial_prefactor": torch.tensor(radial.basis.prefactor, dtype=torch.float32),
-        "cutoff_power": torch.tensor(rep.cutoff_power, dtype=torch.float32),
-        "cosine_cutoff": torch.tensor(cosine, dtype=torch.uint8),
-    }
+    fields.update(
+        linear_coefficients=rep.linear_coefficients, atomic_bias=rep.atomic_bias,
+        families=families.int(), basis_indices=indices.int(),
+        n_max=torch.tensor(rep.n_max, dtype=torch.int32),
+    )
     _check_shapes(fields, {
         "radial_weights": (rep.n_max,), "atomic_bias": (rep.num_elements,),
         "linear_coefficients": (rep.num_elements, rep.descriptor_dim),
@@ -235,12 +271,160 @@ def _mtp_fields(rep: MTP) -> dict:
     return fields
 
 
+def _ace_fields(rep: ACE) -> dict:
+    from curator.model.ace_backend import _NATIVE_BACKEND
+
+    fields = _radial_fields(rep, rep.n_max)
+    if not 0 <= rep.l_max <= 4 or not 1 <= rep.correlation <= 4:
+        raise ValueError("Unsupported CDESC ACE angular degree or correlation")
+    combinations, offsets, indices, values, coupling_offsets, paths, features = _NATIVE_BACKEND._packed(rep)
+    fields.update(
+        l_max=torch.tensor(rep.l_max, dtype=torch.int32),
+        linear_coefficients=rep.linear_coefficients, atomic_bias=rep.atomic_bias,
+        channel_combinations=combinations.int(), combination_offsets=offsets.int(),
+        coupling_indices=indices.int(), coupling_values=values, coupling_offsets=coupling_offsets.int(),
+        path_counts=paths.int(), feature_offsets=features.int(),
+        n_max=torch.tensor(rep.n_max, dtype=torch.int32),
+        correlation=torch.tensor(rep.correlation, dtype=torch.int32),
+    )
+    _check_shapes(fields, {
+        "linear_coefficients": (rep.num_elements, rep.descriptor_dim),
+        "atomic_bias": (rep.num_elements,),
+    })
+    return fields
+
+
+def _linear(layer):
+    """Return a scalar weight layer and its sole activation without dropping adapters."""
+    from curator.layer import Dense
+    from curator.layer.wrappers.scalar import ELoRAScalarLinearLayer, ScalarLinearLayer
+
+    if type(layer) is Dense:
+        linear = layer.linear
+        if getattr(linear, "activation", None) is not None:
+            raise ValueError("CDESC Dense cannot contain two activations")
+    else:
+        linear = layer
+    if type(linear) not in (ScalarLinearLayer, ELoRAScalarLinearLayer):
+        raise ValueError("CDESC requires standard Dense/ScalarLinear layers")
+    if type(linear) is ELoRAScalarLinearLayer and linear._has_unmerged_elora():
+        raise ValueError("CDESC readout rejects unmerged LoRA")
+    if (linear.weight_multiplier, linear.weight_divisor, linear.output_multiplier) != (1., 1., 1.):
+        raise ValueError("CDESC readout rejects custom multipliers")
+    if linear.bias is None or tuple(linear.weight.shape) != (linear.in_features, linear.out_features):
+        raise ValueError("CDESC readout requires a matrix and a bias in every layer")
+    if tuple(linear.bias.shape) != (linear.out_features,):
+        raise ValueError("CDESC readout bias shape disagrees with layer width")
+    return linear, layer.activation
+
+
+def _cace_readout(rep: CACE) -> dict:
+    from torch import nn
+
+    if type(rep.readout) is not nn.Sequential or not rep.readout:
+        raise ValueError("CDESC CACE requires a non-empty standard Sequential readout")
+    activations = {"identity": (0, nn.Identity), "silu": (1, nn.SiLU), "tanh": (2, nn.Tanh)}
+    if rep.readout_activation not in activations:
+        raise ValueError("Unsupported CDESC CACE activation")
+    activation_id, hidden = activations[rep.readout_activation]
+    dims, weights, biases = [rep.descriptor_dim], [], []
+    for index, layer in enumerate(rep.readout):
+        linear, activation = _linear(layer)
+        expected = nn.Identity if index == len(rep.readout) - 1 else hidden
+        if (nn.Identity if activation is None else type(activation)) is not expected:
+            raise ValueError("CDESC CACE requires a uniform hidden activation and an identity output")
+        if dims[-1] != linear.in_features or linear.out_features < 1:
+            raise ValueError("CDESC CACE readout dimensions do not connect")
+        dims.append(linear.out_features)
+        weights.append(linear.weight.flatten())
+        biases.append(linear.bias)
+    if dims[-1] != 1:
+        raise ValueError("CDESC CACE readout must return one scalar")
+    return {
+        "readout_activation": torch.tensor(activation_id, dtype=torch.uint8),
+        "readout_dims": torch.tensor(dims, dtype=torch.int32),
+        "readout_weights": torch.cat(weights),
+        "readout_biases": torch.cat(biases),
+    }
+
+
+def _cace_fields(rep: CACE) -> dict:
+    from curator.model.cace_backend import _NATIVE_BACKEND
+
+    fields = _radial_fields(rep, rep.num_raw_radial)
+    if rep.trainable_radial or rep.embeddings["radial"].basis.trainable:
+        raise ValueError("CDESC CACE requires fixed Bessel frequencies")
+    if not (0 <= rep.l_max <= 4 and 1 <= rep.embedding_dim <= 4 and 1 <= rep.num_radial <= 32):
+        raise ValueError("CDESC CACE model dimensions exceed native limits")
+    powers, degrees, indices, weights, outputs, orders = _NATIVE_BACKEND._packed(rep)
+    fields.update(
+        l_max=torch.tensor(rep.l_max, dtype=torch.int32),
+        element_embedding=rep.element_embedding.weight, radial_mixing=rep.radial_mixing,
+        cartesian_exponents=powers.int(), angular_degrees=degrees.int(), term_indices=indices.int(),
+        term_weights=weights, term_outputs=outputs.int(), term_orders=orders.int(), atomic_bias=rep.atomic_bias,
+        num_raw_radial=torch.tensor(rep.num_raw_radial, dtype=torch.int32),
+        num_radial=torch.tensor(rep.num_radial, dtype=torch.int32),
+        num_angular_features=torch.tensor(rep.num_angular_features, dtype=torch.int32),
+        **_cace_readout(rep),
+    )
+    _check_shapes(fields, {
+        "element_embedding": (rep.num_elements, rep.embedding_dim),
+        "radial_mixing": (rep.embedding_dim ** 2, rep.l_max + 1, rep.num_raw_radial, rep.num_radial),
+        "atomic_bias": (rep.num_elements,),
+    })
+    return fields
+
+
+def _dpa4c_fields(rep: DPA4C) -> dict:
+    if (rep.channels, rep.l_max, rep.radial_modes) != (8, 2, 0):
+        raise ValueError("CDESC DPA4C supports only Nano (C=8, L=2, R=0)")
+    if rep.readout_hidden_features != [96, 96, 96] or rep.readout_activation != "silu":
+        raise ValueError("CDESC DPA4C Nano requires three 96-wide SiLU hidden layers")
+    for layer in (rep.readout_input, *rep.readout_hidden, rep.readout_head):
+        _, activation = _linear(layer)
+        if activation is not None and type(activation) is not torch.nn.Identity:
+            raise ValueError("CDESC DPA4C cannot preserve a custom layer activation")
+    payload = rep._materialize_native(step=.002)
+    integer = {"profile", "bispectrum_degrees", "bispectrum_indices", "readout_dims", "readout_activation"}
+    fields = {
+        "l_max": torch.tensor(rep.l_max, dtype=torch.int32),
+        "radial_modes": torch.tensor(rep.radial_modes, dtype=torch.int32),
+    }
+    for key in MODEL_FIELD_IDS["dpa4c"]:
+        if key == "radial_modes":
+            continue
+        if key not in payload:
+            raise ValueError(f"Missing CDESC DPA4C field {key}")
+        fields[key] = torch.as_tensor(payload[key], dtype=torch.int32 if key in integer else torch.float32)
+    if fields["profile"].tolist() != [8, 4, 4, 4, 2] or fields["readout_dims"].tolist() != [70, 96, 96, 96, 1]:
+        raise ValueError("Unsupported CDESC DPA4C profile or readout")
+    if not (fields["calibration_inv_std"] > 0).all():
+        raise ValueError("CDESC DPA4C calibration must have positive inverse standard deviations")
+    n = rep.num_elements
+    _check_shapes(fields, {
+        "radial_table": (round(rep.cutoff / .002) + 1, 8, 3), "pair_scale": (n, n, 8),
+        "pair_shift": (n, n, 8), "type_embedding": (n, 8), "align1": (4, 4), "align2": (4, 4),
+        "proj1": (4, 4), "proj2": (4, 2), "bispectrum_degrees": (24,),
+        "bispectrum_indices": (24, 3), "bispectrum_scale": (24,), "calibration_mean": (70,),
+        "calibration_inv_std": (70,), "readout_weights": (70 * 96 + 2 * 96 * 96 + 96,),
+        "readout_biases": (3 * 96 + 1,), "atomic_bias": (n,),
+    })
+    return fields
+
+
+_EXPORTERS = {
+    NEP: ("nep", _nep_fields), ACE: ("ace", _ace_fields), CACE: ("cace", _cace_fields),
+    MTP: ("mtp", _mtp_fields), DPA4C: ("dpa4c", _dpa4c_fields),
+}
+
+
 @torch.no_grad()
 def export_cdesc(model, path: str | Path) -> str:
     """Write CDESC v1 and return the hexadecimal parameter SHA-256."""
     scale, shifts = energy_transform(model)
     rep = model.representation
-    kind, fields = ("nep", _nep_fields(rep)) if isinstance(rep, NEP) else ("mtp", _mtp_fields(rep))
+    kind, export_fields = _EXPORTERS[type(rep)]
+    fields = export_fields(rep)
     fields.update(
         cutoff=torch.tensor(rep.cutoff, dtype=torch.float32),
         avg_num_neighbors=rep.avg_num_neighbors.reshape(()),

@@ -9,19 +9,29 @@ from curator.data import properties as p
 from curator.data.properties import HeadConfig
 from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
 from curator.model.base import NeuralNetworkPotential
+from curator.model.ace import ACE
+from curator.model.cace import CACE
+from curator.model.dpa4c import DPA4C
 from curator.model.mtp import MTP
 from curator.model.nep import NEP
 from curator.simulate.lammps_mliap_interface import LAMMPS_MLIAP
 
 
 def descriptor(model):
+    if model == "ace":
+        return ACE(species=["O", "Si"], n_max=2, l_max=1, correlation=2, avg_num_neighbors=2.)
+    if model == "cace":
+        return CACE(species=["O", "Si"], embedding_dim=2, num_raw_radial=2, num_radial=2,
+                    readout_hidden_features=[6], avg_num_neighbors=2.)
+    if model == "dpa4c":
+        return DPA4C(species=["O", "Si"], channels=8, n_radial=4, readout_hidden_features=[96] * 3)
     if model == "mtp":
         return MTP(species=["O", "Si"], n_max=2, avg_num_neighbors=2.)
     return NEP(species=["O", "Si"], l_max=2, n_max_radial=1, n_max_angular=1,
                basis_size_radial=1, basis_size_angular=1, avg_num_neighbors=2.)
 
 
-@pytest.mark.parametrize("name", ["mtp", "nep"])
+@pytest.mark.parametrize("name", ["mtp", "nep", "ace", "cace", "dpa4c"])
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_descriptor_mliap_keeps_ghost_species_but_only_local_energy(name, count):
     torch.manual_seed(32)

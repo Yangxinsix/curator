@@ -56,8 +56,10 @@ def _prepare_model(model, species, head, backend, uncertainty_spec):
     if backend != "mliap" and (isinstance(model, EnsembleModel) or uncertainty or head is not None):
         raise ValueError(f"{backend} cannot drop ensembles, uncertainty or a selected head. Use ML-IAP.")
     family = type(reps[0]).__name__.lower()
-    if backend == "native_cuda" and family not in {"mtp", "nep"}:
-        raise ValueError("Native CUDA export is limited to supported MTP and NEP models.")
+    if backend == "native_cuda":
+        from curator.model.descriptor.cdesc import MODEL_KINDS
+        if family not in MODEL_KINDS:
+            raise ValueError("Native CUDA export requires a supported local descriptor model.")
     for member in members:
         if member.energy_derivative_scaling_version != 1:
             raise ValueError("LAMMPS deployment requires energy derivative scaling version 1.")
@@ -203,7 +205,8 @@ def _runtime(backend, metadata):
     capabilities = metadata["capabilities"]
     python = backend == "mliap"
     uncertainty = bool(capabilities["scalar_uncertainty"] or capabilities["per_atom_uncertainty"])
-    mpi_host = (python and metadata["family"] in {"painn", "mtp", "nep"}
+    from curator.model.descriptor.cdesc import MODEL_KINDS
+    mpi_host = (python and (metadata["family"] == "painn" or metadata["family"] in MODEL_KINDS)
                 and metadata["ensemble_size"] == 1 and metadata["head"] is None and not uncertainty)
     native = backend == "native_cuda"
     packages = ["CURATOR"]

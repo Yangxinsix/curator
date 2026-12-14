@@ -24,7 +24,13 @@ for resource in (
     "native/mtp/mtp_cuda.h", "native/nep/nep_cuda.h",
     "native/dual.h", "native/mtp/mtp_math.h", "native/mtp/mtp_cuda.cu", "native/mtp/mtp.cpp",
     "native/nep/nep_math.h", "native/nep/nep_cuda.cu", "native/nep/nep.cpp",
-    "native/nep/e3nn_LICENSE.txt",
+    "native/nep/e3nn_LICENSE.txt", "native/radial.h",
+    "native/ace/ace_cuda.h", "native/ace/ace_cuda.cu", "native/ace/ace.cpp",
+    "native/cace/cace_cuda.h", "native/cace/cace_cuda.cu", "native/cace/cace.cpp",
+    "native/dpa4c/dpa4c_cuda.h", "native/dpa4c/dpa4c_cuda.cu", "native/dpa4c/dpa4c.cpp",
+    "native/dpa4c/dpa4c_small.cu",
+    "configs/model/representation/ace.yaml", "configs/model/representation/cace.yaml",
+    "configs/model/representation/dpa4c.yaml", "configs/model/representation/dpa4c_small.yaml",
 ):
     assert files("curator").joinpath(resource).is_file(), resource
 
