@@ -90,9 +90,13 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         raise ValueError(f"Checkpoint is missing a state_dict for {context}.")
 
     def apply_transforms(model: Any) -> Any:
-        if not transforms:
-            return model
-        return apply_model_transforms(model, transforms, target_dtype=build_dtype)
+        from ..train.distill import configure_distillation_outputs
+
+        model = apply_model_transforms(model, transforms, target_dtype=build_dtype)
+        if source_mode == "model" or transforms:
+            with temporary_default_dtype(build_dtype):
+                configure_distillation_outputs(model, config.get("model") or {})
+        return model
 
     def mark_external_checkpoint_metadata(model: Any, raw_spec: str) -> Any:
         parsed = parse_external_model_spec(raw_spec)
@@ -261,6 +265,9 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         )
 
     outputs = checkpoint_data.get("outputs") if isinstance(checkpoint_data, dict) else None
+    if (config.get("task") or {}).get("distill") is not None:
+        # The new teacher and its labels are selected by the current task.
+        outputs = None
     if isinstance(checkpoint_data, torch.nn.Module):
         model = checkpoint_data
     elif isinstance(saved_model, torch.nn.Module):
@@ -460,7 +467,7 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
 
     log.debug(f"Instantiating task <{config.task._target_}>")
     task: LitNNP = instantiate(config.task, model=model)
-    if loaded.outputs is not None:
+    if loaded.outputs is not None and not any(getattr(out, "only_train", False) for out in task.outputs):
         if not isinstance(loaded.outputs, torch.nn.ModuleList):
             loaded.outputs = torch.nn.ModuleList(loaded.outputs)
         task.outputs = loaded.outputs

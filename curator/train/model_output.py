@@ -141,8 +141,8 @@ class ModelOutput(nn.Module):
     def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True):
         if getattr(self, "only_train", False) and not self.training:
             # Training-only derivatives are absent from evaluation predictions.
-            sample = next((value for value in pred.values() if torch.is_tensor(value)), None)
-            zero = torch.zeros((), device=sample.device if sample is not None else None)
+            sample = next((v for v in pred.values() if torch.is_tensor(v) and v.is_floating_point()), None)
+            zero = sample.new_zeros(()) if sample is not None else torch.zeros(())
             return (zero, zero.long()) if return_num_obs else zero
         if self._skip_loss(target):
             # Keep a zero path to the model on a rank with no local labels.
@@ -353,21 +353,24 @@ class DistillOutput(ModelOutput):
         if self.student_property == properties.node_feature_distill:
             # Hidden features live in representation space, not physical units.
             return value
-        if self.student_property in {
-            properties.energy_hessian,
-            properties.energy_hessian_sampled,
-            properties.energy_hessian_projected,
-        }:
+        key = self.student_property
+        if key in {properties.energy_hessian, properties.energy_hessian_sampled,
+                   properties.energy_hessian_projected}:
             for layer in self._student_rescale_layers:
-                rescale = layer
-                if hasattr(layer, "domain_modules"):
-                    rescale = layer.domain_modules[layer._get_domain(target)]
-                for scale in getattr(rescale, "scales", []):
-                    if scale.key == properties.energy:
-                        if isinstance(value, list):
-                            value = [v / scale.scale for v in value]
-                        else:
-                            value = value / scale.scale
+                rescale = (layer.domain_modules[layer._get_domain(target)]
+                           if hasattr(layer, "domain_modules") else layer)
+                if (hasattr(rescale, "energy_derivatives") and key not in rescale.energy_derivatives
+                        and key not in getattr(rescale, "force_derivatives", ())):
+                    # Old standalone rescale layers assumed a conservative
+                    # Hessian when the force producer had not been bound.
+                    for scale in rescale.scales:
+                        if scale.key == properties.energy:
+                            value = ([v / scale.scale for v in value] if isinstance(value, list)
+                                     else value / scale.scale)
+                else:
+                    # Bound layers know whether the differentiated force was
+                    # direct or conservative. Use their actual calibration.
+                    value = layer.unscale({**target, key: value}, force_process=True)[key]
             return value
 
         normalized = target.copy()
@@ -383,8 +386,12 @@ class DistillOutput(ModelOutput):
 
             if not self.teacher_model_path:
                 raise ValueError(f"{self.__class__.__name__} requires `teacher_model_path`.")
-            teacher_path = Path(self.teacher_model_path)
-            if teacher_path.is_dir():
+            from curator.model.adapter import is_external_model_spec
+
+            teacher_path = self.teacher_model_path
+            if not is_external_model_spec(teacher_path):
+                teacher_path = Path(teacher_path)
+            if isinstance(teacher_path, Path) and teacher_path.is_dir():
                 resolved = find_best_model(teacher_path)
                 if resolved is None:
                     raise FileNotFoundError(
@@ -399,10 +406,13 @@ class DistillOutput(ModelOutput):
                 load_weights_only=False,
                 cfg=self.teacher_cfg,
             )
-            if getattr(self, "online_teacher_columns", None):
+            columns = getattr(self, "online_teacher_columns", None)
+            if not columns and self.teacher_output_property == properties.node_final_feature:
+                columns = {self.teacher_output_property: self.teacher_property}
+            if columns:
                 from .distill import prepare_teacher_model_for_offline_distillation
 
-                prepare_teacher_model_for_offline_distillation(teacher, self.online_teacher_columns)
+                prepare_teacher_model_for_offline_distillation(teacher, columns)
             teacher.eval()
             for parameter in teacher.parameters():
                 parameter.requires_grad_(False)

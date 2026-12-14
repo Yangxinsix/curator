@@ -3,6 +3,7 @@ model:
   output_modules:
     node_feature_projection:
       _target_: curator.layer.FeatureProjection
+      only_train: true
       in_features: ${model.representation.num_features}
       out_features: ${task.teacher_node_features}
 task:
