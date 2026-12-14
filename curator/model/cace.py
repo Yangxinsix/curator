@@ -414,6 +414,18 @@ class CACE(Representation):
             self.radial_mixing,
         )
 
+    def _reference_from_geometry(
+        self,
+        edge_idx: torch.Tensor,
+        edge_diff: torch.Tensor,
+        atom_types: torch.Tensor,
+        num_local: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        descriptor, _ = self._descriptor_from_geometry(edge_idx, edge_diff, atom_types)
+        descriptor = descriptor[:num_local]
+        atomic = self.readout(descriptor).squeeze(-1) + self.atomic_bias[atom_types[:num_local]]
+        return atomic, descriptor
+
     def forward(
         self,
         data: properties.Type,
@@ -457,13 +469,11 @@ class CACE(Representation):
             del data[properties.precomputed_forces]
         self.embeddings["onehot"](data)
         atom_types = data[properties.atomic_types]
-        descriptor, _ = self._descriptor_from_geometry(
-            data[properties.edge_idx], descriptor_edges(data), atom_types
-        )
         count = atom_types.shape[0] if n_local is None else n_local
-        local_types = atom_types[:count]
-        atomic = self.readout(descriptor[:count]).squeeze(-1) + self.atomic_bias[local_types]
-        return descriptor_outputs(data, atomic, descriptor[:count], self.element_embedding(local_types))
+        atomic, descriptor = self._reference_from_geometry(
+            data[properties.edge_idx], descriptor_edges(data), atom_types, count
+        )
+        return descriptor_outputs(data, atomic, descriptor, self.element_embedding(atom_types[:count]))
 
     def module_groups(self) -> OrderedDict[str, list[nn.Module]]:
         return OrderedDict(

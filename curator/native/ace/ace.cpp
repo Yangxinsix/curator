@@ -11,6 +11,7 @@ void check_cuda_contiguous(const torch::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
+template <bool AtomicForces>
 std::vector<torch::Tensor> ace_forward(
     const torch::Tensor& row_ptr,
     const torch::Tensor& centers,
@@ -112,7 +113,7 @@ std::vector<torch::Tensor> ace_forward(
       combination_offsets, coupling_indices, coupling_values, coupling_offsets,
       path_counts, feature_offsets, num_local, cutoff, radial_prefactor,
       cutoff_power, average_neighbors, n_max, l_max, correlation,
-      cosine_cutoff);
+      cosine_cutoff, AtomicForces);
 }
 
 std::vector<torch::Tensor> ace_energy_backward(
@@ -157,7 +158,9 @@ std::vector<torch::Tensor> ace_energy_backward(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-  module.def("forward", &ace_forward, "Analytic linear ACE energy and force evaluation");
+  module.def("evaluate_edges", &ace_forward<false>,
+             "Evaluate ACE edge gradients without atomic scatter");
+  module.def("forward", &ace_forward<true>, "Analytic linear ACE energy and force evaluation");
   module.def(
       "energy_backward", &ace_energy_backward,
       "Analytic linear ACE energy-loss parameter backward");

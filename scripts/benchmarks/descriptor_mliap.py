@@ -10,7 +10,7 @@ from ase.data import atomic_numbers
 import torch
 
 from curator.data import properties as p
-from curator.model import MTP
+from curator.model import NEP
 from curator.model.descriptor.cdesc import energy_transform
 from curator.model.descriptor.native import build_csr, restore_edge_order
 from curator.simulate.lammps_mliap_interface import LAMMPS_MLIAP
@@ -50,7 +50,7 @@ class DescriptorMLIAP(LAMMPS_MLIAP):
         ptr, centers, neighbors, order = build_csr(edge, natoms, len(types))
         if order is not None:
             diff = diff.index_select(0, order)
-        if not isinstance(rep, MTP):
+        if isinstance(rep, NEP):
             ptr, centers, neighbors = ptr.int(), centers.int(), neighbors.int()
         if self._rows != natoms:
             self._kernel = bind_edge_kernel(rep, natoms, edge, diff, types)

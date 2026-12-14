@@ -1,5 +1,6 @@
 """CPU replay, fake CUDA events and real Torch geometry derivatives."""
 import json
+import os
 import sys
 from types import SimpleNamespace
 
@@ -11,7 +12,8 @@ from ase.io import write
 from curator.data import properties as p
 from curator.data.properties import HeadConfig
 from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
-from curator.model import MTP, NEP, NeuralNetworkPotential
+from curator.model import ACE, CACE, MTP, NEP, NeuralNetworkPotential
+from curator.model.dpa4c import DPA4C
 from scripts.benchmarks import descriptor_runtime as runtime
 
 
@@ -22,9 +24,23 @@ def _frames():
     return [a, b]
 
 
+_REPRESENTATIONS = (MTP, NEP, ACE, CACE, DPA4C)
+
+
+def _representation(kind, **options):
+    settings = {
+        ACE: dict(n_max=2, l_max=1, correlation=2),
+        CACE: dict(num_raw_radial=2, num_radial=2, l_max=2, embedding_dim=2, readout_hidden_features=[5]),
+        DPA4C: dict(channels=8, n_radial=4, readout_hidden_features=[96, 96, 96]),
+    }.get(kind, {})
+    if kind is not DPA4C:
+        settings["avg_num_neighbors"] = 2.
+    return kind(species=["O", "H"], **{"cutoff": 3., **settings, **options})
+
+
 def _model(kind):
     torch.manual_seed(96)
-    rep = kind(species=["O", "H"], cutoff=3., avg_num_neighbors=2.)
+    rep = _representation(kind)
     scale = GlobalRescaleShift([HeadConfig(
         p.energy, is_atomwise=True, atomwise_key=p.atomic_energy, reduction="sum",
         scale_by=2.5, shift_by=.3, per_species_shift={"H": .25, "O": -.7},
@@ -55,7 +71,7 @@ def test_replay_wrap_and_skin(tmp_path):
         runtime.read_frames(path, 1, None)
 
 
-@pytest.mark.parametrize("kind", [MTP, NEP])
+@pytest.mark.parametrize("kind", _REPRESENTATIONS)
 def test_reference_replay_matches_calibrated_export(kind):
     model = _model(kind)
     rep = model.representation
@@ -77,7 +93,7 @@ def test_reference_replay_matches_calibrated_export(kind):
     assert pressure == pytest.approx(expected[p.virial][0, :3].mean().item() / graph.volume / units.bar)
 
 
-@pytest.mark.parametrize("kind", [MTP, NEP])
+@pytest.mark.parametrize("kind", _REPRESENTATIONS)
 @pytest.mark.parametrize("count,neighbors", [(1, "exact"), (2, "exact"), (2, "full")])
 def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kind, count, neighbors):
     path = tmp_path / "model.pth"
@@ -110,8 +126,16 @@ def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kin
     calls = []
 
     def evaluate_edges(*args):
-        if kind is MTP:
-            assert len(args) == 19 and args[-2:] == ((), True)
+        if kind is not NEP:
+            if kind is MTP:
+                assert len(args) == 19 and args[-2:] == ((), True)
+            elif kind is ACE:
+                assert len(args) == 24 and args[15] == 2
+            elif kind is CACE:
+                assert len(args) == 26 and args[14] == 2
+                assert args[-1].shape == (2, model.representation.descriptor_dim)
+            else:
+                assert len(args) == 26 and args[21] == 2
             ptr, centers, neighbors, diff, types = args[:5]
             assert ptr.tolist() == [0, 1, 2]
             assert ptr.dtype == centers.dtype == neighbors.dtype == torch.int64
@@ -125,11 +149,20 @@ def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kin
         assert diff.dtype == torch.float32
         calls.append((ptr.data_ptr(), centers.data_ptr(), neighbors.data_ptr()))
         energy, grad = reference(runtime.Frame(ptr, centers, neighbors, diff))
+        if kind is CACE:
+            return grad, None
         return [energy, grad] if kind is MTP else [energy, grad, None, None, None, None]
 
-    kernel = SimpleNamespace(evaluate_edges=evaluate_edges)
-    if kind is MTP:
-        backend = runtime.mtp_backend._NATIVE_BACKEND
+    def descriptor(_ptr, centers, neighbors, diff, types, *_):
+        edge = torch.stack((centers, neighbors), 1)
+        return model.representation._descriptor_from_geometry(edge, diff, types)
+
+    kernel = SimpleNamespace(evaluate_edges=evaluate_edges, descriptor=descriptor,
+                             geometry_backward_edges=evaluate_edges)
+    if kind is not NEP:
+        module = {MTP: runtime.mtp_backend, ACE: runtime.ace_backend, CACE: runtime.cace_backend,
+                  DPA4C: runtime.dpa4c_backend}[kind]
+        backend = module._NATIVE_BACKEND
         monkeypatch.setattr(backend, "_load_extension", lambda: kernel)
         monkeypatch.setattr(backend, "support_reason", lambda *_: "")
     else:
@@ -155,6 +188,19 @@ def test_cli_uses_cdesc_arguments_and_times_all_modes(monkeypatch, tmp_path, kin
             assert (measurements["last_configurational_pressure_bar"] is None) == (mode != "pressure")
 
 
+@pytest.mark.skipif(os.getenv("CURATOR_TEST_CUDA") != "1", reason="requires CUDA and nvcc")
+@pytest.mark.parametrize("kind", [ACE, CACE, DPA4C])
+def test_cuda_native_replay_matches_reference(kind, cuda_guard):
+    rep = _model(kind).representation.requires_grad_(False)
+    graph = runtime.prepare(_frames(), rep)
+    expected = runtime.bind_reference(rep, graph)(graph.geometry(1))
+    with torch.no_grad():
+        graph, rep = graph.to(torch.device("cuda")), rep.cuda()
+        actual = runtime.bind_native(rep, graph)(graph.geometry(1))
+        for result, target in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result.cpu(), target, atol=3e-5, rtol=3e-5)
+
+
 def test_guard_respects_idle_device_and_memory_headroom(monkeypatch):
     monkeypatch.delenv("CURATOR_GPU_FRACTION", raising=False)
     monkeypatch.setattr(runtime.subprocess, "check_output",
@@ -175,7 +221,7 @@ def test_guard_respects_idle_device_and_memory_headroom(monkeypatch):
         runtime.guard()
 
 
-@pytest.mark.parametrize("kind", [MTP, NEP])
+@pytest.mark.parametrize("kind", _REPRESENTATIONS)
 def test_exact_compaction_preserves_empty_rows_and_cutoff(kind):
     first = Atoms("OHH", positions=[[0., 0., 0.], [3., 0., 0.], [4.25, 0., 0.]],
                   cell=[15., 15., 15.], pbc=True)
@@ -201,14 +247,14 @@ def test_exact_compaction_preserves_empty_rows_and_cutoff(kind):
 
 
 @pytest.mark.parametrize("kind,options", [
-    (MTP, {}), (MTP, {"cutoff_fn": "cosine"}),
+    (MTP, {}), (MTP, {"cutoff_fn": "cosine"}), (ACE, {}), (CACE, {}), (DPA4C, {}),
     (NEP, {"angular_cutoff": 2.}), (NEP, {"cutoff": 2., "angular_cutoff": 3.}),
 ])
 def test_full_csr_reuses_candidates_across_radial_and_angular_cutoffs(kind, options):
     # Isolated dimers at the inner cutoff, between cutoffs, at the outer
     # cutoff, and in the skin. Motion moves two dimers across a cutoff.
     torch.manual_seed(42)
-    rep = kind(species=["O", "H"], **{"cutoff": 3., **options})
+    rep = _representation(kind, **options)
     pos = [[10. * i + x, 0., 0.] for i, r in enumerate((2., 2.5, 3., 3.125)) for x in (0., r)]
     first = Atoms("OH" * 4, positions=pos)
     second = first.copy()
@@ -239,7 +285,7 @@ def test_full_csr_reuses_candidates_across_radial_and_angular_cutoffs(kind, opti
                                    runtime.outputs((expected, expected_grad), compact, *args))
 
 
-@pytest.mark.parametrize("kind", [MTP, NEP])
+@pytest.mark.parametrize("kind", _REPRESENTATIONS)
 @pytest.mark.parametrize("distance", [0., 3.1, 4.])
 def test_full_csr_without_active_edges(kind, distance):
     rep = _model(kind).representation
@@ -272,7 +318,7 @@ def test_calibrated_edge_scatter_keeps_small_terms():
     assert virial[0].tolist() == [-1.5, -1.5, -1.5]
 
 
-@pytest.mark.parametrize("kind", [MTP, NEP])
+@pytest.mark.parametrize("kind", _REPRESENTATIONS)
 def test_same_kernel_control_preserves_ghost_indices_and_edge_order(kind, monkeypatch):
     from scripts.benchmarks import descriptor_mliap as control
 
@@ -284,7 +330,7 @@ def test_same_kernel_control_preserves_ghost_indices_and_edge_order(kind, monkey
             assert frame.rows.tolist() == [0, 1, 3]
             assert frame.centers.tolist() == [0, 1, 1]
             assert frame.neighbors.tolist() == [1, 2, 0]
-            assert frame.rows.dtype == (torch.int64 if kind is MTP else torch.int32)
+            assert frame.rows.dtype == (torch.int32 if kind is NEP else torch.int64)
             return torch.tensor([1., .5]), frame.diff * 2
 
         return kernel
