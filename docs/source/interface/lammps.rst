@@ -61,7 +61,8 @@ Select a backend
   Python models, selected domain heads and uncertainty.
 * ``--backend torchscript`` runs a single scriptable potential on one
   rank with LibTorch. It requires the CURATOR package and atom IDs.
-* ``--backend native_cuda`` selects the native FP32 MTP or NEP executor.
+* ``--backend native_cuda`` selects the native FP32 executor for supported
+  MTP, NEP, ACE, CACE and DPA4C Nano models.
   It reuses Curator's descriptor CUDA kernels and the Kokkos neighbor
   list. The package includes an ML-IAP fallback by default. Pass
   ``--no-reference-fallback`` to require the native executor.
@@ -79,6 +80,25 @@ Pressure in bar times volume in cubic angstroms divided by 1,602,176.5
 gives the corresponding pair virial in eV. Packages with
 ``atomic_virial`` support ``stress/atom NULL pair`` with equal sharing
 between edge endpoints. No backend provides centroid stress.
+
+Optional native pressure
+------------------------
+
+For a three-dimensional atomic system using the native CUDA Curator pair
+alone, defer the virial transfer until pressure is requested. Use a
+temperature compute for total pressure or ``NULL pair`` for pair pressure.
+
+.. code-block:: text
+
+   compute t all temp
+   compute p all curator/pressure/kk t
+   compute q all curator/pressure/kk NULL pair
+   thermo_style custom step c_t c_p c_q c_q[1] c_q[2] c_q[3] vol
+
+To pass the same pressure to a barostat with fix ID ``barostat``, use
+``fix_modify barostat temp t press p``. Use standard LAMMPS pressure for
+hybrid pair styles, other executors and systems with additional virial
+contributions.
 
 Native MTP and NEP on one node
 ------------------------------

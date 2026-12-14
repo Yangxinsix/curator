@@ -2,7 +2,7 @@
 
 Use `curator-deploy --target lammps` to export a directory. Give LAMMPS
 `model.json` and give `curator-simulate` either that file or its directory.
-The same input works with ML-IAP, TorchScript and the native MTP/NEP CUDA
+The same input works with ML-IAP, TorchScript and the native CUDA
 executor. Keep the manifest and its payloads together.
 
 ## First run with a trained model
@@ -64,7 +64,7 @@ pair style and coefficients again. Keep the same package and element order.
 | --- | --- | --- |
 | `auto` or `mliap` | Python model, PyTorch, ML-IAP with Python and the Curator bridge | CPU or Kokkos CUDA. The default for ensembles, uncertainty and selected domain heads. |
 | `torchscript` | Scripted potential with LibTorch | Single rank. A conservative, scriptable model with one head. Host neighbor construction. The Torch module may run on CPU or CUDA. |
-| `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Supported MTP and NEP configurations. One GPU or experimental [single-node MPI](#native-mtp-and-nep-on-multiple-gpus). |
+| `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Supported MTP, NEP, ACE, CACE and DPA4C Nano configurations. One GPU or experimental [single-node MPI](#native-mtp-and-nep-on-multiple-gpus). |
 
 - The default is ML-IAP. An explicit native export includes a reference
   ML-IAP model unless you pass `--no-reference-fallback`. A launch without
@@ -79,9 +79,9 @@ pair style and coefficients again. Keep the same package and element order.
   checkpoints explicitly. Use the original checkpoints to preserve training
   metadata. When supplying an in-memory potential, make sure it was trained
   without a neighbor cap. That information can be lost in bare weights.
-- The single-model PaiNN, MTP and NEP ML-IAP packages support host MPI with
-  `comm_style brick`, no uncertainty and no selected head. ML-IAP on
-  Kokkos, ensembles, uncertainty and TorchScript require one rank.
+- Single-model PaiNN, MTP, NEP, ACE, CACE and DPA4C ML-IAP packages support
+  host MPI with `comm_style brick`, no uncertainty and no selected head.
+  ML-IAP on Kokkos, ensembles, uncertainty and TorchScript require one rank.
   Check `runtime` in `model.json` for the capabilities of each package.
   The CPU regression covers 1, 2 and 4 ranks on one node.
 - QEq, charge outputs and nonconservative forces are outside this package
@@ -89,15 +89,29 @@ pair style and coefficients again. Keep the same package and element order.
   training-time `max_neighbors`. A system with explicit bonds must retain
   all neighbors via `special_bonds lj/coul 1 1 1`.
 
-Example commands follow. The MTP and NEP model directories must contain
-trained checkpoints. The [descriptor guide](../docs/descriptor_training.md)
-describes the representations and training backends.
+For native CUDA, export a trained FP32 model with one energy head and
+conservative derivatives. The exporter checks each representation before
+writing CDESC parameters. See the [descriptor guide](../docs/descriptor_training.md)
+for training options.
+
+- MTP, ACE and CACE require a Bessel basis with up to 32 radial weights
+  and a cosine or polynomial cutoff. ACE supports `l_max` up to 4 and
+  correlation orders 1–4.
+- CACE requires fixed Bessel frequencies, `l_max` up to 4, embedding
+  dimension 1–4 and up to 32 mixed radial channels. Use a scalar readout
+  with a uniform identity, SiLU or tanh hidden activation.
+- DPA4C supports Nano with `channels=8`, `l_max=2`, `radial_modes=0` and
+  three 96-wide SiLU hidden layers. Select ML-IAP for DPA4C Small.
+
+Use the directory of the corresponding trained model in these examples.
 
 ```bash
 curator-deploy runs/mtp/model_path --target lammps --backend native_cuda \
   --element-types Li O P Fe --target-path runs/lammps-mtp
 curator-deploy runs/nep/model_path --target lammps --backend native_cuda \
   --element-types Li O P Fe --target-path runs/lammps-nep
+curator-deploy runs/dpa4c-nano/model_path --target lammps --backend native_cuda \
+  --element-types Li O P Fe --target-path runs/lammps-dpa4c
 curator-deploy runs/train/model_path --target lammps --backend torchscript \
   --element-types Li O P Fe --target-path runs/lammps-script
 ```
@@ -190,6 +204,47 @@ pickled ML-IAP payloads.
   again for pressure or stress calculations. Curator reports the missing
   output. A successful `run 0` does not establish the scientific suitability
   of a fitted potential for production MD.
+
+### Native CUDA pressure
+
+The standard LAMMPS pressure compute works with all three executors.
+For a three-dimensional atomic system using only the native CUDA Curator
+pair, `curator/pressure/kk` can defer the virial transfer until the first
+pressure request. The following example uses the same temperature compute
+for the pressure and barostat.
+
+```lammps
+compute t all temp
+compute p all curator/pressure/kk t
+fix integrate all npt temp 300 300 0.1 iso 0.0 0.0 1.0
+fix_modify integrate temp t press p
+thermo_style custom step c_t c_p c_p[1] c_p[2] c_p[3] vol
+run 100
+unfix integrate
+thermo_style custom step temp press
+uncompute p
+uncompute t
+```
+
+Use `compute q all curator/pressure/kk NULL pair` to exclude the kinetic
+contribution. Scalar and tensor requests reuse the same global virial
+until the next force evaluation. The MPI path reduces six doubles on the
+host. A simultaneous standard pressure or global energy request retains
+the usual host tally. Set `CURATOR_PRESSURE_TIMING=1` to log refreshes,
+deferred copies and reduction time.
+
+Use standard pressure for hybrid pair styles, additional virials from
+fixes, bonded interactions, long-range solvers or tail corrections.
+A package running its ML-IAP fallback cannot use `curator/pressure/kk`.
+
+To check all five native descriptors and the pressure handoff, run the
+opt-in tests serially on a free GPU with a native CUDA build.
+
+```bash
+CURATOR_TEST_LAMMPS_CUDA=1 CURATOR_LAMMPS_EXECUTABLE=/path/to/lmp \
+  CURATOR_CUDA_MEMORY_FRACTION=0.55 \
+  python -m pytest -q test/mliap/test_lammps_descriptor_cuda.py
+```
 
 ### Uncertainty
 

@@ -70,6 +70,7 @@ Start with a [deployment example](../interface/README.md). Each layer owns a dif
 | Runtime selection | [pair_curator.cpp](../interface/pair_curator.cpp) dispatches the selected model. [curator_model_manifest.cpp](../interface/curator_model_manifest.cpp) independently validates the package for direct LAMMPS runs. |
 | Execution | [TorchScript](../interface/pair_curator_torch.cpp) folds periodic images, [ML-IAP](../curator/simulate/lammps_mliap_interface.py) exchanges features, and [native CUDA](../interface/native/pair_curator_desc_kokkos.cpp) dispatches the model and accumulates observables. |
 | Native CUDA data | The [CDESC reader](../interface/native/curator_cdesc.cpp) validates model fields. The [Kokkos adapter](../interface/native/descriptor_neighbors.cpp) caches the directed neighbor graph and refreshes edge vectors. It preserves ghost indices for LAMMPS reverse communication. |
+| Native CUDA inference | The [model dispatcher](../interface/native/descriptor_model.cpp) evaluates MTP, NEP, ACE, CACE or DPA4C Nano on that graph. The pair style scatters edge derivatives to forces and tallies virials. The optional [pressure compute](../interface/native/compute_curator_pressure_kokkos.cpp) reuses the global virial for each force evaluation. |
 
 ## Training management
 
