@@ -364,6 +364,26 @@ def transform_model_to_direct_force(
     return _transform_model_to_direct_force_impl(model, heads=heads)
 
 
+def restore_checkpoint_force_output(model: torch.nn.Module, checkpoint: Any) -> torch.nn.Module:
+    """Restore a transformed direct head when rebuilding from configuration."""
+    if not isinstance(checkpoint, dict) or checkpoint.get("force_output_strategy") != "direct":
+        return model
+    if not any(isinstance(m, DirectForceOutput) for m in model.output_modules):
+        model = transform_model_to_direct_force(model)
+
+    # Native reconstruction intentionally allows some missing state. Never
+    # deploy a freshly initialized head if the configured output order changed.
+    state = checkpoint.get("state_dict")
+    if state is not None:
+        for i, module in enumerate(model.output_modules):
+            if isinstance(module, DirectForceOutput):
+                for name, _ in module.named_parameters():
+                    key = f"output_modules.{i}.{name}"
+                    if key not in state and "model." + key not in state:
+                        raise ValueError(f"Cannot restore direct force head. Missing parameter {key}.")
+    return model
+
+
 # Wrapper/backend transforms
 def convert_model_wrapper(
     model: torch.nn.Module,
