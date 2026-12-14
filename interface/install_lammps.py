@@ -28,7 +28,7 @@ def _configure(text: str) -> str:
     return text
 
 
-def _apply_patch(patch: Path, target: Path) -> list[str]:
+def _prepare_patch(patch: Path, target: Path) -> tuple[list[str], list[str]]:
     """Allow a pristine or already-patched tree, reject a partial patch."""
     text = patch.read_text()
     old = re.findall(r"^--- a/(src/[^\s]+)", text, re.MULTILINE)
@@ -41,8 +41,8 @@ def _apply_patch(patch: Path, target: Path) -> list[str]:
         forward = subprocess.run([*cmd, "--dry-run"], cwd=target, capture_output=True, text=True)
         if forward.returncode:
             raise ValueError(f"{patch} does not match this LAMMPS tree.\n{forward.stdout}{forward.stderr}")
-        subprocess.run(cmd, cwd=target, check=True)
-    return paths
+        return paths, cmd
+    return paths, []
 
 
 def install(root: Path, target: Path, symlink: bool = False) -> list[str]:
@@ -69,8 +69,16 @@ def install(root: Path, target: Path, symlink: bool = False) -> list[str]:
             raise ValueError(f"Destination outside the LAMMPS tree: {dest}")
 
     installed = ["cmake/CMakeLists.txt"]
-    for patch in manifest["patches"]:
-        installed.extend(_apply_patch(root / patch, target))
+    # Keep patches disjoint so an existing installation can pick up new
+    # bridges independently. Validate every patch before changing any file.
+    patches = [_prepare_patch(root / patch, target) for patch in manifest["patches"]]
+    for paths, _ in patches:
+        if set(paths).intersection(installed):
+            raise ValueError("Curator patches must modify disjoint source files.")
+        installed.extend(paths)
+    for _, command in patches:
+        if command:
+            subprocess.run(command, cwd=target, check=True)
     for entry in files:
         source, dest = root / entry["source"], target / entry["destination"]
         dest.parent.mkdir(parents=True, exist_ok=True)

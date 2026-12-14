@@ -39,6 +39,9 @@ def trees(tmp_path, monkeypatch):
         _write(target / name, "original\n")
         patch += f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-original\n+modified\n"
     _write(root / MANIFEST["patches"][0], patch)
+    name = "src/KOKKOS/mliap_unified_kokkos.cpp"
+    _write(target / name, "upstream\n")
+    _write(root / MANIFEST["patches"][1], f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-upstream\n+fp32\n")
     return root, target
 
 
@@ -72,17 +75,29 @@ def test_install_is_repeatable_and_supports_symlinks(trees):
             assert dest.is_symlink() == bool(options)
             assert dest.read_bytes() == (root / item["source"]).read_bytes()
         assert (target / "src/comm_brick.cpp").read_text() == "modified\n"
+        assert (target / "src/KOKKOS/mliap_unified_kokkos.cpp").read_text() == "fp32\n"
         cmake = (target / "cmake/CMakeLists.txt").read_text()
         assert cmake.count("  CURATOR\n") == cmake.count("include(Packages/Curator)") == 1
         assert cmake.index("include(Packages/Curator)") < cmake.index("GenerateStyleHeaders")
 
 
-@pytest.mark.parametrize("conflict", ["partial", "version", "missing", "legacy"])
+def test_upgrade_installs_only_new_kokkos_bridge(trees):
+    root, target = trees
+    _install(root, target)
+    bridge = target / "src/KOKKOS/mliap_unified_kokkos.cpp"
+    _write(bridge, "upstream\n")
+    _install(root, target)
+    assert bridge.read_text() == "fp32\n"
+
+
+@pytest.mark.parametrize("conflict", ["partial", "version", "missing", "legacy", "bridge"])
 def test_preflight_rejects_inconsistent_tree_before_writes(trees, conflict):
     root, target = trees
     cmake = target / "cmake/CMakeLists.txt"
     if conflict == "partial":
         _write(target / "src/comm_brick.cpp", "modified\n")
+    elif conflict == "bridge":
+        _write(target / "src/KOKKOS/mliap_unified_kokkos.cpp", "incompatible\n")
     elif conflict == "version":
         _write(target / "src/version.h", "#define LAMMPS_VERSION 0\n")
     elif conflict == "missing":

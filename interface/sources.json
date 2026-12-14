@@ -1,6 +1,9 @@
 {
   "version": 1,
-  "patches": ["interface/patches/lammps-kokkos.patch"],
+  "patches": [
+    "interface/patches/lammps-kokkos.patch",
+    "interface/patches/lammps-kokkos-edge-forces.patch"
+  ],
   "files": [
     {"source": "interface/curator_cuda.h", "destination": "src/CURATOR/curator_cuda.h", "module": "core"},
     {"source": "interface/pair_curator.cpp", "destination": "src/CURATOR/pair_curator.cpp", "module": "core"},

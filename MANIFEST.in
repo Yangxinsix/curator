@@ -9,6 +9,7 @@ include interface/install_lammps.py interface/build_patch.py interface/sources.j
 include interface/README.md interface/SPACK_INSTALL_LAMMPS_CURATOR*.md interface/spack/README.md
 include interface/patch_lammps.sh interface/spack/rebuild_curator_pytorch_patch.sh
 include interface/cmake/Curator.cmake interface/patches/lammps-kokkos.patch
+include interface/patches/lammps-kokkos-edge-forces.patch
 include interface/curator_cuda.h
 include interface/native/curator_cdesc.cpp interface/native/curator_cdesc.h
 include interface/curator_model_manifest.cpp interface/curator_model_manifest.h

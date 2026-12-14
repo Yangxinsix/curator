@@ -112,6 +112,35 @@ def test_eatoms_follow_neighbor_list_and_detect_short_force_buffer():
     assert len(captured) == 1
 
 
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("bridge,dtype,expected", [
+    (True, torch.float32, torch.float32),
+    (True, torch.float64, torch.float64),
+    (False, torch.float32, torch.float64),
+])
+def test_cuda_edge_writeback_dispatch_without_a_device(monkeypatch, ordered, bridge, dtype, expected):
+    # Stand in for device storage while exercising dtype and stream dispatch on CPU.
+    class DeviceBuffer(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    syncs, double, single = [], [], []
+    monkeypatch.setattr(torch.cuda, "synchronize", syncs.append)
+    data = SimpleNamespace(eflag=0, npairs=2, update_pair_forces=double.append)
+    if bridge:
+        data.update_pair_forces_float32 = single.append
+    forces = torch.arange(6, dtype=dtype).view(3, 2).T.as_subclass(DeviceBuffer)
+    output = {p.atomic_energy: torch.zeros(2), p.edge_forces: forces}
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    adapter._write_core_outputs(data, output, 2, stream_ordered=ordered)
+    assert bool(single) == (expected == torch.float32)
+    result, = single + double
+    assert result.dtype == expected and result.is_contiguous()
+    assert torch.equal(result, forces)
+    assert len(syncs) == (0 if ordered else 2)
+
+
 @pytest.mark.parametrize("eflag", [0, 1, 2, 3])
 def test_energy_tallies_respect_lammps_flags_and_use_double_accumulation(eflag):
     adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])

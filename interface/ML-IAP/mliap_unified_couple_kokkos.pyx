@@ -129,6 +129,7 @@ cdef extern from "mliap_unified_kokkos.h" namespace "LAMMPS_NS":
 
     cdef void update_pair_energy(MLIAPDataKokkosDevice *, double *) except +
     cdef void update_pair_forces(MLIAPDataKokkosDevice *, double *) except +
+    cdef void curator_update_pair_forces_float32(MLIAPDataKokkosDevice *, const float *) except +
 
 
 LOADED_MODEL = None
@@ -213,17 +214,19 @@ cdef class MLIAPDataPy:
     def kokkos_cuda_stream(self):
         return int(self.data.get_kokkos_cuda_stream())
 
-    cdef uintptr_t _device_pointer(self, values, shape) except *:
+    cdef uintptr_t _device_pointer(self, values, shape, bint fp32=False) except *:
         if not self.is_cuda:
             raise ValueError("Device writeback requested for host ML-IAP data")
         if tuple(values.shape) != shape:
             raise ValueError(f"Expected ML-IAP CUDA buffer shape {shape}")
         if hasattr(values, "data_ptr"):
-            if not values.is_cuda or values.dtype != torch.float64 or not values.is_contiguous():
-                raise ValueError("Expected contiguous float64 CUDA tensor")
+            dtype = torch.float32 if fp32 else torch.float64
+            if not values.is_cuda or values.dtype != dtype or not values.is_contiguous():
+                raise ValueError(f"Expected contiguous {dtype} CUDA tensor")
             return values.data_ptr()
-        if cupy is None or not isinstance(values, cupy.ndarray) or values.dtype != np.float64 or not values.flags.c_contiguous:
-            raise ValueError("Expected contiguous float64 CUDA array")
+        dtype = np.float32 if fp32 else np.float64
+        if cupy is None or not isinstance(values, cupy.ndarray) or values.dtype != dtype or not values.flags.c_contiguous:
+            raise ValueError(f"Expected contiguous {dtype} CUDA array")
         return values.data.ptr
 
     def update_pair_energy_cpu(self, eij):
@@ -267,6 +270,13 @@ cdef class MLIAPDataPy:
             return
         ptr = self._device_pointer(fij, (self.npairs, 3))
         update_pair_forces(self.data, <double*>ptr)
+
+    def update_pair_forces_float32(self, fij):
+        cdef uintptr_t ptr
+        if self.npairs == 0:
+            return
+        ptr = self._device_pointer(fij, (self.npairs, 3), True)
+        curator_update_pair_forces_float32(self.data, <const float*>ptr)
 
     def update_pair_forces(self, fij):
         if self.is_cuda:
