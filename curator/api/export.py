@@ -173,16 +173,19 @@ def deploy(
     uncertainty specification. Mahalanobis fitting requires a reference dataset.
     For a complete LAMMPS package use format="lammps" with a directory or a
     manifest filename. artifacts.model points to the published manifest.
+    Use format="cdesc" for the raw tensor file in model species order.
     """
-    from ..commands.deploy import _resolve_target_path, deploy as export_model, resolve_uncertainty_spec
+    from ..commands.deploy import (
+        _check_cdesc_request, _resolve_target_path, deploy as export_model, resolve_uncertainty_spec,
+    )
 
     paths = as_list(model)
     if not paths or not all(isinstance(path, (str, Path)) and str(path).strip() for path in paths):
         raise ValueError("Supply one or more model paths.")
     sources = [str(Path(path).expanduser()) if str(path).startswith("~") else str(path) for path in paths]
     format = format.strip().lower().replace("_", "-")
-    if format not in {"torchscript", "python-object", "mliap", "lammps"}:
-        raise ValueError("format must be torchscript, python-object, mliap, or lammps.")
+    if format not in {"torchscript", "python-object", "mliap", "cdesc", "lammps"}:
+        raise ValueError("format must be torchscript, python-object, mliap, cdesc or lammps.")
     package = format == "lammps"
     if not package and (backend != "auto" or head is not None or not reference_fallback):
         raise ValueError("backend, head and reference_fallback require format='lammps'.")
@@ -192,12 +195,14 @@ def deploy(
         raise ValueError("Only native_cuda supports disabling reference fallback.")
     if head is not None and (type(head) is not int or head < 0 or backend not in {"auto", "mliap"}):
         raise ValueError("head must be a non-negative domain ID for ML-IAP.")
+    cdesc = format == "cdesc"
     mliap = format == "mliap"
     python_object = format == "python-object"
     if isinstance(element_types, str) or (mliap and not element_types):
         raise ValueError("Supply --element-types as a list of symbols in LAMMPS type order for --mliap.")
     target = Path(_resolve_target_path(
-        str(out) if out is not None else "compiled_model.pt", lammps_mliap=mliap, python_object=python_object,
+        str(out) if out is not None else "compiled_model.pt",
+        lammps_mliap=mliap, python_object=python_object, lammps_desc=cdesc,
     )).expanduser()
     if package:
         from ..simulate.lammps_package import manifest_path
@@ -217,6 +222,8 @@ def deploy(
         dataset=str(dataset) if dataset is not None else None,
         lammps_mliap=mliap or package, python_object=python_object,
     )
+    if cdesc:
+        _check_cdesc_request(sources, spec, element_types)
     if backend in {"torchscript", "native_cuda"} and (
         len(sources) > 1 or (spec or {}).get("method", "none") != "none"
     ):
@@ -225,7 +232,7 @@ def deploy(
     if not dry_run:
         options = dict(
             model_path=sources, device=device, load_weights_only=load_weights_only,
-            cfg_path=cfg, lammps_mliap=mliap, python_object=python_object,
+            cfg_path=cfg, lammps_mliap=mliap, python_object=python_object, lammps_desc=cdesc,
             element_types=list(element_types) if element_types else None, uncertainty_spec=spec,
         )
         if package:

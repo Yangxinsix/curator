@@ -39,7 +39,7 @@ def inspect_main(argv=None):
     models = sub.add_parser("models", help="List available foundation model specifications offline")
     models.add_argument("--elements", nargs="+")
     models.add_argument("--backend")
-    model = sub.add_parser("model", help="Inspect a model identifier, checkpoint or training run")
+    model = sub.add_parser("model", help="Inspect a model ID, checkpoint, run, LAMMPS package or CDESC file")
     model.add_argument("model")
     model.add_argument("--load", action="store_true", help="Load trusted local weights for a deeper probe")
     for command in (dataset, buckets, models, model):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from curator.api import convert_checkpoint, deploy
+from curator.api import convert_checkpoint, deploy, inspect_model, load_model
 from curator.commands.convert import convert_main
 from curator.commands.deploy import deploy_main
 
@@ -192,6 +192,64 @@ def test_lammps_json_preview_and_manifest_publish(tmp_path, capsys):
     before = path.read_bytes()
     info = read_manifest(path)
     assert info["backend"] == "native_cuda" and "fallback" not in info
+    inspection = inspect_model(out)
+    assert inspection == inspect_model(path)
+    assert inspection["kind"] == "lammps" and not inspection["loaded"]
+    assert inspection["architecture"] == "mtp" and inspection["species"] == ["Si"]
+    with pytest.raises(ValueError, match="original checkpoint"):
+        load_model(path)
     with pytest.raises(FileExistsError):
         deploy(source, format="lammps", out=out)
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("flags", [["--format", "cdesc"], ["--lammps-desc"]])
+def test_raw_cdesc_preview_and_conflicting_flags(tmp_path, capsys, monkeypatch, flags):
+    monkeypatch.chdir(tmp_path)
+    argv = ["input.ckpt", *flags, "--dry-run", "--json"]
+    assert deploy_main(argv) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == deploy("input.ckpt", format="cdesc", dry_run=True)
+    assert result["artifacts"]["model"] == "curator_desc_model.cdesc"
+    for extra in (["--mliap"], ["--uncertainty", "ensemble"], ["--element-types", "O"]):
+        assert deploy_main([*argv, *extra]) != 0
+        assert not json.loads(capsys.readouterr().out)["ok"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_cdesc_inspection_matches_package_and_rejects_corruption(tmp_path, capsys, monkeypatch):
+    import torch
+    from curator.commands.tools import inspect_main
+    from curator.layer import GradientOutput, PairwiseDistance
+    from curator.model import MTP, NeuralNetworkPotential
+
+    model = NeuralNetworkPotential(MTP(cutoff=4., n_max=2, max_level=8, species=["Si", "O"]),
+                                   [PairwiseDistance()], [GradientOutput()])
+    source, raw, package = tmp_path / "model.pth", tmp_path / "raw.cdesc", tmp_path / "bundle"
+    torch.save(model.float().eval(), source)
+    deploy(source, format="lammps", backend="native_cuda", out=package, element_types=["Si", "O"])
+    capsys.readouterr()
+    assert deploy_main([str(source), "--lammps-desc", "-o", str(raw), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["artifacts"]["model"] == str(raw)
+    assert raw.read_bytes() == next(package.glob("*.cdesc")).read_bytes()
+    with pytest.raises(FileExistsError):
+        deploy(source, format="cdesc", out=raw)
+
+    monkeypatch.setattr(torch, "load", lambda *a, **kw: pytest.fail("inspection unpickled a model"))
+    assert inspect_main(["model", str(raw), "--json"]) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["kind"] == "cdesc" and not parsed["loaded"]
+    packaged = inspect_model(package)
+    assert packaged["species"] == ["Si", "O"]
+    assert parsed["species"] == packaged["model_species"] == ["O", "Si"]
+    assert packaged["fallback"] == "mliap"
+    for key in ("parameter_sha256", "cutoff", "architecture", "backend"):
+        assert parsed[key] == packaged[key]
+    with pytest.raises(ValueError, match="original checkpoint"):
+        load_model(raw)
+    raw.write_bytes(raw.read_bytes()[:-1])
+    with pytest.raises(ValueError):
+        inspect_model(raw)
+    next(package.glob("*.cdesc")).write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="checksum"):
+        inspect_model(package)

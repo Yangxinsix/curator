@@ -97,3 +97,37 @@ curator-deploy model.ckpt --target lammps --element-types Si --out potential --j
 ```
 
 The equivalent Python call is `curator.api.deploy("model.ckpt", format="lammps", element_types=["Si"], out="potential")`. Keep the payloads next to the returned `artifacts.model` manifest. Use a fresh manifest name for each export. See the [LAMMPS interface](../interface/README.md) for executor selection and supported models.
+
+`curator-inspect model potential --json` verifies the manifest and the checksums
+of the declared payloads, including any ML-IAP fallback. It reports the executor,
+species order and cutoff without deserializing the model. If the package shares
+a directory with a training run, pass the explicit path to `model.json`.
+
+For a supported FP32 native descriptor, use the raw format to inspect or
+exchange tensors independently of the deployment package.
+
+```bash
+curator-deploy descriptor.ckpt --format cdesc --out descriptor.cdesc --json
+curator-inspect model descriptor.cdesc --json
+```
+
+The existing `--lammps-desc` flag is an alias for `--format cdesc`. The Python
+equivalents are `curator.api.deploy("descriptor.ckpt", format="cdesc", out="descriptor.cdesc")`
+and `curator.api.inspect_model("descriptor.cdesc")`. Raw files use the model's
+species order and hold a single potential. Use the complete LAMMPS package
+to set a different atom type order or include a reference executor.
+Use the original checkpoint with `curator-predict`.
+
+To access the tensors directly, import `read_cdesc` and `write_cdesc` from
+`curator.model.descriptor.cdesc`. The writer calculates the parameter digest
+from the supplied tensors. Omit the stored checksum when writing an updated
+copy.
+
+```python
+from curator.model.descriptor.cdesc import read_cdesc, write_cdesc
+
+record = read_cdesc("descriptor.cdesc")
+fields = {key: value for key, value in record["fields"].items() if key != "parameter_sha256"}
+digest = write_cdesc("copy.cdesc", record["model_kind"], record["species"], fields)
+assert digest == record["parameter_sha256"]
+```

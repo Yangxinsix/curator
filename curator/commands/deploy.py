@@ -25,12 +25,25 @@ def _as_plain_mapping(spec: Optional[Any]) -> dict:
     return dict(spec)
 
 
-def _resolve_target_path(target_path: str, *, lammps_mliap: bool, python_object: bool = False) -> str:
+def _resolve_target_path(
+    target_path: str, *, lammps_mliap: bool, python_object: bool = False, lammps_desc: bool = False,
+) -> str:
+    if lammps_desc and target_path == "compiled_model.pt":
+        return "curator_desc_model.cdesc"
     if python_object and target_path == "compiled_model.pt":
         return "python_model.pth"
     if lammps_mliap and target_path == "compiled_model.pt":
         return "mliap_model.pt"
     return target_path
+
+
+def _check_cdesc_request(sources, uncertainty_spec, element_types) -> None:
+    if len(sources) != 1 or (uncertainty_spec or {}).get("method", "none") != "none":
+        raise ValueError("Raw CDESC requires one potential without uncertainty.")
+    if element_types is not None:
+        raise ValueError("Raw CDESC uses the trained species order. Use --target lammps for --element-types.")
+    if _jax_input(sources[0]):
+        raise ValueError("Raw CDESC requires a supported Torch descriptor model.")
 
 
 def resolve_uncertainty_spec(
@@ -153,7 +166,7 @@ def _parse_args(argv: Optional[List[str]] = None):
         default="compiled_model.pt",
         help="Output path for the exported model; if left unchanged, --mliap rewrites compiled_model.pt to mliap_model.pt",
     )
-    parser.add_argument("--format", help="torchscript (default), python-object, mliap or lammps.")
+    parser.add_argument("--format", help="torchscript (default), python-object, mliap, cdesc or lammps.")
     parser.add_argument("--json", action="store_true", help="Emit a single JSON result on stdout.")
     parser.add_argument("--dry-run", action="store_true", help="Preview export without loading weights or writing files.")
     parser.add_argument("--device", type=str, default=None, help="Model loading device for export (default: cpu)")
@@ -167,6 +180,7 @@ def _parse_args(argv: Optional[List[str]] = None):
     parser.add_argument("--head", type=int, help="Domain ID for a multi-domain ML-IAP package")
     parser.add_argument("--no-reference-fallback", action="store_true",
                         help="Omit the ML-IAP reference payload for a native CUDA package")
+    parser.add_argument("--lammps-desc", action="store_true", help="Alias for --format cdesc (raw native tensor file)")
     parser.add_argument("--mliap", action="store_true", help="Export an mliap unified model instead of TorchScript pair_style curator output")
     parser.add_argument("--python-object", action="store_true", help="Save a Python torch model object instead of TorchScript; useful for curator-simulate uncertainty callbacks")
     parser.add_argument("--element-types", type=str, nargs="+", default=None, help="Element symbols in LAMMPS type order; required when --mliap is set")
@@ -175,8 +189,8 @@ def _parse_args(argv: Optional[List[str]] = None):
     args = parser.parse_args(argv)
     if args.format == "lammps" and not args.target:
         args.format, args.target = None, "lammps"
-    if args.target and (args.mliap or args.python_object or args.format is not None):
-        parser.error("--target lammps cannot be combined with --mliap, --python-object or --format")
+    if args.target and (args.mliap or args.python_object or args.lammps_desc or args.format is not None):
+        parser.error("--target lammps cannot be combined with --mliap, --lammps-desc, --python-object or --format")
     if not args.target and (args.backend or args.head is not None or args.no_reference_fallback):
         parser.error("--backend, --head and --no-reference-fallback require --target lammps")
     if args.no_reference_fallback and args.backend != "native_cuda":
@@ -309,8 +323,12 @@ def deploy_main(argv: Optional[List[str]] = None) -> Union[int, Path]:
     def export():
         from ..api.export import deploy as export_model
 
-        if sum((args.mliap, args.python_object, args.format is not None)) > 1:
-            raise ValueError("Choose only one of --format, --mliap or --python-object.")
+        formats = [name for name, enabled in (
+            (args.format, args.format is not None), ("mliap", args.mliap),
+            ("python-object", args.python_object), ("cdesc", args.lammps_desc),
+        ) if enabled]
+        if len(formats) > 1:
+            raise ValueError("Choose only one of --format, --mliap, --lammps-desc or --python-object.")
         if not args.dry_run and not args.json:
             prepare_cli_environment()
             ensure_cli_stream_logger(log)
@@ -319,7 +337,7 @@ def deploy_main(argv: Optional[List[str]] = None) -> Union[int, Path]:
             backend=args.backend or "auto",
             head=args.head,
             reference_fallback=not args.no_reference_fallback,
-            format=args.target or args.format or ("mliap" if args.mliap else "python-object" if args.python_object else "torchscript"),
+            format=args.target or (formats[0] if formats else "torchscript"),
             out=args.target_path,
             device=args.device or "cpu",
             load_weights_only=args.load_weights_only,
@@ -374,6 +392,7 @@ def deploy(
     head: Optional[int] = None,
     reference_fallback: bool = True,
     replace_manifest: bool = True,
+    lammps_desc: bool = False,
 ):
     ensure_resolvers()
     ensure_torch_safe_globals()
@@ -388,7 +407,7 @@ def deploy(
     package = target == "lammps"
     if target is not None and not package:
         raise ValueError(f"Unknown deploy target {target!r}")
-    if package and (lammps_mliap or python_object or return_model):
+    if package and (lammps_mliap or python_object or lammps_desc or return_model):
         raise ValueError("LAMMPS package deployment returns the manifest path and requires no legacy flags.")
     if not package and (backend != "auto" or head is not None or not reference_fallback):
         raise ValueError("A deployment backend, head or reference fallback requires target='lammps'.")
@@ -396,10 +415,12 @@ def deploy(
         raise ValueError("Only native_cuda deployments support disabling reference fallback.")
     if package and target_path == "compiled_model.pt":
         target_path = "lammps_model"
-    if python_object and lammps_mliap:
-        raise ValueError("python_object cannot be combined with lammps_mliap.")
+    if sum((python_object, lammps_mliap, lammps_desc)) > 1:
+        raise ValueError("Choose only one of python_object, lammps_mliap and lammps_desc.")
 
-    target_path = _resolve_target_path(target_path, lammps_mliap=lammps_mliap, python_object=python_object)
+    target_path = _resolve_target_path(
+        target_path, lammps_mliap=lammps_mliap, python_object=python_object, lammps_desc=lammps_desc,
+    )
 
     cfg = None
     cfg_uncertainty_spec = None
@@ -416,15 +437,17 @@ def deploy(
     )
 
     sources = model_path if isinstance(model_path, (list, tuple)) else [model_path]
+    if lammps_desc:
+        _check_cdesc_request(sources, uncertainty_spec, element_types)
     if package and any(_jax_input(source) for source in sources):
         if len(sources) != 1 or load_weights_only:
             raise ValueError("JAX deployment expects one JAX checkpoint or run, without --load_weights_only.")
         models = [_load_jax_potential(sources[0])]
     else:
         models = load_models(
-            model_path, device="cpu" if package and device is None else device,
+            model_path, device="cpu" if (package or lammps_desc) and device is None else device,
             load_compiled=False, load_weights_only=load_weights_only, cfg=cfg,
-            require_full_neighbors=package,
+            require_full_neighbors=package or lammps_desc,
         )
     uncertainty_method = str((uncertainty_spec or {}).get("method", "none")).strip().lower()
     if len(models) > 1:
@@ -434,6 +457,12 @@ def deploy(
         )
     else:
         model = models[0]
+
+    if lammps_desc:
+        from ..model.descriptor.cdesc import export_cdesc, read_cdesc
+
+        export_cdesc(model.eval(), target_path)
+        return read_cdesc(target_path) if return_model else None
 
     if uncertainty_method not in ("", "none", "null"):
         log.info("Preparing deploy uncertainty via unified registry: %s", uncertainty_method)

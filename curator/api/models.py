@@ -77,6 +77,31 @@ def _run_checkpoint(run: Path, metadata: dict, training: dict) -> Path:
     raise FileNotFoundError(f"No model found in run directory {run}.")
 
 
+def _deployment_info(path: Path) -> dict:
+    """Validate a deployment file without unpickling any Torch payload."""
+    if path.suffix == ".json":
+        from curator.simulate.lammps_package import read_manifest
+
+        package = read_manifest(path)
+        return dict(
+            kind="lammps", format="lammps", version=package["version"], backend=package["backend"],
+            path=str(path), architecture=package.get("family"), species=package["species"],
+            model_species=package.get("model_species", package["species"]), cutoff=package["cutoff"],
+            dtype=package.get("dtype", "float32"), capabilities=package["capabilities"],
+            parameter_sha256=package.get("parameter_sha256"), fallback=package.get("fallback", {}).get("backend"),
+        )
+
+    from curator.model.descriptor.cdesc import read_cdesc
+
+    raw = read_cdesc(path)
+    return dict(
+        kind="cdesc", format="cdesc", version=raw["version"], backend="native_cuda",
+        path=str(path), size_bytes=path.stat().st_size, architecture=raw["model_kind"],
+        species=raw["species"], cutoff=raw["fields"]["cutoff"].item(), dtype="float32",
+        parameter_sha256=raw["parameter_sha256"],
+    )
+
+
 def _model_info(model: str | Path) -> dict:
     if isinstance(model, str):
         if not model.strip():
@@ -86,6 +111,10 @@ def _model_info(model: str | Path) -> dict:
             return _external_info(model)
     path = Path(model).expanduser().resolve()
     info = {}
+    # A run can also contain an exported package. Keep checkpoint selection
+    # for run directories, and accept the explicit model.json in either case.
+    if path.is_dir() and not (path / "manifest.json").is_file() and (path / "model.json").is_file():
+        path = path / "model.json"
     if path.is_dir():
         from curator.core.artifacts import read_json, training_section
 
@@ -104,9 +133,11 @@ def _model_info(model: str | Path) -> dict:
         return _external_info(model)
     if not path.is_file():
         raise FileNotFoundError(f"Model file not found: {path}")
+    if path.suffix in {".json", ".cdesc"}:
+        return _deployment_info(path)
     kind = {".pt": "compiled", ".pth": "checkpoint", ".ckpt": "checkpoint", ".npz": "jax"}.get(path.suffix)
     if kind is None:
-        raise ValueError(f"Expected a .ckpt, .pth, .pt or .npz model, got {path}.")
+        raise ValueError(f"Expected a .ckpt, .pth, .pt, .npz, .cdesc or LAMMPS model, got {path}.")
     info.setdefault("kind", kind)
     info.update(path=str(path), size_bytes=path.stat().st_size, backend="jax" if kind == "jax" else "torch",
                 format="torchscript" if kind == "compiled" else kind)
@@ -162,6 +193,7 @@ def inspect_model(model, *, load: bool = False) -> dict:
     By default Torch files are identified by filename and run metadata only.
     Set load=True only for trusted local Torch files. Loading can execute Python
     code from the checkpoint. JAX inspection reads only non-pickle NPZ metadata.
+    LAMMPS package checksums and raw CDESC files are verified without unpickling.
     """
     if not isinstance(load, bool):
         raise TypeError("load must be a boolean.")
@@ -204,6 +236,8 @@ def load_model(model, *, device="cpu") -> nn.Module:
             from curator.utils import load_model as load_torch
 
             info = _model_info(item)
+            if info["kind"] in {"lammps", "cdesc"}:
+                raise ValueError("Inspect deployment artifacts with inspect_model. Use the original checkpoint for prediction.")
             if info["backend"] == "jax":
                 raise ValueError("Use the JAX evaluation backend for JAX checkpoints.")
             source = info["adapter_spec"] if "adapter_spec" in info else Path(info["path"])
