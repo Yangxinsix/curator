@@ -20,7 +20,7 @@ def test_config_and_optional_server(tmp_path):
     tools = asyncio.run(server.build_server().list_tools())
     names = [tool.name for tool in tools]
     assert len(names) == len(set(names))
-    assert {"curator_evaluate", "start_train_model", "deploy_model", "predict_model"} <= set(names)
+    assert {"curator_evaluate", "start_train_model", "deploy_model", "predict_model", "inspect_dataset", "select"} <= set(names)
 
 
 def test_evaluate_dispatch(monkeypatch):

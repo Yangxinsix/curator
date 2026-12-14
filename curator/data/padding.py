@@ -9,6 +9,7 @@ import torch
 from curator.core.batching import Bucket, smallest_bucket
 from . import properties as p
 from .atoms_data import is_atomwise_target
+from .collate_atoms_data import _HESSIAN_FIELDS, _PROJECTION_FIELDS
 
 
 _NODE = {p.node_embedding, p.node_vect, p.domain_atom, p.atomic_charge}
@@ -30,6 +31,30 @@ def _extent(key, graphs, atoms, edges):
     if key in _GRAPH or key in p._GRAPH_FIELDS:
         return graphs
     return None
+
+
+def _pad_hessian(key, value, atoms, extra):
+    """Pad a collated Hessian once, preserving the leading probe dimension."""
+    if not key.endswith(_HESSIAN_FIELDS) or not torch.is_tensor(value):
+        raise ValueError(f"Cannot pad {key}. Supply dense Hessians or projected labels and probes.")
+    if key.endswith(p.energy_hessian):
+        if value.shape != (atoms, 3, atoms, 3):
+            raise ValueError(f"{key} must have shape [{atoms}, 3, {atoms}, 3]")
+        return torch.nn.functional.pad(value, (0, 0, 0, extra, 0, 0, 0, extra))
+    if value.ndim != 3 or not value.shape[0] or value.shape[1:] != (atoms, 3):
+        raise ValueError(f"{key} must have shape [num_probes, {atoms}, 3]")
+    return torch.nn.functional.pad(value, (0, 0, 0, extra))
+
+
+def _physical_value(key, value, graphs, atoms, edges, *, target=False):
+    if key.endswith(p.energy_hessian):
+        return value[:atoms, :, :atoms, :]
+    if key.endswith(_PROJECTION_FIELDS):
+        return value[:, :atoms, :]
+    count = _extent(key, graphs, atoms, edges)
+    if count is None:
+        return value[:graphs] if target else value
+    return value[:count]
 
 
 def prepare_padded_edges(data, cutoff):
@@ -72,14 +97,13 @@ def micro_pad(batch, atom_multiple=64, edge_multiple=512, *, buckets=None, cutof
     Explicit buckets reserve a final graph and an endpoint at every shape.
     Without buckets, retain v2's round-to-multiple behavior, including the
     no-op when both dimensions already fit. Labels use the same padded storage
-    at the top level and under targets. Validity is True on real observations.
+    at the top level and under targets. Dense Hessians grow quadratically
+    with atom capacity. Projected labels and probes grow only linearly.
     """
     if "node_mask" in batch or "edge_mask" in batch:
         raise ValueError("Batch already has a node or edge mask")
     if p.edge_idx not in batch:
         raise ValueError("Micro-padding requires precomputed edge_idx")
-    if any("energy_hessian" in key for key in batch):
-        raise ValueError("Micro-padding does not support Hessian targets")
 
     g, n, e = batch[p.n_atoms].numel(), len(batch[p.Z]), len(batch[p.edge_idx])
     if not g or not n:
@@ -101,9 +125,13 @@ def micro_pad(batch, atom_multiple=64, edge_multiple=512, *, buckets=None, cutof
     data = dict(batch)
     targets = batch.get("targets", {})
     for key, value in batch.items():
-        if not torch.is_tensor(value) or not value.ndim or key in targets:
+        if key in targets:
             continue
-        if key in (p.n_atoms, p.n_pairs):
+        if p.energy_hessian in key:
+            data[key] = _pad_hessian(key, value, n, dn)
+        elif not torch.is_tensor(value) or not value.ndim:
+            continue
+        elif key in (p.n_atoms, p.n_pairs):
             data[key] = _append(value, dg)
             data[key][-1] = dn if key == p.n_atoms else de
         elif key == p.image_idx:
@@ -130,6 +158,9 @@ def micro_pad(batch, atom_multiple=64, edge_multiple=512, *, buckets=None, cutof
     if "targets" in batch:
         padded = {}
         for key, value in targets.items():
+            if p.energy_hessian in key:
+                padded[key] = _pad_hessian(key, value, n, dn)
+                continue
             count = _extent(key, dg, dn, de)
             padded[key] = _append(value, dg if count is None else count)
         data["targets"] = padded
@@ -166,6 +197,8 @@ def physical_batch(data):
     g, n, e = counts
     physical = dict(data)
     for key, value in data.items():
+        if key in (p.energy_hessian_sampled, p.energy_hessian_sample_indices) and isinstance(value, list):
+            physical[key] = value[:g]
         if not torch.is_tensor(value) or not value.ndim:
             continue
         if key in (p.cell, p.pbc):
@@ -174,9 +207,7 @@ def physical_batch(data):
         elif key == "_edge_ptr":
             physical[key] = value[:n + 1]
         else:
-            count = _extent(key, g, n, e)
-            if count is not None:
-                physical[key] = value[:count]
+            physical[key] = _physical_value(key, value, g, n, e)
     for key in ("task", "meta"):
         if key in data:
             physical[key] = data[key][:g]
@@ -185,8 +216,7 @@ def physical_batch(data):
     if "targets" in data:
         physical["targets"] = {}
         for key, value in data["targets"].items():
-            count = _extent(key, g, n, e)
-            physical["targets"][key] = value[:g if count is None else count]
+            physical["targets"][key] = _physical_value(key, value, g, n, e, target=True)
             if data.get(key) is value:
                 physical[key] = physical["targets"][key]
     for key in ("graph_mask", "node_mask", "edge_mask"):

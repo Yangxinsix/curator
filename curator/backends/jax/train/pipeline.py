@@ -1,6 +1,8 @@
 """Host-side domain sampling, optional teacher labels and calibration."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+
+from curator.core.bucketing import BucketPlan, auto_options, plan_buckets
 
 from .. import data
 from ..tasks import distill
@@ -46,24 +48,33 @@ class Stream:
     teacher: object
     num_probes: int | None
     sampling: dict | None
+    bucket_plans: dict[str, BucketPlan] = field(default_factory=dict)
 
     def identity(self):
         cfg = self.domain.config
-        return dict(shuffle_seed=self.seed, batch_size=self.size, sampling=self.sampling,
-                    buckets=[asdict(b) for b in self.buckets], **self.budgets,
-                    bucket_width=cfg.get("bucket_width"), bucket_by_pbc=cfg.get("bucket_by_pbc", False),
-                    weight=self.domain.weight, distillation=self.teacher.identity if self.teacher else None)
+        sampler = dict(shuffle_seed=self.seed, batch_size=self.size, sampling=self.sampling,
+                       buckets=[asdict(b) for b in self.buckets], **self.budgets,
+                       bucket_width=cfg.get("bucket_width"), bucket_by_pbc=cfg.get("bucket_by_pbc", False),
+                       weight=self.domain.weight, distillation=self.teacher.identity if self.teacher else None)
+        # Keep the exact pre-bucketing identity for default and manual capacities.
+        if self.bucket_plans:
+            sampler["bucketing"] = {split: plan.identity() for split, plan in self.bucket_plans.items()}
+        return sampler
 
     def plan(self, epoch):
+        if self.bucket_plans:
+            return self.bucket_plans["train"].batches(seed=self.seed, epoch=epoch)
         cfg = self.domain.config
         return data.plan(self.domain.train, self.size, self.buckets, seed=self.seed,
                          epoch=epoch, bucket_width=cfg.get("bucket_width"),
                          bucket_by_pbc=cfg.get("bucket_by_pbc", False), **self.budgets)
 
     def batch(self, indices, targets, step, training=True):
-        source = self.domain.train if training else self.domain.validation
+        split = "train" if training else "validation"
+        source = getattr(self.domain, split)
         frames = [source[i] for i in indices]
-        batch = collate(frames, self.buckets, self.dtype, targets, self.num_probes, self.teacher)
+        buckets = self.bucket_plans[split].buckets if self.bucket_plans else self.buckets
+        batch = collate(frames, buckets, self.dtype, targets, self.num_probes, self.teacher)
         if self.teacher:
             batch = self.teacher.apply(batch, step=step, training=training, frames=frames)
         if self.sampling and distill.INDICES not in batch and any(
@@ -73,8 +84,31 @@ class Stream:
         return batch
 
     def validation(self, targets, step):
-        for ids in data.plan(self.domain.validation, self.size, self.buckets, **self.budgets):
+        if self.bucket_plans:
+            batches = self.bucket_plans["validation"].batches()
+        else:
+            batches = data.plan(self.domain.validation, self.size, self.buckets, **self.budgets)
+        for ids in batches:
             yield self.batch(ids, targets, step, training=False)
+
+
+def _bucket_plans(domain, size, budgets, manual):
+    """Plan from the actual directed graphs once, independently for each split."""
+    config = domain.config
+    options = auto_options(config.get("batching"), config.get("bucketing"), manual=manual)
+    if options is None:
+        return {}
+    val_size = config.get("val_batch_size")
+    plans = {}
+    for split, batch_size in (("train", size), ("validation", size if val_size is None else val_size)):
+        frames = getattr(domain, split)
+        plans[split] = plan_buckets(
+            [len(f.numbers) for f in frames], [len(f.edges) for f in frames], batch_size,
+            options=options, bucket_width=config.get("bucket_width"),
+            pbc=[f.pbc for f in frames] if config.get("bucket_by_pbc") else None,
+            **budgets,
+        )
+    return plans
 
 
 def prepare(cfg, seed, targets):
@@ -90,15 +124,20 @@ def prepare(cfg, seed, targets):
         config = domain.config
         size = config.get("batch_size", 8)
         budgets = {k: config.get(k) for k in ("max_atoms_per_batch", "max_edges_per_batch")}
-        frames = domain.train + domain.validation
-        buckets = data.capacities(frames, size, cfg["jax"]["buckets"], **budgets)
+        manual = cfg["jax"]["buckets"]
+        plans = _bucket_plans(domain, size, budgets, manual=bool(manual))
+        if plans:
+            buckets = list(plans["train"].buckets)
+        else:
+            buckets = data.capacities(domain.train + domain.validation, size, manual, **budgets)
         teacher = distill.prepare(
             {**cfg, "data": config}, {"train": domain.train, "validation": domain.validation},
             domain=name if len(domains) > 1 else None,
         )
         probes = (cfg["task"].get("projected_hessian") or {}).get("num_probes")
         shuffle = seed if config.get("shuffle", True) else None
-        streams[name] = Stream(domain, buckets, cfg["jax"]["dtype"], size, shuffle, budgets, teacher, probes, sampling)
+        streams[name] = Stream(domain, buckets, cfg["jax"]["dtype"], size, shuffle, budgets,
+                               teacher, probes, sampling, bucket_plans=plans)
     return domains, streams
 
 
@@ -107,6 +146,8 @@ def legacy_batch_count(streams, progress):
     if not progress["epoch"]:
         return progress["batch"]
     for stream in streams.values():
+        if stream.bucket_plans:
+            return None
         if stream.seed is None:
             continue
         capacity, = data.capacities(stream.domain.train, stream.size, [])

@@ -120,6 +120,7 @@ class BucketBatchSampler(BatchSampler):
 
     Pass ReplicaAwareDataset to the loader and disable Lightning's additional
     sharding. The nested DistributedSampler is only a source of rank and epoch.
+    An auto_plan already owns grouping and packing for one dataset domain.
     Call mark_consumed *after* a training batch, never at iterator yield time:
     workers can prefetch unprocessed batches well ahead of a checkpoint.
     """
@@ -127,32 +128,32 @@ class BucketBatchSampler(BatchSampler):
     def __init__(
         self, n_atoms, batch_size, *, n_edges=None, pbc=None, domains=None,
         bucket_width=16, max_atoms_per_batch=None, max_edges_per_batch=None,
-        buckets=None, shuffle=True, seed=0, drop_last=False,
+        buckets=None, auto_plan=None, shuffle=True, seed=0, drop_last=False,
         num_replicas=None, rank=None, sampler=None,
     ):
-        if index(bucket_width) < 1:
-            raise ValueError("bucket_width must be positive")
-        self.sizes = tuple(index(n) for n in n_atoms)
-        self.edges = None if n_edges is None else tuple(index(n) for n in n_edges)
+        self.auto_plan = auto_plan
+        if auto_plan is not None:
+            if drop_last:
+                raise ValueError("drop_last is not supported with automatic bucketing")
+            if any(value is not None for value in (buckets, pbc, domains, max_atoms_per_batch, max_edges_per_batch)):
+                raise ValueError("Set grouping and budgets in plan_buckets and pass one auto_plan per domain")
+            if (batch_size != auto_plan.batch_size or tuple(n_atoms) != auto_plan.n_atoms
+                    or (n_edges is not None and tuple(n_edges) != auto_plan.n_edges)):
+                raise ValueError("auto_plan does not match the batch size or frame counts")
+            self.sizes, self.edges = auto_plan.n_atoms, auto_plan.n_edges
+            self.capacities = auto_plan.buckets
+            self._auto_identity = auto_plan.identity()
+        else:
+            if index(bucket_width) < 1:
+                raise ValueError("bucket_width must be positive")
+            self.sizes = tuple(index(n) for n in n_atoms)
+            self.edges = None if n_edges is None else tuple(index(n) for n in n_edges)
+            self.capacities = None if buckets is None else tuple(buckets)
+            self.buckets = self._groups(pbc, domains, bucket_width)
         self.seed = index(seed)
         self.shuffle = shuffle
         self.max_atoms_per_batch = max_atoms_per_batch
         self.max_edges_per_batch = max_edges_per_batch
-        self.capacities = None if buckets is None else tuple(buckets)
-        for name, values in (("pbc", pbc), ("domains", domains)):
-            if values is not None and len(values) != len(self.sizes):
-                raise ValueError(f"{name} and n_atoms must have the same number of frames")
-
-        groups = defaultdict(list)
-        for i, n in enumerate(self.sizes):
-            boundary = () if pbc is None else tuple(bool(v) for v in pbc[i])
-            if pbc is not None and len(boundary) != 3:
-                raise ValueError("pbc requires three axes per frame")
-            domain = None if domains is None else domains[i]
-            if torch.is_tensor(domain):
-                domain = domain.item()
-            groups[(domain, boundary, (n - 1) // bucket_width)].append(i)
-        self.buckets = list(groups.values())
 
         if sampler is None:
             distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
@@ -168,13 +169,27 @@ class BucketBatchSampler(BatchSampler):
         self._epoch = None
         self._local_batches()  # Validate counts and reject oversized frames before training.
 
+    def _groups(self, pbc, domains, bucket_width):
+        for name, values in (("pbc", pbc), ("domains", domains)):
+            if values is not None and len(values) != len(self.sizes):
+                raise ValueError(f"{name} and n_atoms must have the same number of frames")
+        groups = defaultdict(list)
+        for i, n in enumerate(self.sizes):
+            boundary = () if pbc is None else tuple(bool(v) for v in pbc[i])
+            if pbc is not None and len(boundary) != 3:
+                raise ValueError("pbc requires three axes per frame")
+            domain = None if domains is None else domains[i]
+            if torch.is_tensor(domain):
+                domain = domain.item()
+            groups[(domain, boundary, (n - 1) // bucket_width)].append(i)
+        return list(groups.values())
+
     def set_epoch(self, epoch):
         self.sampler.set_epoch(index(epoch))
 
-    def _local_batches(self):
-        epoch = self.sampler.epoch
-        if epoch == self._epoch:
-            return self._batches
+    def _global_batches(self, epoch):
+        if self.auto_plan is not None:
+            return self.auto_plan.batches(seed=self.seed if self.shuffle else None, epoch=epoch)
         generator = torch.Generator().manual_seed(self.seed + epoch)
 
         def permuted(values):
@@ -190,7 +205,13 @@ class BucketBatchSampler(BatchSampler):
                 max_edges_per_batch=self.max_edges_per_batch,
                 buckets=self.capacities, drop_last=self.drop_last,
             ))
-        batches = permuted(batches)
+        return permuted(batches)
+
+    def _local_batches(self):
+        epoch = self.sampler.epoch
+        if epoch == self._epoch:
+            return self._batches
+        batches = self._global_batches(epoch)
         replicas = self.sampler.num_replicas
         if self.drop_last:
             del batches[len(batches) // replicas * replicas:]
@@ -198,7 +219,12 @@ class BucketBatchSampler(BatchSampler):
             count = len(batches)
             batches.extend(ReplicaBatch(batches[i % count]) for i in range(-count % replicas))
         # Rank 0's checkpoint can restore any rank of the same synchronous job.
-        self._plan_id = sha256(repr((replicas, batches)).encode()).hexdigest()
+        # Preserve legacy hashes. Equal frame indices can have different padded
+        # shapes, so automatic plans also bind capacities and packing policy.
+        identity = (replicas, batches)
+        if self.auto_plan is not None:
+            identity += (self._auto_identity, self.shuffle)
+        self._plan_id = sha256(repr(identity).encode()).hexdigest()
         self._batches = batches[self.sampler.rank::replicas]
         self._epoch = epoch
         self._consumed = 0

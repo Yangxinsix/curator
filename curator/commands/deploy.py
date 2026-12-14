@@ -1,5 +1,4 @@
 import argparse
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Mapping, Optional, Union
 
@@ -13,24 +12,7 @@ from .common import (
     log,
     prepare_cli_environment,
 )
-
-
-@dataclass(frozen=True)
-class DeployOptions:
-    model_path: Union[str, list]
-    target_path: str = "compiled_model.pt"
-    load_weights_only: bool = False
-    cfg_path: Optional[str] = None
-    return_model: bool = False
-    lammps_mliap: bool = False
-    python_object: bool = False
-    element_types: Optional[List[str]] = None
-    uncertainty_spec: Optional[dict] = None
-    device: Optional[str] = None
-    target: Optional[str] = None
-    backend: str = "auto"
-    head: Optional[int] = None
-    reference_fallback: bool = True
+from .tool_io import ArgumentParser, run_cli
 
 
 def _as_plain_mapping(spec: Optional[Any]) -> dict:
@@ -80,10 +62,8 @@ def resolve_uncertainty_spec(
     override_plain = _as_plain_mapping(override_spec)
 
     if method is not None:
-        normalized_method = str(method).strip().lower()
-        if normalized_method not in ("", "none", "null", "ensemble", "mahalanobis"):
-            raise ValueError(f"Unknown uncertainty preset '{method}'.")
-        override_plain["method"] = normalized_method
+        override_plain["method"] = method
+
     if dataset is not None:
         override_plain["dataset"] = dataset
 
@@ -91,6 +71,8 @@ def resolve_uncertainty_spec(
     if not merged:
         return None
     normalized_method = str(merged.get("method", "none")).strip().lower()
+    if normalized_method not in {"", "none", "null", "ensemble", "mahalanobis"}:
+        raise ValueError(f"Unknown uncertainty preset {normalized_method!r}.")
     if override_plain.get("dataset") and normalized_method != "mahalanobis":
         if allow_partial and "method" not in merged:
             return merged
@@ -122,7 +104,7 @@ def resolve_uncertainty_spec(
 
 
 def _parse_args(argv: Optional[List[str]] = None):
-    parser = argparse.ArgumentParser(
+    parser = ArgumentParser(
         description=(
             "Export Curator checkpoints as a LAMMPS model package, "
             "a standalone TorchScript file or a Python model."
@@ -166,14 +148,17 @@ def _parse_args(argv: Optional[List[str]] = None):
     )
     parser.add_argument("model_path", metavar="INPUT_FILE", type=str, nargs="+", help="One or more checkpoint/model paths to export")
     parser.add_argument(
-        "--target_path", "--target-path",
+        "--target_path", "--target-path", "--out", "-o",
         type=str,
         default="compiled_model.pt",
         help="Output path for the exported model; if left unchanged, --mliap rewrites compiled_model.pt to mliap_model.pt",
     )
-    parser.add_argument("--device", type=str, default=None, help="Model loading device for export")
-    parser.add_argument("--load_weights_only", action="store_true", help="Rebuild the model from config/checkpoint metadata and load weights only")
-    parser.add_argument("--cfg_path", type=str, help="Optional config file; use deploy.uncertainty there for detailed deploy tuning")
+    parser.add_argument("--format", help="torchscript (default), python-object, mliap or lammps.")
+    parser.add_argument("--json", action="store_true", help="Emit a single JSON result on stdout.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview export without loading weights or writing files.")
+    parser.add_argument("--device", type=str, default=None, help="Model loading device for export (default: cpu)")
+    parser.add_argument("--load_weights_only", "--load-weights-only", action="store_true", help="Rebuild the model from config/checkpoint metadata and load weights only")
+    parser.add_argument("--cfg_path", "--cfg-path", type=str, help="Optional config file; use deploy.uncertainty there for detailed deploy tuning")
     parser.add_argument("--uncertainty", type=str, choices=["none", "ensemble", "mahalanobis"], default=None, help="Convenience uncertainty preset; keep detailed tuning in cfg_path")
     parser.add_argument("--dataset", type=str, default=None, help="Reference dataset for Mahalanobis fitting; not needed for ensemble")
     parser.add_argument("--target", choices=["lammps"], help="Create a model.json deployment package")
@@ -188,10 +173,10 @@ def _parse_args(argv: Optional[List[str]] = None):
     if argcomplete:
         argcomplete.autocomplete(parser)
     args = parser.parse_args(argv)
-    if args.mliap and args.python_object:
-        parser.error("--python-object cannot be combined with --mliap")
-    if args.target and (args.mliap or args.python_object):
-        parser.error("--target lammps cannot be combined with --mliap or --python-object")
+    if args.format == "lammps" and not args.target:
+        args.format, args.target = None, "lammps"
+    if args.target and (args.mliap or args.python_object or args.format is not None):
+        parser.error("--target lammps cannot be combined with --mliap, --python-object or --format")
     if not args.target and (args.backend or args.head is not None or args.no_reference_fallback):
         parser.error("--backend, --head and --no-reference-fallback require --target lammps")
     if args.no_reference_fallback and args.backend != "native_cuda":
@@ -309,43 +294,45 @@ def prepare_lammps_torchscript(model, *, uncertainty_spec=None):
     return scripted, list(model.model_outputs)
 
 
-def deploy_cli() -> None:
-    deploy_main()
+def deploy_cli() -> int:
+    result = deploy_main()
+    return 0 if isinstance(result, Path) else result
 
 
-def deploy_main(argv: Optional[List[str]] = None):
-    prepare_cli_environment()
-    ensure_cli_stream_logger(log)
+def deploy_main(argv: Optional[List[str]] = None) -> Union[int, Path]:
     args = _parse_args(argv)
-    options = DeployOptions(
-        model_path=args.model_path,
-        target=args.target, backend=args.backend or "auto", head=args.head,
-        reference_fallback=not args.no_reference_fallback,
-        target_path=_resolve_target_path(args.target_path, lammps_mliap=args.mliap, python_object=args.python_object),
-        load_weights_only=args.load_weights_only,
-        device=args.device,
-        cfg_path=args.cfg_path,
-        return_model=False,
-        lammps_mliap=args.mliap,
-        python_object=args.python_object,
-        element_types=args.element_types,
-        # Resolve once after reading deploy.uncertainty from the config. Either
-        # the dataset or the method can be supplied by the command line alone.
-        uncertainty_spec={k: v for k, v in (("method", args.uncertainty), ("dataset", args.dataset))
-                          if v is not None} or None,
-    )
-    model = deploy(**options.__dict__)
-    if options.target == "lammps":
-        print(f"Deploy succeeded: type=lammps output={model}")
-        return model
-    if options.lammps_mliap:
-        export_kind = "mliap"
-    elif options.python_object:
-        export_kind = "python-object"
-    else:
-        export_kind = "torchscript"
-    print(f"Deploy succeeded: type={export_kind} output={options.target_path}")
-    return model
+
+    def export():
+        from ..api.export import deploy as export_model
+
+        if sum((args.mliap, args.python_object, args.format is not None)) > 1:
+            raise ValueError("Choose only one of --format, --mliap or --python-object.")
+        if not args.dry_run and not args.json:
+            prepare_cli_environment()
+            ensure_cli_stream_logger(log)
+        return export_model(
+            args.model_path,
+            backend=args.backend or "auto",
+            head=args.head,
+            reference_fallback=not args.no_reference_fallback,
+            format=args.target or args.format or ("mliap" if args.mliap else "python-object" if args.python_object else "torchscript"),
+            out=args.target_path,
+            device=args.device or "cpu",
+            load_weights_only=args.load_weights_only,
+            cfg_path=args.cfg_path,
+            element_types=args.element_types,
+            uncertainty=args.uncertainty,
+            dataset=args.dataset,
+            dry_run=args.dry_run,
+        )
+
+    if args.json or args.dry_run:
+        return run_cli(export, json_output=args.json)
+    result = export()
+    print(f"Deploy succeeded: type={result['format']} output={result['artifacts']['model']}")
+    if result["format"] == "lammps":
+        return Path(result["artifacts"]["model"])
+    return 0
 
 
 def _jax_input(source) -> bool:
@@ -370,7 +357,7 @@ def deploy(
     model_path: Union[str, list],
     target_path: str = "compiled_model.pt",
     load_weights_only: bool = False,
-    cfg_path: Optional[str] = None,
+    cfg_path: Optional[Union[str, DictConfig]] = None,
     return_model: bool = False,
     lammps_mliap: bool = False,
     python_object: bool = False,
@@ -382,13 +369,13 @@ def deploy(
     backend: str = "auto",
     head: Optional[int] = None,
     reference_fallback: bool = True,
+    replace_manifest: bool = True,
 ):
-    prepare_cli_environment()
     ensure_resolvers()
     ensure_torch_safe_globals()
     import torch
 
-    from ..config_utils import normalize_config_sequences, read_user_config
+    from ..config_utils import command_config, read_user_config
     from ..layer.utils import find_layer_by_name_recursive
     from ..model import EnsembleModel
     from ..simulate.uncertainty._deploy import prepare_deploy_uncertainty
@@ -413,8 +400,8 @@ def deploy(
     cfg = None
     cfg_uncertainty_spec = None
     if cfg_path is not None:
-        cfg = read_user_config(cfg_path, config_path="configs", config_name="train")
-        normalize_config_sequences(cfg)
+        cfg = (command_config(cfg_path, "train") if isinstance(cfg_path, DictConfig)
+               else read_user_config(cfg_path, config_name="train"))
         cfg_uncertainty_spec = OmegaConf.select(cfg, "deploy.uncertainty", default=None)
 
     uncertainty_spec = resolve_uncertainty_spec(
@@ -453,6 +440,7 @@ def deploy(
         return export_lammps_package(
             model, target_path, backend=backend, species=element_types, head=head,
             uncertainty_spec=uncertainty_spec, reference_fallback=reference_fallback,
+            replace_manifest=replace_manifest,
         )
 
     disabled_neighborlist_modules = _disable_internal_neighborlists(model)

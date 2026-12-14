@@ -117,9 +117,10 @@ class Representation(nn.Module):
     def _apply_cutoff_mask(
         data: properties.Type, cutoff: float
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Apply edge cutoff mask in-place. Returns original (edge_idx, edge_diff, edge_dist) for optional downstream use."""
+        """Compact ragged inputs only. Padded models mask messages at fixed capacity."""
         if (
-            properties.edge_idx not in data
+            "edge_mask" in data
+            or properties.edge_idx not in data
             or properties.edge_diff not in data
             or properties.edge_dist not in data
         ):
@@ -132,6 +133,16 @@ class Representation(nn.Module):
         data[properties.edge_diff] = edge_diff[mask]
         data[properties.edge_dist] = edge_dist[mask]
         return (edge_idx, edge_diff, edge_dist)
+
+    @staticmethod
+    def _mask_edge_embeddings(data: properties.Type, cutoff: float) -> None:
+        """Keep tensor products and density normalization blind to inactive edges."""
+        if "edge_mask" in data:
+            active = (data["edge_mask"] & (data[properties.edge_dist] < cutoff))[:, None]
+            # Radial inputs also drive MACE's density terms. Mask the spherical
+            # harmonics independently so radial biases cannot send messages.
+            for key in (properties.edge_dist_embedding, properties.edge_diff_embedding):
+                data[key] = torch.where(active, data[key], 0.0)
 
     @staticmethod
     def _restore_cutoff_mask(

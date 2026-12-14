@@ -137,6 +137,7 @@ class Evaluator:
             self._plot_results(out_dir, labels, metrics)
         self.labels = labels
         self.metrics = metrics
+        self.result_dir = out_dir
 
     def get_labels(
         self,
@@ -295,9 +296,11 @@ class Evaluator:
                 if self.benchmark and model_device.type == "cuda":
                     torch.cuda.synchronize(model_device)
                 start = time.perf_counter() if self.benchmark else None
-                inputs = batch.copy()
-                if scripted_model:
-                    inputs = {k: v for k, v in batch.items() if isinstance(v, torch.Tensor)}
+                # A model may return the same mapping with added predictions.
+                # Never score a reference that was just passed through unchanged.
+                inputs = {k: v for k, v in batch.items()
+                          if k not in (properties.energy, properties.forces, properties.stress, properties.virial)
+                          and (not scripted_model or isinstance(v, torch.Tensor))}
                 outputs = self.model(inputs)
                 if self.benchmark and model_device.type == "cuda":
                     torch.cuda.synchronize(model_device)
@@ -325,6 +328,8 @@ class Evaluator:
 
                 if pred_energy is not None and true_energy is not None:
                     keep = _valid_labels(batch, properties.energy, graphs) & np.isfinite(true_energy)
+                    if not np.isfinite(pred_energy[keep]).all():
+                        raise ValueError("Non-finite energy predictions for labeled structures")
                     labels["energy_true"].extend(true_energy[keep].tolist())
                     labels["energy_pred"].extend(pred_energy[keep].tolist())
                     labels["n_atoms"].extend(counts[keep].tolist())
@@ -337,8 +342,11 @@ class Evaluator:
                         keep &= _mask_array(batch["node_mask"])
                     keep &= np.isfinite(true_forces).any(axis=1)
                     if keep.any():
-                        labels["forces_true"].append(true_forces[keep])
-                        labels["forces_pred"].append(pred_forces[keep])
+                        reference, prediction = true_forces[keep], pred_forces[keep]
+                        if not np.isfinite(prediction[np.isfinite(reference)]).all():
+                            raise ValueError("Non-finite force predictions for labeled components")
+                        labels["forces_true"].append(reference)
+                        labels["forces_pred"].append(prediction)
                         if self.save_data:
                             labels["forces_frame_index"].append(np.repeat(frame_index, counts)[keep])
                         if properties.Z in batch:

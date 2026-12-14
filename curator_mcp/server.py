@@ -599,7 +599,10 @@ def build_server():
             "`pip install -e '.[mcp]'` or install `mcp` in this environment."
         ) from exc
 
+    from .direct import register_tools
+
     mcp = MCPServer("curator")
+    register_tools(mcp)
 
     mcp.tool()(curator_evaluate_help)
     mcp.tool()(curator_evaluate)

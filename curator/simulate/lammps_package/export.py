@@ -242,7 +242,7 @@ def _payload(path, backend):
 def export_lammps_package(
     model, target: str | Path, *, species=None, backend: str = "auto",
     uncertainty_spec=None, head: int | None = None, reference_fallback: bool = True,
-    total_charge: float = 0., diagnostic_only: bool = False,
+    total_charge: float = 0., diagnostic_only: bool = False, replace_manifest: bool = True,
 ) -> Path:
     """Publish a calibrated LAMMPS model, keeping the source unchanged.
 
@@ -266,6 +266,8 @@ def export_lammps_package(
         metadata["parameter_sha256"] = _parameter_fingerprint(source)
     graph, types = _probe_graph(metadata)
     destination = manifest_path(target).absolute()
+    if not replace_manifest and destination.exists():
+        raise FileExistsError(f"Output already exists at {destination}. Choose a new manifest.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with torch.enable_grad(), TemporaryDirectory(prefix=".curator-export-", dir=destination.parent) as temp:
         directory = Path(temp)
@@ -295,5 +297,8 @@ def export_lammps_package(
             if entry:
                 name = entry["payload"]["path"]
                 (directory / name).replace(destination.parent / name)
-        staged.replace(destination)
+        if replace_manifest:
+            staged.replace(destination)
+        else:
+            destination.hardlink_to(staged)
     return destination

@@ -13,6 +13,12 @@ except ImportError:  # pragma: no cover
 from ase.data import atomic_numbers, chemical_symbols
 
 
+def _mask_rows(value: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    while valid.dim() < value.dim():
+        valid = valid.unsqueeze(-1)
+    return torch.where(valid, value, 0.0)
+
+
 def _effective_rescale_heads(dm) -> List[HeadConfig]:
     specs: List[Any] = [properties.energy]
     specs.extend(getattr(dm, "rescale_shift_heads", None) or [])
@@ -257,6 +263,7 @@ class GlobalRescaleShift(nn.Module):
     """
 
     _reduced_outputs: List[Tuple[str, str, str]]
+    _atomwise_output_keys: Dict[str, bool]
     energy_derivatives: List[str]
     _derivatives_before_scale: List[str]
 
@@ -288,9 +295,7 @@ class GlobalRescaleShift(nn.Module):
         shifts = []
         per_species_scales = []
         per_species_shifts = []
-        self._atomwise_output_keys: Dict[str, bool] = {}
         for h in self.heads:
-            self._atomwise_output_keys[h.key] = bool(h.reduction is None)
             target_key = self._preferred_data_key(h)
             atomwise_data_key = target_key != h.key
             # scale
@@ -370,6 +375,12 @@ class GlobalRescaleShift(nn.Module):
         )
 
     def _configure_reduced_outputs(self) -> None:
+        # Both total and atomic charge are unreduced, but only the latter
+        # has one row per atom.
+        self._atomwise_output_keys = {
+            head.key: head.is_atomwise and head.reduction in (None, "none")
+            for head in self.heads
+        }
         self._reduced_outputs = [
             (head.key, head.atomwise_key, head.reduction)
             for head in self.heads
@@ -421,10 +432,7 @@ class GlobalRescaleShift(nn.Module):
                 continue
             value = data[atomwise_key]
             if "node_mask" in data:
-                mask = data["node_mask"]
-                while mask.dim() < value.dim():
-                    mask = mask.unsqueeze(-1)
-                value = torch.where(mask, value, 0.0)
+                value = _mask_rows(value, data["node_mask"])
                 data[atomwise_key] = value
             buffer: Optional[torch.Tensor] = None
             if properties.n_atoms in data:
@@ -435,14 +443,16 @@ class GlobalRescaleShift(nn.Module):
                 data[head_key] = scatter_add(value, data[properties.image_idx], dim=0, out=buffer)
             else:
                 data[head_key] = scatter_mean(value, data[properties.image_idx], dim=0, out=buffer)
-        # A per-structure bias (or n_atoms * bias) can otherwise revive a
-        # padded graph after the readout has correctly zeroed its atoms.
+        # Biases can revive padded readouts even after masking node features.
         if "graph_mask" in data and properties.energy in data:
-            energy = data[properties.energy]
-            valid = data["graph_mask"]
-            while valid.dim() < energy.dim():
-                valid = valid.unsqueeze(-1)
-            data[properties.energy] = torch.where(valid, energy, 0.0)
+            data[properties.energy] = _mask_rows(data[properties.energy], data["graph_mask"])
+        if "node_mask" in data and "graph_mask" in data:
+            for key, atomwise in self._atomwise_output_keys.items():
+                if key == properties.energy or key in self.energy_derivatives or key not in data:
+                    continue
+                valid = data["node_mask"] if atomwise else data["graph_mask"]
+                if data[key].dim() > 0 and data[key].shape[0] == valid.numel():
+                    data[key] = _mask_rows(data[key], valid)
         return data
 
     def _scale_energy_derivatives(
@@ -799,6 +809,8 @@ class PerSpeciesRescaleShift(nn.Module):
         for key in self.shifts_keys:
             if key in data:
                 data[key] = data[key] + self.shifts[data[properties.Z]]
+                if "node_mask" in data:
+                    data[key] = _mask_rows(data[key], data["node_mask"])
         return data
 
     def setup_from_datamodule(self, _datamodule):

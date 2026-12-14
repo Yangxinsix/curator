@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from curator.core.bucketing import domain_settings
 from .cache import statistics_path
 from .frames import Frame, read_frames, statistics, species_number
 from .sources import dataset_sha256, open_sources, paths
@@ -48,7 +49,7 @@ def domain_configs(data):
         if not isinstance(name, str) or not name:
             raise ValueError("Domain names must be nonempty strings")
         entry = source[name]
-        config = {**shared, **(entry if isinstance(entry, dict) else {"datapath": entry})}
+        config = domain_settings(shared, entry if isinstance(entry, dict) else {"datapath": entry})
         weight = float(config.get("weight", weights.get(name, 1.)))
         if not np.isfinite(weight) or weight < 0:
             raise ValueError(f"Domain weight for {name} must be finite and nonnegative")

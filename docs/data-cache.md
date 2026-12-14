@@ -1,5 +1,9 @@
 # Replaying static Torch batches
 
+For automatic capacities use [automatic graph buckets](auto-bucketing.md) with
+`data.batching=auto`. The planner can reuse the cached counts described here.
+The following example instead sets a manual capacity.
+
 The default Torch loader still reads variable-length batches. The following
 overrides opt in to cached CPU graphs and a fixed shape for the PaiNN example.
 Run from `example/train` with the local C++ neighbor extension installed.

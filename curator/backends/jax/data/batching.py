@@ -3,7 +3,7 @@
 import numpy as np
 from ase.cell import Cell
 
-from curator.core.batching import Bucket, pack_batches, smallest_bucket
+from curator.core.batching import Bucket, inferred_bucket, pack_batches, smallest_bucket
 from .labels import collate_labels
 
 
@@ -12,14 +12,10 @@ def capacities(frames, batch_size, buckets, *, max_atoms_per_batch=None, max_edg
         return [Bucket(**bucket) for bucket in buckets]
     if not frames:
         raise ValueError("Empty dataset")
-    size = min(batch_size, len(frames))
-    atoms = size * max(len(frame.numbers) for frame in frames)
-    edges = size * max(len(frame.edges) for frame in frames)
-    if max_atoms_per_batch is not None:
-        atoms = min(atoms, max_atoms_per_batch)
-    if max_edges_per_batch is not None:
-        edges = min(edges, max_edges_per_batch)
-    return [Bucket(size + 1, atoms + 1, edges)]
+    return [inferred_bucket(
+        min(batch_size, len(frames)), max(len(f.numbers) for f in frames), max(len(f.edges) for f in frames),
+        max_atoms_per_batch=max_atoms_per_batch, max_edges_per_batch=max_edges_per_batch,
+    )]
 
 
 def plan(frames, batch_size, buckets, *, seed=None, epoch=0, bucket_width=None,

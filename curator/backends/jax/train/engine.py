@@ -5,6 +5,7 @@ import logging
 import math
 from dataclasses import asdict
 import warnings
+from time import perf_counter
 
 import jax
 import numpy as np
@@ -12,9 +13,11 @@ import optax
 from omegaconf import OmegaConf
 
 from curator.core.artifacts import ensure_dir, git_revision, to_jsonable, training_paths, write_json
+from curator.core.bucketing import plan_report, utilization
 from curator.core.training import TrainingState, Validation, decide, training_record
 from curator.core.validation import summarize
 from .. import checkpoint, models
+from ..compilation_cache import cache_info
 from ..data import capacities, datasets, plan, read_frames
 from ..data.frames import PERIODIC_PACKING_VERSION
 from ..models import finetune
@@ -163,12 +166,15 @@ def _train(cfg, devices):
     info = dict(
         **identity, pretrained_model=(saved.get("pretrained_model", False) if saved else
                                       (cfg.get("model_path") or {}).get("mode") == "model"),
+        compilation_cache=cache_info(),
         progress=progress, statistics=field("statistics"), backend="jax", commit=git_revision(),
         units={"energy": "eV", "forces": "eV/Angstrom", "stress": "eV/Angstrom^3", "virial": "eV"},
         jax_version=jax.__version__, optax_version=optax.__version__,
         device=str(jax.config.jax_default_device), fallback=None,
         best_model_path=None, last_model_path=str(last),
     )
+    if any(s.bucket_plans for s in streams.values()):
+        info["bucketing"] = plan_report({k: (s.bucket_plans, s.seed) for k, s in streams.items()})
     max_epochs = cfg["trainer"].get("max_epochs", 1)
     max_steps = cfg["trainer"].get("max_steps", -1)
     if progress["epoch"] >= max_epochs or 0 <= max_steps <= progress["step"]:
@@ -194,7 +200,9 @@ def _train(cfg, devices):
         (root / "train.log").open("a" if resume else "w", encoding="utf-8") as log,
     ):
         info["reporting"] = dict(logger=type(logger).__name__ if logger else None, torchmetrics=bool(metric_specs))
+        epoch_times = []
         while progress["epoch"] < max_epochs:
+            started = perf_counter()
             totals = progress["train_totals"]
             for stop, complete, batches in pipeline.epoch_windows(streams, progress, width, targets):
                 if progress.get("batches") is not None:
@@ -204,15 +212,14 @@ def _train(cfg, devices):
                 params, ema, state, loss, parts, used = update(
                     params, ema, state, batches, rate, progress["step"]
                 )
-                # Queue all small transfers together before inspecting the step.
-                # Skip and non-finite checks must precede the next update.
+                # Count even fully masked windows. They still use compiled shapes.
+                for batch in batches:
+                    _count_usage(progress["bucket_usage"], batch)
                 used, loss, parts = jax.device_get((used, loss, parts))
                 if not used:
                     continue
                 if not math.isfinite(loss):
                     raise FloatingPointError("Non-finite JAX training loss")
-                for batch in batches:
-                    _count_usage(progress["bucket_usage"], batch)
                 _accumulate(totals, parts)
                 progress["step"] += 1
                 if logger and progress["step"] % interval == 0:
@@ -252,6 +259,7 @@ def _train(cfg, devices):
                 progress.update(epoch=progress["epoch"] + 1, batch=0, train_totals={})
                 callbacks.step_scheduler(progress, settings, scalars)
             info["best_model_path"] = str(best) if control.best is not None else None
+            info["bucket_utilization"] = utilization(progress["bucket_usage"])
             if decision.save_best:
                 checkpoint.save(best, info, params, ema, state)
             checkpoint.save(last, info, params, ema, state)
@@ -265,9 +273,11 @@ def _train(cfg, devices):
                                          log_dir=getattr(logger, "log_dir", None)),
             )
             write_json(root / "manifest.json", dict(info, training=record), atomic=True)
+            epoch_times.append(perf_counter() - started)
             if progress["step"] == max_steps or decision.should_stop:
                 break
     record["status"] = "completed"
+    info["epoch_seconds"] = epoch_times
     write_json(root / "manifest.json", dict(info, training=record), atomic=True)
     return to_jsonable(dict(best_model_path=info["best_model_path"], last_model_path=last,
                             metrics=metrics, training=record, **progress))
@@ -316,6 +326,7 @@ def evaluate(cfg):
     write_json(root / "metrics.json", metrics)
     write_json(root / "evaluation.json", dict(
         backend="jax", checkpoint=path, format=info["format"], dtype=dtype, domain=domain,
+        compilation_cache=cache_info(),
         properties=[t.prediction for t in targets], calibration=info["calibration"],
         dataset_sha256=datasets.dataset_sha256(cfg["datapath"]),
     ))

@@ -1,6 +1,7 @@
 # Curator code map
 
-Start with the command, then follow its backend. For training the public path is
+Start with the [public API](../curator/api) and [direct tool examples](direct-tools.md).
+[Structured CLI calls](../curator/commands/tools.py) and [MCP workers](../curator_mcp/_worker.py) use the same Python operations. For training the public path is
 `curator-train` → [Hydra entry points](../curator/commands/hydra_entrypoints.py)
 → [training dispatch](../curator/commands/train.py). Configuration composition
 and sequence normalization live in [config_utils.py](../curator/config_utils.py).
@@ -93,8 +94,8 @@ where both engines use the same code.
    temporary Torch loop uses its existing validation hook for selection.
 4. [core/artifacts.py](../curator/core/artifacts.py) normalizes paths and reads
    the versioned `manifest.json` training section. [Torch artifacts](../curator/commands/training_artifacts.py)
-   and the JAX engine write the record. [MCP](../curator_mcp/runners/train.py)
-   uses its status, best and last paths, with a fallback for legacy runs.
+   and the JAX engine write the record. [Training results](../curator/api/operations.py)
+   include its status and selected checkpoint paths.
 
 Add a shared decision in `core/training.py` and exercise it with
 [policy tests](../test/train/test_training_policy.py). Add a cross-backend

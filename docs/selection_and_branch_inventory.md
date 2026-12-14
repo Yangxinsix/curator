@@ -60,13 +60,14 @@ coordinates remain raw. Earlier schedules, optimizer and EMA patches from
 | Agent `31a1eee` | Experimental direct forces, response heads and new distillation objectives | Source `test_direct_force_output.py`, `test_direct_force_transform_order.py`, `test_feature_distillation.py`, `test_distill_normalization.py` | Preserve the source checkpoint and its transform order. The default reference remains a conservative energy derivative. |
 | Agent `31a1eee` | Further QEq task growth, evaluator changes, dynamic loss and PaiNN optimization candidates | Source `test_qeq_task_growth.py`, `test_evaluator_metrics.py`, `test_dynamic_phl.py`, `test_painn_engineering.py` | Compare separately against the native calibration, effective component masks and timing conventions before porting. |
 
-Use a new `out` directory for each MCP training job, workflow, backend
+The [current MCP service](direct-tools.md) exposes individual operations.
+For the optional legacy server, use a new `out` directory for each training job, workflow, backend
 request, deployment or uncertainty injection. A repeated request returns
 `OutputDirectoryInUse` and preserves previous artifacts. To resume, supply
 the prior checkpoint as input and write the new run separately. Relative
 backend data and cache paths resolve in the caller's working directory.
-MCP model injection and deployment use CPU by default. Direct CLI deployment
-keeps automatic device selection and accepts an explicit `--device cpu`.
+MCP model injection and deployment use CPU by default. CLI deployment defaults to CPU
+and accepts an explicit `--device`.
 
 For `curator.simulate.simulation.run_simulation`, supply a timestep in fs,
 temperature in K and pressure in GPa. NPT requires explicit stress capability.

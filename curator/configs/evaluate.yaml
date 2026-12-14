@@ -29,6 +29,8 @@ training_backend: torch
 jax:
   dtype: float32
   buckets: []
+  compilation_cache_dir: null
+  compilation_cache_min_compile_time_secs: null
   resume: null
   domain: null
   properties: []

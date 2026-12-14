@@ -32,6 +32,16 @@ class Bucket:
         return graphs < self.graphs and atoms < self.atoms and edges <= self.edges
 
 
+def inferred_bucket(size, largest_atoms, largest_edges, *, max_atoms_per_batch=None, max_edges_per_batch=None):
+    """Single static capacity from frame maxima, as used by default JAX training."""
+    atoms, edges = size * largest_atoms, size * largest_edges
+    if max_atoms_per_batch is not None:
+        atoms = min(atoms, max_atoms_per_batch)
+    if max_edges_per_batch is not None:
+        edges = min(edges, max_edges_per_batch)
+    return Bucket(size + 1, atoms + 1, edges)
+
+
 def _capacities(buckets):
     return tuple(b if isinstance(b, Bucket) else Bucket(**b) for b in buckets)
 

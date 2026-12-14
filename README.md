@@ -171,14 +171,20 @@ Ready-to-edit examples live in [`example/`](example/), while reusable defaults a
 
 ## Command-line tools
 
-Installing CURATOR provides the following commands:
+See [Direct tools](docs/direct-tools.md) for a CPU quick start using Python, CLI or the optional MCP server. Run `curator-doctor --json` to check the active installation. Add `--dry-run --json` to preview a single configured job before execution.
+
+For variable-size structures, preview real graph costs with `curator-inspect buckets DATA --batch-size 16 --cutoff 5 --json`. Set `data.batching=auto` to use [automatic graph buckets](docs/auto-bucketing.md) in Torch or JAX training. Use `curator-train --tune-buckets --help` for optional throughput trials.
 
 | Command | Purpose |
 |---|---|
+| `curator-doctor` | Show interpreter, package, revision, command paths and optional dependencies. |
+| `curator-inspect` | Inspect a dataset, preview graph buckets or query a model or the offline foundation catalog. |
+| `curator-predict` | Predict properties for unlabeled structures or stream results to JSONL. |
 | `curator-train` | Train, resume, or fine-tune a potential; optionally deploy the best checkpoint. |
 | `curator-tmptrain` | Run the lightweight training loop with the shared model and loss definitions. |
 | `curator-simulate` | Run supported ASE, TorchSim and [LAMMPS](interface/README.md) tasks. See the [simulation inventory](docs/selection_and_branch_inventory.md) for engine limits. |
-| `curator-mcp` | Start the optional MCP server. |
+| `curator-mcp` | Run the full MCP service, including training, deployment, simulation and the direct tools. |
+| `curator-mcp-direct` | Expose only the seven isolated direct operations over stdio. |
 | `curator-select` | Compute features and select an informative batch from a structure pool. |
 | `curator-label` | Label selected structures with a configured electronic-structure calculator. |
 | `curator-evaluate` | Evaluate checkpoints or ensembles and export metrics, plots, and predictions. |
