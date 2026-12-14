@@ -12,6 +12,8 @@ from curator.data import properties
 class FeatureProjection(torch.nn.Module):
     """Map final scalar node features to the teacher width before comparison."""
 
+    is_prediction_head = True
+
     def __init__(
         self,
         in_features: int,

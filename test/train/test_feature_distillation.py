@@ -129,6 +129,30 @@ def test_node_feature_distillation_config_composes():
     )
 
 
+def test_head_only_updates_feature_projection_and_freezes_backbone():
+    from hydra.utils import instantiate
+    from curator.config_utils import read_user_config
+
+    cfg = read_user_config(overrides=[
+        "finetune=head_only", "task/outputs=energy_force_node_feature_distill",
+        "task.teacher_node_features=3", "model.representation.num_features=8",
+        "model.representation.num_interactions=1",
+    ])
+    model = instantiate(cfg.model)
+    task = instantiate(cfg.task, model=model)
+    task.save_configuration(cfg)
+    projection = next(m for m in model.output_modules if isinstance(m, FeatureProjection))
+    groups = task._build_optimizer_param_groups()
+    optimizer = torch.optim.SGD(groups, lr=cfg.task.optimizer.lr)
+    embedding = model.representation.atom_embedding.weight
+    before = embedding.detach().clone()
+    projected = projection.linear.weight.detach().clone()
+    (embedding.sum() + projection.linear.weight.sum()).backward()
+    optimizer.step()
+    torch.testing.assert_close(embedding, before, atol=0, rtol=0)
+    torch.testing.assert_close(projection.linear.weight, projected - cfg.task.optimizer_groups.readout.lr)
+
+
 def test_feature_loss_ignores_missing_and_padded_nodes():
     from curator.data.collate_atoms_data import collate_atoms_data
     from curator.data.padding import micro_pad
