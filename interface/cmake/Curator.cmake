@@ -47,8 +47,12 @@ if(CURATOR_NATIVE_CUDA)
   target_include_directories(lammps PRIVATE ${LAMMPS_SOURCE_DIR}/CURATOR/native)
   target_sources(lammps PRIVATE
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/pair_curator_desc_kokkos.cpp
+    ${LAMMPS_SOURCE_DIR}/CURATOR/native/descriptor_model.cpp
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/descriptor_neighbors.cpp
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/curator_cdesc.cpp
+    ${LAMMPS_SOURCE_DIR}/CURATOR/native/ace/ace_cuda.cpp
+    ${LAMMPS_SOURCE_DIR}/CURATOR/native/cace/cace_cuda.cpp
+    ${LAMMPS_SOURCE_DIR}/CURATOR/native/dpa4c/dpa4c_cuda.cpp
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/mtp/mtp_cuda.cpp
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/nep/nep_cuda.cpp)
 endif()

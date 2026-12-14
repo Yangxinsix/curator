@@ -1,6 +1,7 @@
 #ifndef LMP_PAIR_CURATOR_DESC_KOKKOS_H
 #define LMP_PAIR_CURATOR_DESC_KOKKOS_H
 
+#include "curator_cdesc.h"
 #include "kokkos_type.h"
 #include "pair.h"
 
@@ -11,6 +12,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+namespace curator::cdesc { class DescriptorModel; }
 
 namespace LAMMPS_NS {
 
@@ -33,7 +36,7 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   void update_geometry_and_types();
 
  private:
-  enum class ModelKind { NEP, MTP };
+  using ModelKind = curator::cdesc::ModelKind;
   enum class NeighborMode { Exact, Full, Auto };
   enum class GeometryPath { Exact, Full, ZeroSkin };
 
@@ -52,21 +55,11 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   bool profile_stages_ = false;
   // For profiling only. A real global pressure request always populates Pair::virial.
   bool benchmark_device_virial_ = false;
-  struct Parameters;
-  std::unique_ptr<Parameters> params_;
+  std::unique_ptr<curator::cdesc::DescriptorModel> params_;
   int gpu_ = -1;
   int *type_to_model_ = nullptr;
   double cutoff_ = 0.0;
   double angular_cutoff_ = 0.0;
-  double average_neighbors_ = 0.0;
-  int64_t l_max_ = 0;
-  bool include_q_222_ = false;
-  bool include_q_1111_ = false;
-  bool typewise_network_ = false;
-  bool cosine_cutoff_ = false;
-  int64_t n_max_ = 0;
-  double radial_prefactor_ = 0.0;
-  double cutoff_power_ = 0.0;
   float energy_scale_ = 1.0f;
   std::string parameter_sha256_hex_;
   std::vector<std::string> species_;

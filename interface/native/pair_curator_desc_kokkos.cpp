@@ -24,9 +24,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 
-#include "curator_cdesc.h"
-#include "mtp/mtp_cuda.h"
-#include "nep/nep_cuda.h"
+#include "descriptor_model.h"
 
 #include <torch/types.h>
 #include "curator_cuda.h"
@@ -83,24 +81,7 @@ struct CalibratedEnergy {
   }
 };
 
-// CDESC has already checked shape, bounds, dtype and digest on the host.
-torch::Tensor model_tensor(const curator::cdesc::Fields &fields, uint32_t id,
-                           const torch::Device &device)
-{
-  const auto &field = curator::cdesc::required_field(fields, id);
-  const std::vector<int64_t> shape(field.shape.begin(), field.shape.end());
-  const auto dtype = field.dtype == 1 ? torch::kFloat32 : torch::kInt32;
-  auto host = torch::empty(shape, torch::TensorOptions().dtype(dtype));
-  if (!field.data.empty()) std::memcpy(host.data_ptr(), field.data.data(), field.data.size());
-  return host.to(device, dtype == torch::kInt32 ? torch::kInt64 : dtype);
-}
-
 }  // namespace
-
-template <class DeviceType>
-struct PairCuratorDescKokkos<DeviceType>::Parameters {
-  std::vector<torch::Tensor> tensors;
-};
 
 template <class DeviceType>
 PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp)
@@ -310,38 +291,18 @@ void PairCuratorDescKokkos<DeviceType>::load_model(const std::string &path)
     using curator::cdesc::scalar_field;
     const auto file = read_cdesc(path);
     const auto &fields = file.fields;
-    model_kind_ = file.model_kind == 1 ? ModelKind::NEP : ModelKind::MTP;
+    model_kind_ = file.model_kind;
     species_ = file.species;
     parameter_sha256_hex_ = file.parameter_sha256;
     cutoff_ = scalar_field<float>(fields, 1, 1);
-    average_neighbors_ = scalar_field<float>(fields, 3, 1);
+    angular_cutoff_ = model_kind_ == ModelKind::NEP ? scalar_field<float>(fields, 2, 1) : cutoff_;
     energy_scale_ = scalar_field<float>(fields, 8, 1);
     const auto &shifts = required_field(fields, 9);
     species_shift_.resize(species_.size());
     std::memcpy(species_shift_.data(), shifts.data.data(), shifts.data.size());
 
-    params_ = std::make_unique<Parameters>();
-    auto &weights = params_->tensors;
-    if (model_kind_ == ModelKind::NEP) {
-      angular_cutoff_ = scalar_field<float>(fields, 2, 1);
-      l_max_ = scalar_field<int32_t>(fields, 4, 2);
-      include_q_222_ = scalar_field<uint8_t>(fields, 5, 3);
-      include_q_1111_ = scalar_field<uint8_t>(fields, 6, 3);
-      typewise_network_ = scalar_field<uint8_t>(fields, 7, 3);
-      for (uint32_t id = 100; id <= 107; ++id)
-        weights.push_back(model_tensor(fields, id, device));
-      weights[6] = weights[6].reshape({1});
-    } else {
-      angular_cutoff_ = cutoff_;
-      n_max_ = scalar_field<int32_t>(fields, 405, 2);
-      radial_prefactor_ = scalar_field<float>(fields, 406, 1);
-      cutoff_power_ = scalar_field<float>(fields, 407, 1);
-      cosine_cutoff_ = scalar_field<uint8_t>(fields, 408, 3);
-      for (uint32_t id = 400; id <= 404; ++id)
-        weights.push_back(model_tensor(fields, id, device));
-    }
-    model_bytes_ = species_shift_.size() * sizeof(float);
-    for (const auto &tensor : weights) model_bytes_ += tensor_bytes(tensor);
+    params_ = std::make_unique<curator::cdesc::DescriptorModel>(file, device);
+    model_bytes_ = species_shift_.size() * sizeof(float) + params_->bytes();
     model_loaded_ = true;
   } catch (const std::exception &e) {
     throw std::runtime_error(fmt::format("Could not load native Curator model: {}", e.what()));
@@ -476,7 +437,6 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
     output = {torch::empty({0}, float_options),
               torch::empty({0, 3}, float_options)};
   } else {
-    const auto &w = params_->tensors;
     const auto long_options = options.dtype(torch::kInt64);
     const auto edge_diff = tensor_from_view(d_edge_diff_, {edge_slots_, 3}, float_options);
     const auto atom_types = tensor_from_view(d_atom_types_, {nall}, long_options);
@@ -486,19 +446,14 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
       const auto row_centers = tensor_from_view(d_row_centers_, {nlocal}, int_options);
       const auto centers = tensor_from_view(d_centers_, {edge_slots_}, int_options);
       const auto neighbors = tensor_from_view(d_neighbors_, {edge_slots_}, int_options);
-      output = nep_forward_cuda(
-          row_offsets, row_centers, centers, neighbors, edge_diff, atom_types,
-          w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], nlocal,
-          cutoff_, angular_cutoff_, average_neighbors_, l_max_,
-          include_q_222_, include_q_1111_, typewise_network_, true);
+      output = params_->evaluate(row_offsets, centers, neighbors, edge_diff, atom_types,
+                                 nlocal, temporary_bytes, row_centers);
     } else {
       const auto row_ptr64 = tensor_from_view(d_row_ptr64_, {nlocal + 1}, long_options);
       const auto centers64 = tensor_from_view(d_centers64_, {edge_slots_}, long_options);
       const auto neighbors64 = tensor_from_view(d_neighbors64_, {edge_slots_}, long_options);
-      output = mtp_forward_cuda(
-          row_ptr64, centers64, neighbors64, edge_diff, atom_types, w[0], w[1],
-          w[2], w[3], w[4], nlocal, cutoff_, radial_prefactor_, cutoff_power_,
-          average_neighbors_, n_max_, cosine_cutoff_, {}, true, true, &temporary_bytes);
+      output = params_->evaluate(row_ptr64, centers64, neighbors64, edge_diff, atom_types,
+                                 nlocal, temporary_bytes);
     }
   }
   if (profile) cudaEventRecord(profile_events_[3], exec.cuda_stream());
