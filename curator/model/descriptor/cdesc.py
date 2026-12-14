@@ -8,11 +8,8 @@ The package separately checksums the entire file, including calibration.
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
-import struct
 
-from ase.data import atomic_numbers
 import torch
 
 from curator.data import properties as p
@@ -27,96 +24,13 @@ from curator.model.dpa4c import DPA4C
 from curator.model.mtp import MTP
 from curator.model.nep import NEP
 
+from .cdesc_io import ENDIAN_MARKER, MAGIC, VERSION, read_cdesc, write_cdesc
+from .cdesc_schema import COMMON_FIELD_IDS, MODEL_FIELD_IDS, MODEL_KINDS, species_numbers
 
-MAGIC = b"CDESC\0\0\0"
-VERSION = 1
-ENDIAN_MARKER = 0x01020304
-MODEL_KINDS = {"nep": 1, "ace": 2, "cace": 3, "mtp": 4, "dpa4c": 5}
-_HEADER = struct.Struct("<8sIIIIIIQ")
-_SPECIES = struct.Struct("<II")
-_FIELD = struct.Struct("<IBBHQQ")
-_DTYPES = {torch.float32: 1, torch.int32: 2, torch.uint8: 3}
-
-COMMON_FIELD_IDS = {
-    "cutoff": 1, "angular_cutoff": 2, "avg_num_neighbors": 3, "l_max": 4,
-    "include_q_222": 5, "include_q_1111": 6, "typewise_network": 7,
-    "energy_scale": 8, "species_shift": 9, "parameter_sha256": 10,
-}
-MODEL_FIELD_IDS = {
-    "nep": {
-        "radial_coefficients": 100, "angular_coefficients": 101,
-        "hidden_weight": 102, "hidden_bias": 103, "type_hidden_bias": 104,
-        "output_weight": 105, "atomic_bias": 106, "q_222_coefficients": 107,
-    },
-    "ace": {
-        "radial_weights": 200, "linear_coefficients": 201, "atomic_bias": 202,
-        "channel_combinations": 203, "combination_offsets": 204, "coupling_indices": 205,
-        "coupling_values": 206, "coupling_offsets": 207, "path_counts": 208,
-        "feature_offsets": 209, "n_max": 210, "correlation": 211, "radial_prefactor": 212,
-        "cutoff_power": 213, "cosine_cutoff": 214,
-    },
-    "cace": {
-        "radial_weights": 300, "element_embedding": 301, "radial_mixing": 302,
-        "cartesian_exponents": 303, "angular_degrees": 304, "term_indices": 305,
-        "term_weights": 306, "term_outputs": 307, "term_orders": 308, "atomic_bias": 309,
-        "num_raw_radial": 310, "num_radial": 311, "num_angular_features": 312,
-        "radial_prefactor": 313, "cutoff_power": 314, "cosine_cutoff": 315,
-        "readout_activation": 316, "readout_dims": 317, "readout_weights": 318,
-        "readout_biases": 319,
-    },
-    "mtp": {
-        "radial_weights": 400, "linear_coefficients": 401, "atomic_bias": 402,
-        "families": 403, "basis_indices": 404, "n_max": 405,
-        "radial_prefactor": 406, "cutoff_power": 407, "cosine_cutoff": 408,
-    },
-    "dpa4c": {
-        "profile": 500, "radial_modes": 501, "table_step": 502, "radial_table": 503,
-        "pair_scale": 504, "pair_shift": 505, "type_embedding": 506,
-        "align1": 507, "align2": 508, "proj1": 509, "proj2": 510,
-        "bispectrum_degrees": 511, "bispectrum_indices": 512, "bispectrum_scale": 513,
-        "calibration_mean": 514, "calibration_inv_std": 515, "readout_weights": 516,
-        "readout_biases": 517, "readout_dims": 518, "atomic_bias": 519,
-        "readout_activation": 520,
-    },
-}
-
-
-def _field(field_id: int, name: str, value: torch.Tensor) -> bytes:
-    if value.dtype not in _DTYPES:
-        raise ValueError(f"CDESC {name} has unsupported dtype {value.dtype}")
-    value = value.detach().cpu().contiguous()
-    if value.is_floating_point() and not torch.isfinite(value).all():
-        raise ValueError(f"CDESC {name} contains non-finite values")
-    array = value.numpy()
-    data = array.astype(array.dtype.newbyteorder("<"), copy=False).tobytes()
-    header = _FIELD.pack(field_id, _DTYPES[value.dtype], value.ndim, 0, len(data), 0)
-    return header + struct.pack(f"<{value.ndim}Q", *value.shape) + data
-
-
-def _align(record: bytes) -> bytes:
-    return record + bytes(-len(record) % 8)
-
-
-def _write(path, kind, species, fields) -> str:
-    records = []
-    for symbol in species:
-        raw = symbol.encode("utf-8")
-        records.append(_align(_SPECIES.pack(len(raw), 0) + raw))
-    ids = {**COMMON_FIELD_IDS, **MODEL_FIELD_IDS[kind]}
-    tensors = {ids[name]: _field(ids[name], name, value) for name, value in fields.items()}
-    digest = hashlib.sha256()
-    for key in sorted(MODEL_FIELD_IDS[kind].values()):
-        digest.update(tensors[key])
-    checksum = torch.tensor(list(digest.digest()), dtype=torch.uint8)
-    key = COMMON_FIELD_IDS["parameter_sha256"]
-    tensors[key] = _field(key, "parameter_sha256", checksum)
-    records.extend(_align(tensors[key]) for key in sorted(tensors))
-    header = _HEADER.pack(
-        MAGIC, VERSION, ENDIAN_MARKER, MODEL_KINDS[kind], len(species), len(tensors),
-        0, _HEADER.size + sum(map(len, records)),
-    )
-    Path(path).write_bytes(header + b"".join(records))
-    return digest.hexdigest()
+__all__ = [
+    "read_cdesc", "write_cdesc", "export_cdesc", "energy_transform",
+    "MAGIC", "VERSION", "ENDIAN_MARKER", "MODEL_KINDS", "COMMON_FIELD_IDS", "MODEL_FIELD_IDS",
+]
 
 
 def _check_model(model) -> list[int]:
@@ -153,11 +67,10 @@ def _check_model(model) -> list[int]:
             raise ValueError(f"CDESC supports at most one {cls.__name__}")
     if not rep.species or len(rep.species) != rep.num_elements:
         raise ValueError("CDESC requires an explicit species list")
-    numbers = [atomic_numbers.get(symbol, 0) for symbol in rep.species]
+    numbers = species_numbers(rep.species)
     mapper = (rep.z_to_type if isinstance(rep, NEP)
               else rep.embeddings["onehot"].type_mapper.Z_to_index)
-    if (min(numbers) < 1 or numbers != sorted(set(numbers))
-            or mapper[numbers].tolist() != list(range(len(numbers)))):
+    if mapper[numbers].tolist() != list(range(len(numbers))):
         raise ValueError("CDESC species order disagrees with the model's atomic type map")
     if rep.cutoff <= 0 or rep.avg_num_neighbors.numel() != 1 or rep.avg_num_neighbors.item() <= 0:
         raise ValueError("CDESC requires positive cutoff and avg_num_neighbors")
@@ -206,15 +119,10 @@ def _nep_fields(rep: NEP) -> dict:
     n, h = rep.num_elements, rep.num_neurons
     if min(nr, na, br, ba, h) < 1 or max(br, ba) > 16 or h > 128:
         raise ValueError("Unsupported CDESC NEP basis or hidden layer size")
-    dim = nr + na * (rep.l_max + rep.include_q_222 + rep.include_q_1111)
     fields = {name: getattr(rep, name) for name in MODEL_FIELD_IDS["nep"]}
     _check_shapes(fields, {
         "radial_coefficients": (n * n, nr, br), "angular_coefficients": (n * n, na, ba),
-        "hidden_weight": (n, h, dim) if rep.typewise_network else (h, dim),
-        "hidden_bias": (n, h) if rep.typewise_network else (h,),
-        "type_hidden_bias": (0,) if rep.typewise_network else (n, h),
-        "output_weight": (n, h), "atomic_bias": (),
-        "q_222_coefficients": (4,) if rep.include_q_222 else (0,),
+        "output_weight": (n, h),
     })
     fields["angular_cutoff"] = torch.tensor(rep.angular_cutoff, dtype=torch.float32)
     fields["l_max"] = torch.tensor(rep.l_max, dtype=torch.int32)
@@ -265,11 +173,7 @@ def _mtp_fields(rep: MTP) -> dict:
         families=families.int(), basis_indices=indices.int(),
         n_max=torch.tensor(rep.n_max, dtype=torch.int32),
     )
-    _check_shapes(fields, {
-        "radial_weights": (rep.n_max,), "atomic_bias": (rep.num_elements,),
-        "linear_coefficients": (rep.num_elements, rep.descriptor_dim),
-        "families": (rep.descriptor_dim,), "basis_indices": (rep.descriptor_dim, 3),
-    })
+    _check_shapes(fields, {"linear_coefficients": (rep.num_elements, rep.descriptor_dim)})
     return fields
 
 
@@ -289,10 +193,7 @@ def _ace_fields(rep: ACE) -> dict:
         n_max=torch.tensor(rep.n_max, dtype=torch.int32),
         correlation=torch.tensor(rep.correlation, dtype=torch.int32),
     )
-    _check_shapes(fields, {
-        "linear_coefficients": (rep.num_elements, rep.descriptor_dim),
-        "atomic_bias": (rep.num_elements,),
-    })
+    _check_shapes(fields, {"linear_coefficients": (rep.num_elements, rep.descriptor_dim)})
     return fields
 
 
@@ -369,11 +270,7 @@ def _cace_fields(rep: CACE) -> dict:
         num_angular_features=torch.tensor(rep.num_angular_features, dtype=torch.int32),
         **_cace_readout(rep),
     )
-    _check_shapes(fields, {
-        "element_embedding": (rep.num_elements, rep.embedding_dim),
-        "radial_mixing": (rep.embedding_dim ** 2, rep.l_max + 1, rep.num_raw_radial, rep.num_radial),
-        "atomic_bias": (rep.num_elements,),
-    })
+    _check_shapes(fields, {"element_embedding": (rep.num_elements, rep.embedding_dim)})
     return fields
 
 
@@ -398,19 +295,6 @@ def _dpa4c_fields(rep: DPA4C) -> dict:
         if key not in payload:
             raise ValueError(f"Missing CDESC DPA4C field {key}")
         fields[key] = torch.as_tensor(payload[key], dtype=torch.int32 if key in integer else torch.float32)
-    if fields["profile"].tolist() != [8, 4, 4, 4, 2] or fields["readout_dims"].tolist() != [70, 96, 96, 96, 1]:
-        raise ValueError("Unsupported CDESC DPA4C profile or readout")
-    if not (fields["calibration_inv_std"] > 0).all():
-        raise ValueError("CDESC DPA4C calibration must have positive inverse standard deviations")
-    n = rep.num_elements
-    _check_shapes(fields, {
-        "radial_table": (round(rep.cutoff / .002) + 1, 8, 3), "pair_scale": (n, n, 8),
-        "pair_shift": (n, n, 8), "type_embedding": (n, 8), "align1": (4, 4), "align2": (4, 4),
-        "proj1": (4, 4), "proj2": (4, 2), "bispectrum_degrees": (24,),
-        "bispectrum_indices": (24, 3), "bispectrum_scale": (24,), "calibration_mean": (70,),
-        "calibration_inv_std": (70,), "readout_weights": (70 * 96 + 2 * 96 * 96 + 96,),
-        "readout_biases": (3 * 96 + 1,), "atomic_bias": (n,),
-    })
     return fields
 
 
@@ -433,4 +317,4 @@ def export_cdesc(model, path: str | Path) -> str:
         energy_scale=scale,
         species_shift=shifts,
     )
-    return _write(path, kind, rep.species, fields)
+    return write_cdesc(path, kind, rep.species, fields)
