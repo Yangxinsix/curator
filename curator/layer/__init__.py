@@ -22,7 +22,7 @@ from .radial_basis import (
 )
 
 # Atomic maps and readouts
-from ._atomic_linear import AtomwiseLinear, AtomwiseNonLinear
+from ._atomic_linear import AtomwiseLinear, AtomwiseNonLinear, FeatureProjection, ProjectedElementEmbedding
 from ._atomwise_nn import (
     AtomwiseNN,
     Dense,
@@ -112,7 +112,7 @@ __all__ = [
     "PairwiseDistance", "get_pair_distance", "Strain", "OneHotAtomEncoding",
     "CosineCutoff", "PolynomialCutoff", "AgnesiTransform", "BesselBasis",
     "GaussianBasis", "RadialBasisEdgeEncoding", "SineBasis", "SoftTransform",
-    "SphericalHarmonicEdgeAttrs",
+    "SphericalHarmonicEdgeAttrs", "FeatureProjection", "ProjectedElementEmbedding",
     "AtomwiseLinear", "AtomwiseNonLinear", "AtomwiseNN", "Dense", "MACEAtomwiseNN",
     "MultiDomainAtomwiseNN", "MultiDomainMACEAtomwiseNN", "AtomwiseReduce",
     "MACEReadoutAdapter", "ShiftedSoftPlus", "ScaledSiLU", "safe_norm", "GatedEquivariantBlock",

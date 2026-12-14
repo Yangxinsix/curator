@@ -332,6 +332,9 @@ class DistillOutput(ModelOutput):
 
     def _normalize_teacher_value(self, value, target: Dict):
         """Express a physical teacher prediction in the student's loss units."""
+        if self.student_property == properties.node_feature_distill:
+            # Hidden features live in representation space, not physical units.
+            return value
         if self.student_property in {
             properties.energy_hessian,
             properties.energy_hessian_sampled,
@@ -441,6 +444,12 @@ class DistillOutput(ModelOutput):
             # Metrics compare physical predictions with physical targets.
             teacher_value = target[self.teacher_property]
 
+        if (self.student_property == properties.node_feature_distill
+                and teacher_value.shape != pred[self.student_property].shape):
+            raise ValueError(
+                f"Expected teacher node features shaped {tuple(pred[self.student_property].shape)}, "
+                f"got {tuple(teacher_value.shape)}. Set task.teacher_node_features to the teacher width."
+            )
         if self.teacher_projection_probe_key is not None:
             if self.teacher_projection_probe_key not in pred:
                 raise KeyError(

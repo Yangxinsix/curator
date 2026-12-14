@@ -66,6 +66,11 @@ def prepare_teacher_model_for_offline_distillation(
     requested_hessian_outputs = [
         key for key in hessian_outputs_requested if key in output_columns
     ]
+    # Internal representation features are normally omitted by extract_outputs.
+    # Do not expose arbitrary missing labels from the teacher input as predictions.
+    if (properties.node_final_feature in output_columns
+            and properties.node_final_feature not in model.model_outputs):
+        model.model_outputs = [*model.model_outputs, properties.node_final_feature]
     if not requested_hessian_outputs:
         return
     if any(
