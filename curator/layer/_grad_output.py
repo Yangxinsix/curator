@@ -149,3 +149,35 @@ class GradientOutput(ForceOutput):
     def __repr__(self):
         return (f"{self.__class__.__name__}(grad_on_edge_diff={self.grad_on_edge_diff}, "
                 f"grad_on_positions={self.grad_on_positions}, model_outputs={self.model_outputs})")
+
+class EnergyGradientOutput(torch.nn.Module):
+    """Train the conservative energy derivative alongside a direct force head."""
+
+    is_energy_gradient_auxiliary = True
+    only_train = True
+
+    def __init__(self, energy_key: str = properties.energy,
+                 output_key: str = properties.energy_gradient_forces) -> None:
+        super().__init__()
+        if output_key == properties.forces:
+            raise ValueError("EnergyGradientOutput must not replace the primary force output.")
+        self.energy_key = energy_key
+        self.output_key = output_key
+        self.model_outputs = [output_key]
+
+    def forward(self, data: properties.Type) -> properties.Type:
+        if not self.training:
+            return data
+        positions = data[properties.positions]
+        if not positions.requires_grad:
+            raise RuntimeError(
+                "EnergyGradientOutput needs differentiable positions. Enable "
+                "PairwiseDistance.compute_distance_from_R and compute_forces."
+            )
+        gradient = torch.autograd.grad(
+            [data[self.energy_key].sum()], [positions], create_graph=True, retain_graph=True,
+        )[0]
+        if gradient is None:
+            raise RuntimeError("EnergyGradientOutput requires the energy to depend on positions.")
+        data[self.output_key] = -gradient
+        return data

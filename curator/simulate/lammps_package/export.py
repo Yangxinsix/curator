@@ -11,9 +11,10 @@ from .manifest import SCHEMA, VERSION, _FORMATS, _sha256, manifest_path, read_ma
 
 def require_conservative_forces(model):
     """Never silently replace an independent force prediction with edge gradients."""
-    from curator.layer import DirectForceOutput
+    from curator.layer import ForceOutput, GradientOutput
 
-    if any(isinstance(m, DirectForceOutput) for m in model.modules()):
+    if any(isinstance(m, ForceOutput) and not isinstance(m, GradientOutput)
+           and m.produces_forces for m in model.modules()):
         raise ValueError(
             "LAMMPS requires conservative edge gradients. A DirectForceOutput "
             "cannot be substituted by the energy derivative."

@@ -186,6 +186,8 @@ class Representation(nn.Module):
 class NeuralNetworkPotential(nn.Module):
     """Base class for neural network potentials."""
 
+    _training_only_outputs: List[str]
+
     def __init__(
         self,
         representation: nn.Module,
@@ -296,6 +298,8 @@ class NeuralNetworkPotential(nn.Module):
 
     def __setstate__(self, state):
         super().__setstate__(state)
+        if "_training_only_outputs" not in state:
+            self._training_only_outputs = []
         # Only migrate old pickles. During deepcopy of an output module the
         # parent can be restored before its children via a bound callback.
         if "energy_derivative_scaling_version" not in state:
@@ -318,17 +322,18 @@ class NeuralNetworkPotential(nn.Module):
 
     def bind_energy_derivatives(self) -> None:
         """Associate each derivative with the head it actually differentiates."""
-        from curator.layer import DirectForceOutput, EnergyHessianOutput, GlobalRescaleShift, GradientOutput
+        from curator.layer import EnergyHessianOutput, ForceOutput, GlobalRescaleShift, GradientOutput
 
         self.configure_force_outputs()
+        self._training_only_outputs = [
+            key for module in self.output_modules if getattr(module, "only_train", False)
+            for key in getattr(module, "model_outputs", [])
+        ]
         producers = {}
         force_derivatives = {}
         direct_index = None
         needs_positions = False
         for index, output in enumerate(self.output_modules):
-            if isinstance(output, DirectForceOutput):
-                direct_index = index
-                continue
             if isinstance(output, GradientOutput):
                 output.requires_higher_order = False
                 keys = set(output.model_outputs) & {
@@ -338,6 +343,9 @@ class NeuralNetworkPotential(nn.Module):
                     keys.discard(properties.forces)
                 if properties.stress in keys:
                     keys.add(properties.virial)
+            elif isinstance(output, ForceOutput) and output.produces_forces:
+                direct_index = index
+                continue
             elif getattr(output, "is_energy_gradient_auxiliary", False):
                 needs_positions = True
                 keys = {output.output_key}
@@ -390,6 +398,13 @@ class NeuralNetworkPotential(nn.Module):
     def extract_outputs(self, data: properties.Type) -> properties.Type:
         if "all" in self.model_outputs:
             return data
+        if not self.training and self._training_only_outputs:
+            # Never expose placeholder derivatives or a copy of a batch label as a prediction.
+            result = torch.jit.annotate(properties.Type, {})
+            for key in self.model_outputs:
+                if key not in self._training_only_outputs:
+                    result[key] = data[key]
+            return result
         return {key: data[key] for key in self.model_outputs}
 
     def register_callbacks(self, target_module: Union[nn.Module, List[nn.Module], None] = None) -> None:

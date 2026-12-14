@@ -46,6 +46,7 @@ OPTIONAL_COLUMN_SPECS = {
     properties.cell: {"sql_type": "BLOB", "storage": "blob", "dtype": "float32", "shape": [3, 3]},
     properties.energy: {"sql_type": "FLOAT", "storage": "scalar", "dtype": "float32"},
     properties.forces: {"sql_type": "BLOB", "storage": "blob", "dtype": "float32", "shape": ["n_atoms", 3]},
+    properties.node_final_feature: {"sql_type": "BLOB", "storage": "blob", "dtype": "float32", "shape": ["n_atoms", "feature_dim"]},
     properties.energy_hessian: {"sql_type": "BLOB", "storage": "blob", "dtype": "float32", "shape": ["n_atoms", 3, "n_atoms", 3]},
     properties.energy_hessian_projected: {"sql_type": "BLOB", "storage": "blob", "dtype": "float32", "shape": ["num_probes", "n_atoms", 3]},
     properties.energy_hessian_probe_vectors: {"sql_type": "BLOB", "storage": "blob", "dtype": "float32", "shape": ["num_probes", "n_atoms", 3]},
@@ -328,7 +329,7 @@ class QMDatabase:
         for idx, dim in enumerate(shape_spec):
             if dim == "n_atoms":
                 value = int(n_atoms)
-            elif dim in {"num_probes", "n_probes"}:
+            elif dim in {"num_probes", "n_probes", "feature_dim"}:
                 if unknown_idx is not None:
                     raise ValueError(f"Only one inferred dimension is supported in SQLite shape specs: {shape_spec}")
                 unknown_idx = idx

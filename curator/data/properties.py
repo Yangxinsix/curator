@@ -35,6 +35,7 @@ precomputed_forces: Final[str] = "_precomputed_forces"
 # chemical properties
 energy: Final[str] = "energy"
 forces: Final[str] = "forces"
+energy_gradient_forces: Final[str] = "energy_gradient_forces"
 energy_hessian: Final[str] = "energy_hessian"
 energy_hessian_sampled: Final[str] = "energy_hessian_sampled"
 energy_hessian_sample_indices: Final[str] = "energy_hessian_sample_indices"
@@ -85,6 +86,8 @@ node_embedding: Final[str] = "_node_embedding"                  # this is typica
 node_attr: Final[str] = "_node_attribute"                       # this will not change during forward once generated
 node_feat: Final[str] = "_node_feature"
 node_final_feature: Final[str] = "_node_final_feature"
+node_feature_distill: Final[str] = "node_feature_distill"
+teacher_node_features: Final[str] = "teacher_node_features"
 node_vect: Final[str] = "_node_vector"
 sc: Final[str] = "_skip_connection"
 
@@ -104,6 +107,8 @@ _DEFAULT_NODE_FIELDS: Set[str] = {
     positions,
     node_feat,
     node_final_feature,
+    node_feature_distill,
+    teacher_node_features,
     node_vect,
     node_attr,
     symbols,
@@ -112,6 +117,7 @@ _DEFAULT_NODE_FIELDS: Set[str] = {
     atomic_energy,
     atomic_energy_sd,
     forces,
+    energy_gradient_forces,
     force_sd_per_atom,
     maha_dist_per_atom,
     image_idx,

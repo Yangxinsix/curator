@@ -2,9 +2,64 @@ from ._ops import Linear
 from e3nn import o3
 from e3nn.nn import Activation
 from e3nn.util.jit import compile_mode
+from os import PathLike
 from typing import Optional, Callable
+import numpy as np
 import torch
 from curator.data import properties
+
+
+class FeatureProjection(torch.nn.Module):
+    """Map final scalar node features to the teacher width before comparison."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        input_key: str = properties.node_final_feature,
+        output_key: str = properties.node_feature_distill,
+    ) -> None:
+        super().__init__()
+        if min(in_features, out_features) < 1:
+            raise ValueError("Feature projection widths must be positive.")
+        self.linear = torch.nn.Linear(in_features, out_features)
+        self.input_key = input_key
+        self.output_key = output_key
+        self.model_outputs = [output_key]
+
+    def forward(self, data: properties.Type) -> properties.Type:
+        if self.input_key not in data:
+            raise KeyError(f"Student representation did not provide '{self.input_key}'.")
+        data[self.output_key] = self.linear(data[self.input_key])
+        return data
+
+
+class ProjectedElementEmbedding(torch.nn.Module):
+    """Project a fixed [element, channel] table into the student's embedding."""
+
+    def __init__(
+        self,
+        embeddings,
+        out_features: int,
+        index_offset: int = 0,
+    ) -> None:
+        super().__init__()
+        if isinstance(embeddings, (str, PathLike)):
+            embeddings = np.load(embeddings, allow_pickle=False)
+        table = torch.as_tensor(embeddings).detach().to(torch.get_default_dtype())
+        if table.ndim != 2 or not table.numel():
+            raise ValueError("embeddings must have shape [num_elements, num_features].")
+        if not torch.isfinite(table).all():
+            raise ValueError("embeddings must contain finite values.")
+        self.register_buffer("embeddings", table.clone())
+        self.projection = torch.nn.Linear(table.shape[1], out_features)
+        self.index_offset = int(index_offset)
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        # embedding rejects negative indices instead of wrapping to the last row.
+        values = torch.nn.functional.embedding(indices + self.index_offset, self.embeddings)
+        return self.projection(values)
+
 
 class AtomwiseLinear(torch.nn.Module):
     def __init__(

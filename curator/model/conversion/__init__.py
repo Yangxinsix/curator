@@ -29,6 +29,7 @@ from curator.layer import (
     AtomwiseReduce,
     DirectForceOutput,
     EnergyHessianOutput,
+    ForceOutput,
     GlobalRescaleShift,
     GradientOutput,
     MACEAtomwiseNN,
@@ -251,8 +252,8 @@ def _transform_model_to_direct_force_impl(
     direct_model = copy.deepcopy(model)
     direct_model.heads = heads or [properties.energy, properties.forces]
     outputs = direct_model.output_modules
-    direct = next((m for m in outputs if isinstance(m, DirectForceOutput)), None)
-    if direct is None:
+    if not any(isinstance(m, ForceOutput) and not isinstance(m, GradientOutput)
+               and m.produces_forces for m in outputs):
         replacement = DirectForceOutput()
         for index, module in enumerate(outputs):
             if not isinstance(module, GradientOutput) or not module.produces_forces:

@@ -85,6 +85,13 @@ def resume_identity(config, dm, inputs):
     train = OmegaConf.to_container(config.trainer, resolve=True)
     ema = [entry for entry in train.get("callbacks") or []
            if entry and entry.get("_target_") == "curator.train.ExponentialMovingAverage"]
+    schedules = [entry for entry in train.get("callbacks") or []
+                 if entry and entry.get("_target_", "").endswith(".DistillLossWeightSchedule")]
+    objective = dict(outputs=task.get("outputs"), normalize=task.get("normalize_domain_loss"),
+                     per_atom=task.get("energy_per_atom_loss"), loss_weights=task.get("loss_weights"),
+                     weights=dict(getattr(dm, "domain_weights", {})))
+    if schedules:
+        objective["distill_schedules"] = schedules
     optimizer = {key: task.get(key) for key in (
         "optimizer", "optimizer_groups", "scheduler", "scheduler_monitor", "warmup_steps",
     )}
@@ -101,9 +108,7 @@ def resume_identity(config, dm, inputs):
         )}),
         "model": fingerprint(dict(model=OmegaConf.to_container(config.model, resolve=True),
                                   finetune=config.get("finetune"))),
-        "objective": fingerprint(dict(outputs=task.get("outputs"), normalize=task.get("normalize_domain_loss"),
-                                      per_atom=task.get("energy_per_atom_loss"), loss_weights=task.get("loss_weights"),
-                                      weights=dict(getattr(dm, "domain_weights", {})))),
+        "objective": fingerprint(objective),
         "optimizer": fingerprint(dict(optimizer, ema=ema)),
     }
 

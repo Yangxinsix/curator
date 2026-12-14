@@ -341,6 +341,7 @@ class EnergyHessianOutput(torch.nn.Module):
         probe_distribution: str = "gaussian",
         model_outputs: Optional[List[str]] = None,
         update_callback: Optional[Callable] = None,
+        only_train: bool = False,
     ) -> None:
         super().__init__()
         self.vectorize = vectorize
@@ -350,6 +351,7 @@ class EnergyHessianOutput(torch.nn.Module):
         self.probe_key = probe_key
         self.normalize_probes = bool(normalize_probes)
         self.probe_distribution = str(probe_distribution)
+        self.only_train = bool(only_train)
         self.update_callback = update_callback
         self.model_outputs = model_outputs if model_outputs is not None else [properties.energy_hessian]
 
@@ -367,6 +369,8 @@ class EnergyHessianOutput(torch.nn.Module):
         data: properties.Type,
         training: Optional[bool] = None,
     ) -> properties.Type:
+        if getattr(self, "only_train", False) and not self.training:
+            return data
         if (
             properties.energy_hessian not in self.model_outputs
             and properties.energy_hessian_sampled not in self.model_outputs
@@ -376,7 +380,7 @@ class EnergyHessianOutput(torch.nn.Module):
         ):
             return data
         if properties.forces not in data:
-            raise KeyError("EnergyHessianOutput requires `forces` in the batch. Add GradientOutput before EnergyHessianOutput.")
+            raise KeyError("EnergyHessianOutput requires `forces` in the batch. Add a force-producing output before EnergyHessianOutput.")
         if properties.positions not in data:
             raise KeyError("EnergyHessianOutput requires `positions` in the batch.")
         forces = data[properties.forces]

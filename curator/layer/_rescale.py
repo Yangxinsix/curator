@@ -308,8 +308,13 @@ class GlobalRescaleShift(nn.Module):
         self.heads = resolve_heads(heads)
         self.energy_derivatives = []
         self._derivatives_before_scale = []
-        self.force_derivatives = []
-        self._force_derivatives_before_scale = []
+        # Standalone calibration with an explicit force head assumes
+        # independent forces. A bound potential supplies the exact producers.
+        self.force_derivatives = (
+            [properties.energy_hessian, properties.energy_hessian_sampled, properties.energy_hessian_projected]
+            if any(head.key == properties.forces for head in self.heads) else []
+        )
+        self._force_derivatives_before_scale = list(self.force_derivatives)
         self._initialize_transforms(scale_trainable=scale_trainable, shift_trainable=shift_trainable)
 
     def __setstate__(self, state):

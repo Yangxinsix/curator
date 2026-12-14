@@ -22,7 +22,7 @@ from .radial_basis import (
 )
 
 # Atomic maps and readouts
-from ._atomic_linear import AtomwiseLinear, AtomwiseNonLinear
+from ._atomic_linear import AtomwiseLinear, AtomwiseNonLinear, FeatureProjection, ProjectedElementEmbedding
 from ._atomwise_nn import (
     AtomwiseNN,
     Dense,
@@ -36,6 +36,9 @@ from .nonlinearities import ShiftedSoftPlus
 from .activation import ScaledSiLU
 from .norm import safe_norm
 from .gated_equivariant import GatedEquivariantBlock
+from .initialization import reset_linear
+from .residual import ResidualAdd
+from .variance_scale import VarianceScale
 
 # Message passing and physical energy terms
 from . import interaction, physics
@@ -55,7 +58,7 @@ from ._symmetric_contraction import Contraction, SymmetricContraction
 
 # Derivative outputs and calibration
 from ._energy_hessian import EnergyHessianOutput
-from ._grad_output import GradientOutput
+from ._grad_output import EnergyGradientOutput, GradientOutput
 from ._force_output import DirectForceOutput, ForceOutput, IrrepsForceHead, ScalarVectorForceHead
 from ._rescale import GlobalRescaleShift, MultiDomainRescaleShift, PerSpeciesRescaleShift, PerSpeciesScale
 
@@ -109,17 +112,18 @@ __all__ = [
     "PairwiseDistance", "get_pair_distance", "Strain", "OneHotAtomEncoding",
     "CosineCutoff", "PolynomialCutoff", "AgnesiTransform", "BesselBasis",
     "GaussianBasis", "RadialBasisEdgeEncoding", "SineBasis", "SoftTransform",
-    "SphericalHarmonicEdgeAttrs",
+    "SphericalHarmonicEdgeAttrs", "FeatureProjection", "ProjectedElementEmbedding",
     "AtomwiseLinear", "AtomwiseNonLinear", "AtomwiseNN", "Dense", "MACEAtomwiseNN",
     "MultiDomainAtomwiseNN", "MultiDomainMACEAtomwiseNN", "AtomwiseReduce",
     "MACEReadoutAdapter", "ShiftedSoftPlus", "ScaledSiLU", "safe_norm", "GatedEquivariantBlock",
+    "reset_linear", "ResidualAdd", "VarianceScale",
     "DirectForceOutput", "ForceOutput", "IrrepsForceHead", "ScalarVectorForceHead",
     "ConvNetLayer", "EquivariantProductBasisBlock", "InteractionLayer", "PainnMessage",
     "PainnUpdate", "RealAgnosticDensityInteractionBlock", "RealAgnosticDensityResidualInteractionBlock",
     "RealAgnosticInteractionBlock", "RealAgnosticResidualInteractionBlock",
     "ChargeEquilibration", "EwaldSummation", "PairRepulsionEnergy", "ZBLBasis",
     "Contraction", "SymmetricContraction",
-    "EnergyHessianOutput", "GradientOutput", "GlobalRescaleShift", "MultiDomainRescaleShift",
+    "EnergyGradientOutput", "EnergyHessianOutput", "GradientOutput", "GlobalRescaleShift", "MultiDomainRescaleShift",
     "PerSpeciesRescaleShift", "PerSpeciesScale",
     "BaseKMEAggregator", "DistanceMetrics", "FeatureAggregator", "FeatureCalculator",
     "FeatureExtractor", "FeatureKernel", "FeatureSpec", "FeatureStatistics", "H5Feature",
