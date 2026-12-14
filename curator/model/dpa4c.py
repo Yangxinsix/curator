@@ -591,11 +591,8 @@ class DPA4C(Representation):
             del data[properties.precomputed_edge_energy_gradient]
         if properties.precomputed_forces in data:
             del data[properties.precomputed_forces]
-        data = descriptor_outputs(data, atomic_energy, descriptor)
-        if "node_mask" in data:
-            moments = torch.where(data["node_mask"][: moments.shape[0], None], moments, 0.0)
-        data[properties.node_embedding] = moments
-        data[properties.node_vect] = self._vector_features(moments)
+        data = descriptor_outputs(data, atomic_energy, descriptor, moments)
+        data[properties.node_vect] = self._vector_features(data[properties.node_embedding])
         return data
 
     @torch.jit.ignore
