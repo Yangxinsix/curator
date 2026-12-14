@@ -173,6 +173,12 @@ curator-train cfg=jax.yaml model/representation=esen run_path=../../runs/jax-ese
 | `allegro` | Native strictly local edge model. Neighbors contribute to their center's environment. |
 | `esen` | Native eSEN-style smooth edge-axis convolutions with `lmax=1` or `2`. Set a graph neighbor limit with `data.max_neighbors`. |
 
+[Automatic graph bucketing](auto-bucketing.md) works with either engine.
+Select Torch for ACE, CACE, DPA4C, direct forces, the optional PaiNN
+engineering variants and [node-feature or auxiliary force distillation](torch-distillation.md).
+For charge labels, JAX accepts `model=qeq task/outputs=energy_force_charge`.
+The [Torch stationarity preset](charge-supervision.md) uses a different residual definition.
+
 Use the corresponding JAX checkpoint for each model. MACE and NequIP use their own parameter layouts. The Allegro and eSEN selectors train native implementations from scratch and accept JAX weights. External Torch backbones, hooks, FairChem weights and third-party checkpoints are unsupported. Set `jax.dtype=float64` for precision checks. Leave `wrapper.backend`, `compile` and `deploy_model` at their JAX defaults.
 
 ## Train stress, virial or charges

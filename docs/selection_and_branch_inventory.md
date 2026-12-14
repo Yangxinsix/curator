@@ -1,7 +1,7 @@
 # Selection, simulations and branch inventory
 
-This inventory records the 2026-12-12 extraction from the corrected baseline
-`1505713`. Commit names identify the source of a change even when branches
+This inventory covers the 2026-12-12 baseline `1505713` and the 2026-12-14
+integration of tools, KME v2, LAMMPS and Agent features. Commit names identify the source of a change even when branches
 move. The tables distinguish checks in this checkout from tests that live
 only at a source revision. The latter are review targets, with no implied
 test result. Test names are relative to `test/`.
@@ -13,6 +13,7 @@ test result. Test names are relative to `test/`.
 | KME `2657102` | Parameter-gradient factors, Gaussian sketches and joint random Fourier features (RFF) | `test_readout_gradient_factors.py`, `test_readout_joint_rff.py`, `test_rff_kernels.py` | Joint gradients require a supported native weight layout. Use a supported layer or request the input feature `gnn-id`. |
 | KME `2657102` | Exact Gaussian kernel mean embeddings (KME), blocked Nyström transforms and frozen map identity | `test_exact_kme_selection.py`, `test_nystrom.py` | Keep model, layer, width, bandwidth and map fixed across pool and training data. Prepare a distinct basis per ensemble member. Selection with a single shared Nyström state accepts one model. The exact kernel is a Python reference for small problems. |
 | KME `2657102` | Versioned unscaled coordinates, ridge MaxDet, greedy and DIRECT selection | `test_greedy_selection.py`, `test_direct_birch_selection.py`, `test_selection_normalization.py` | Use `selection_kwargs.regularization=0` for unregularized MaxDet. DIRECT requires scikit-learn. Fixed-budget MaxDist works without it. |
+| KME `f57cb2a` | Pre-calibration atomic readout gradients, FP64 five-bandwidth Nyström maps, first and second moments, anchored FPS, LCMD, MaxDet and landmark DIRECT | `test_q5_nystrom.py`, `test_op_kernel.py`, `test_op_maxdet.py`, `test_kme_selection.py`, `test_kme_cli.py` | [Q5 selection](../curator/select/README.md) calibrates on an ordered pool. Supply anchors as indices into that pool. Rebuild maps when inputs change. |
 | Local KME changes on `38a2c02` | Shared streams, randomized pivoted Cholesky, block pivots, projection residuals, adaptive budgets and reusable DIRECT preprocessing | `test_selection_streams.py`, `test_projection_residual.py`, `test_adaptive_selection.py` | Python callers can use `select_until` on a nested prefix. Use `evaluate_budget_grid` for whole DIRECT subsets. Fixed-budget selectors remain available. |
 | Local Agent changes on `a98b060` and native PaiNN on `1505713` | Packaged scalar hooks, domain selection, edge readout grouping, HDF5 streaming, correct frame indices and PaiNN weight multipliers | `test_selection_indices.py`, `test_readout_gradient_factors.py` | An edge readout needs supplied edges grouped by structure with at least one edge per structure. Local Mahalanobis scoring expects atoms. Use global pooling for edge features. Test doubles cover external hooks. |
 | Ignored tests in local KME | Reciprocal Ewald terms, ZBL screening and atomic energy rescaling | `test_ewald.py`, `test_pair_repulsion.py`, `test_global_rescale_shift_atomic_energy.py` | Three of 28 ignored Python files were extracted. Remaining scripts include external weights, CUDA library checks, prior conversion interfaces, workflow and benchmark drivers. |
@@ -41,8 +42,8 @@ Nyström map. It cannot detect a replacement checkpoint or reordered frames
 with the same dimensions. Use fresh paths when the model, dataset or filter
 changes. Preserve old results for comparisons.
 
-The JSON selection protocol is version 2. The default preserves feature
-distances. Historical variance normalization is explicit via
+Q5 writes selection protocol version 3. Existing selectors keep version 2.
+Use a separate JSON file for each protocol. The default preserves feature distances. Historical variance normalization is explicit via
 `legacy_variance_normalization=true` or the older
 `export_normalized_features=true` alias. It changes selection and is
 incompatible with an independent training set or a Nyström map. HDF5
@@ -57,11 +58,12 @@ coordinates remain raw. Earlier schedules, optimizer and EMA patches from
 | Agent `31a1eee` | Foundation registry, adapter capability filtering and optional MCP runners | Current `test_foundation_registry.py`, `test_mcp_contract.py` | Registry checks are offline. Validate real providers in their own environments. Native models do not require MCP. |
 | Agent `31a1eee` | Simulation planning, ASE and TorchSim execution, velocity initialization, summaries, physical units and validation | Current `simulation/test_simulation_contract.py` | The MCP simulation planner handles ASE and TorchSim. Use `curator-simulate` with [the LAMMPS recipe](../example/simulate/lammps/simulate.yaml) for a local LAMMPS job. |
 | Agent `31a1eee` | Native readout uncertainty and scriptable node-feature Mahalanobis injection | Current `simulation/test_uncertainty_injection.py` | Use `uncertainty_method="none"` for an unscored smoke run. Such a run cannot establish uncertainty quality. |
-| Agent `31a1eee` | Experimental direct forces, response heads and new distillation objectives | Source `test_direct_force_output.py`, `test_direct_force_transform_order.py`, `test_feature_distillation.py`, `test_distill_normalization.py` | Preserve the source checkpoint and its transform order. The default reference remains a conservative energy derivative. |
-| Agent `31a1eee` | Further QEq task growth, evaluator changes, dynamic loss and PaiNN optimization candidates | Source `test_qeq_task_growth.py`, `test_evaluator_metrics.py`, `test_dynamic_phl.py`, `test_painn_engineering.py` | Compare separately against the native calibration, effective component masks and timing conventions before porting. |
+| Agent `31a1eee` | [Direct force heads](direct-force.md), scalar/vector and irreps features, [teacher projections and loss schedules](torch-distillation.md) | Current `test_direct_force_output.py`, `test_direct_force_transform_order.py`, `test_feature_distillation.py`, `test_distill_normalization.py` | Preserve the source checkpoint and its transform order. The default reference remains a conservative energy derivative. |
+| Agent `31a1eee` | QEq task growth, evaluation, dynamic loss and optional PaiNN controls | Current `test_qeq_task_growth.py`, `test_evaluator_metrics.py`, `test_dynamic_phl.py`, `test_painn_engineering.py` | Use the [charge supervision guide](charge-supervision.md) for the opt-in residual loss. Standard PaiNN keeps the original defaults. |
 
-The [current MCP service](direct-tools.md) exposes individual operations.
-For the optional legacy server, use a new `out` directory for each training job, workflow, backend
+The [direct MCP server](direct-tools.md) exposes seven operations through isolated
+workers. The default `curator-mcp` also supports workflow and training tools.
+Use a new `out` directory for each training job, workflow, backend
 request, deployment or uncertainty injection. A repeated request returns
 `OutputDirectoryInUse` and preserves previous artifacts. To resume, supply
 the prior checkpoint as input and write the new run separately. Relative
@@ -102,27 +104,20 @@ The ten remaining paths fall into four groups.
 | Source | Scope | Checks | Omission and fallback |
 | --- | --- | --- | --- |
 | LAMMPS `4d7e364` | MTP and NEP references, optional CUDA derivatives and CDESC | Current `test_mtp_backend.py`, `test_nep_backend.py`, `test_cdesc.py` and [descriptor benchmarks](../scripts/benchmarks/README.md) | Keep the Torch reference and validate CUDA on each target device. |
-| LAMMPS `4d7e364` | ACE, CACE, DPA4C and additional native backends | Source `test_ace.py`, `test_cace.py`, `test_dpa4c.py` and `test_dpa4c_cutoff.py` | These remain separate pending numerical and device checks. |
-| LAMMPS `4d7e364` | Model packages, pressure, host MPI and fused PaiNN | Current `test_lammps_package.py`, `test_lammps_executable.py`, `test_lammps_mpi.py`, `test_painn_fused.py` | [Supported executors](../interface/README.md) cover local models. QEq, KSpace, distributed CUDA and ACVR deployments remain separate. |
+| LAMMPS `4d7e364` | ACE, CACE, DPA4C Nano and Small, native training and inference | Current `test_cluster_backends.py`, `test_dpa4c_backend.py`, `test_descriptor_workflows.py` and `test_lammps_descriptor_cuda.py` | [DPA4C Small](dpa4c.md) supports ML-IAP and TorchScript packages. The native CDESC profile covers Nano. |
+| LAMMPS `4d7e364` | Model packages, pressure, host MPI and fused PaiNN | Current `test_lammps_package.py`, `test_lammps_executable.py`, `test_lammps_mpi.py`, `test_painn_fused.py` | [Supported executors](../interface/README.md) cover local models. Single-node CUDA MPI support is restricted to the documented executors. QEq, KSpace and ACVR deployments remain separate. |
 | ACVR v1 `99e1462` | Experimental conditioned datasets, joint losses, charge constraints, q-EFA, variational and phonon response | Source `test_acvr_condition_inputs.py`, `test_acvr_joint_loss.py`, `test_acvr_periodic_charge_oracle.py`, `test_efa_periodic.py`, `test_acvr_implicit_backward.py`, `test_acvr_phonon_response.py` | Keep training lifecycle, boundaries and calibration with v1. Dataset conventions and finite differences are candidates for independent reuse. |
 | Directional ACVR `e9feb28` | Deployment archive and four root charge, proposal and Ewald changes | Source `experiments/dpa4c_directional_20261117/src/experiments/dpa4c_directional/check_transport.py` | Preserve its manifest and input hashes. Reproduction also needs the original data, split, checkpoint and environment. |
 | Curator VELM ACVR v2 `a8de2bc` | Comparison for data, batching and native operators. Experimental Green functions, solver, response, resume and ML-IAP | Source `test_acvr_v2_data.py`, `test_acvr_v2_green.py`, `test_acvr_v2_solver.py`, `test_acvr_v2_response.py`, `test_acvr_v2_training_e2e.py`, `test_acvr_v2_mliap.py` | Keep the v2 solver, residual thresholds, boundary conditions and checkpoint format together. Avoid mixing v1 and v2 calibration. |
 
-The local LAMMPS tree had six modified and three new paths.
-`dpa4c_small.py`, `dpa4c_small.cu`, `dpa4c_backend.py` and its backend
-test matched v2 byte-for-byte. The DPA4C model, model test and
-`features.py` differed. The two local data presets use 6 Å. Keep 5 Å as
-the general default and request a model-specific cutoff explicitly.
+The [descriptor presets](descriptor_training.md) use 6 Å for DPA4C and
+5 Å for the other families. Override `data.cutoff` explicitly when loading a
+different setup. Check the feature layout at the output head. In particular,
+scalar/vector features and flattened e3nn irreps require different readouts.
+The [cluster guide](lammps/hhu-build.md) covers the CPU, SM80 and SM86
+profiles and optional Kokkos NPT patch.
 
-Agent requires positive scalar and vector channel counts, or a separate
-flattened e3nn irreps description. Local LAMMPS permits zero vector
-channels and packs vectors from `[atoms, 3, channels]` into channel-major
-triples following the scalars. V2 additionally separates species and
-channel-major moments with explicit parity. Validate the layout at the
-consuming output head. The three `model/features.py` files are incompatible
-as drop-in replacements.
-
-## CPU evidence and rollback
+## Historical CPU evidence and rollback
 
 The selection, simulation and three recovered offline test groups passed
 379 CPU cases with the shared CLI and artifact helpers in place. On the
@@ -140,5 +135,5 @@ To isolate a regression, use the runtime alternatives in each row, retain
 output files and compare the same inputs with the pinned baseline.
 For a code rollback, revert dependent integration commits in reverse order,
 including command and configuration wiring when removing a feature.
-Use a fresh cache and a new results path for either revision. Source
-branches, model files and original local workspaces remain separate.
+Use a fresh cache and a new results path for either revision. Keep the source revision, original
+checkpoints and data splits together when comparing runs.

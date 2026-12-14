@@ -40,14 +40,14 @@ Every stage can run independently, while [MyQueue](https://myqueue.readthedocs.i
 
 | | Where CURATOR is strongest |
 |---|---|
-| **Models** | **PaiNN · NequIP · MACE · Allegro · eSEN · MatGL.** Train CURATOR's native architectures, attach CURATOR heads to external backbones, or bring pretrained models into the same workflow through dedicated adapters. |
-| **Training** | **Train, adapt, or compress.** PyTorch Lightning powers distributed training and composite energy/force/virial/Hessian objectives; full, head-only, and LoRA **fine-tuning** sit alongside hessian-based **knowledge distillation**. |
+| **Models** | **PaiNN · NequIP · MACE · Allegro · eSEN · ACE · CACE · DPA4C · MTP · NEP.** Train native architectures and [local descriptor models](docs/descriptor_training.md) or adapt external backbones such as MatGL. |
+| **Training** | Train with PyTorch Lightning or the [native JAX engine](docs/jax.md). Both share validation and checkpoint management. Torch supports LoRA, [direct forces](docs/direct-force.md) and [node-feature and Hessian distillation](docs/torch-distillation.md). |
 | **Exploration** | Run ASE or **TorchSim** directly, or use **`pair_style curator`** and **`pair_style mliap unified`** in LAMMPS. |
 | **Uncertainty** | **Uncertainty-aware simulation** Ensemble disagreement and Mahalanobis distance can be evaluated at run time, globally or per atom. |
-| **Selection** | **Model-aware data curation.** Build feature space from gradient-based or learned latent features, then collect structures with active learning algorithms like **LCMD** or **DIRECT/BIRCH**,  Max-distance, max-determinant, and CUR.
+| **Selection** | Select structures using gradient or latent features with LCMD, DIRECT/BIRCH, MaxDist, MaxDet or CUR. [KME v2](curator/select/README.md) adds pool-calibrated Q5 maps and anchored selection. |
 | **Labeling** | VASP and GPAW adapters for DFT labeling. |
 | **Evaluation** | Built-in energy/force metrics and diagnostic plots support. |
-| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript or native MTP/NEP CUDA kernels. ML-IAP supports ensembles and Mahalanobis distance. |
+| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript or native CUDA kernels for ACE, CACE, DPA4C Nano, MTP and NEP. ML-IAP supports ensembles and Mahalanobis distance. |
 
 All stages use the same YAML configuration system without requiring the full workflow to run as one monolith.
 
@@ -87,7 +87,7 @@ The current development branch requires Python 3.10 or newer.
 
 For the source checkout, see [training, data and deployment checks](docs/integration.md)
 for shared frame IDs, checkpoint compatibility and reproducible comparisons.
-Use `.[selection]` for DIRECT and `.[mcp]` for the MCP server.
+Use `.[selection]` for DIRECT, `.[kme]` for the KME v2 selectors and `.[mcp]` for the [MCP servers](docs/direct-tools.md).
 
 ### Optional JAX training
 
@@ -203,7 +203,8 @@ curator-deploy runs/train/model_path --target lammps \
 
 The default executor is ML-IAP. A standard single-domain JAX PaiNN run can
 replace `runs/train/model_path` with `runs/jax-painn`. Use `--backend native_cuda`
-for supported MTP and NEP deployments. The [interface guide](interface/README.md)
+for supported conservative FP32 ACE, CACE, DPA4C Nano, MTP and NEP models.
+[DPA4C Small](docs/dpa4c.md) can use TorchScript or ML-IAP. The [interface guide](interface/README.md)
 covers the element order, MPI and CUDA limits, virial conventions, uncertainty
 outputs and legacy exports.
 
@@ -242,7 +243,13 @@ curator/configs/
 - [Documentation](https://curator-gnn.readthedocs.io/en/latest/)
 - [Training tutorial](https://curator-gnn.readthedocs.io/en/latest/tutorials/training.html)
 - [Code map and import compatibility](docs/code-layout.md)
+- [Python API, CLI and MCP](docs/direct-tools.md)
+- [Automatic graph buckets](docs/auto-bucketing.md)
 - [Training Curator models with JAX](docs/jax.md)
+- [Local descriptors and CUDA training](docs/descriptor_training.md)
+- [Direct and conservative force heads](docs/direct-force.md)
+- [Torch teacher labels, projections and loss schedules](docs/torch-distillation.md)
+- [Charge supervision](docs/charge-supervision.md)
 - [Fine-tuning and knowledge distillation](https://curator-gnn.readthedocs.io/en/latest/tutorials/fine_tuning_and_distillation.html)
 - [LAMMPS interface guide](interface/README.md)
 - [LAMMPS ML-IAP documentation](docs/source/interface/lammps_mliap.rst)
