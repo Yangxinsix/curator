@@ -173,6 +173,8 @@ def energy_transform(model) -> tuple[torch.Tensor, torch.Tensor]:
         return torch.tensor(1., dtype=torch.float32), torch.zeros(len(numbers), dtype=torch.float32)
     if not module._initialized:
         raise ValueError("CDESC cannot export an uninitialized GlobalRescaleShift")
+    if module._physical_contributions or module._normalized_copies:
+        raise ValueError("CDESC cannot encode physical contributions or normalized copies")
     transforms = (module.scales, module.shifts, module.atomic_scales, module.atomic_shifts)
     if (len(module.heads) != 1 or module._reduced_outputs != [(p.energy, p.atomic_energy, "sum")]
             or any(len(group) != 1 or group[0].data_key != p.atomic_energy for group in transforms)):

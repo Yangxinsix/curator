@@ -263,7 +263,7 @@ def test_cdesc_v1_golden_bytes(tmp_path):
     (lambda m: m.double(), "float32"),
     (lambda m: m.set_energy_derivative_scaling(0), "version 1"),
     (lambda m: m.output_modules.append(torch.nn.Identity()), "output transform"),
-    (lambda m: m.output_modules.append(GradientOutput()), "at most one"),
+    (lambda m: m.output_modules.append(GradientOutput(model_outputs=["stress"])), "at most one"),
     (lambda m: m.model_outputs.append("charges"), "derivatives"),
     (lambda m: setattr(m, "heads", ["energy", "forces"]), "single energy head"),
     (lambda m: setattr(m.output_modules[-1], "_initialized", False), "uninitialized"),
@@ -284,6 +284,19 @@ def test_cdesc_rejects_unsupported_models_before_writing(tmp_path, change, match
         change(model)
     path = tmp_path / "invalid.cdesc"
     with pytest.raises(ValueError, match=match):
+        export_cdesc(model, path)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("relation", ["physical_contributions", "normalized_copies"])
+def test_cdesc_never_drops_output_corrections(tmp_path, relation):
+    model = _model()
+    model.output_modules[-1] = GlobalRescaleShift(
+        heads=model.output_modules[-1].heads,
+        **{relation: [dict(source="qeq_energy", destination="energy", scale_like="energy")]},
+    )
+    path = tmp_path / "invalid.cdesc"
+    with pytest.raises(ValueError, match="physical contributions or normalized copies"):
         export_cdesc(model, path)
     assert not path.exists()
 
