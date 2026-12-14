@@ -4,7 +4,7 @@ from myqueue.task import Task
 from typing import Optional, Dict, Tuple, Final, Union
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from curator.config_utils import read_user_config, register_resolvers
-from curator.simulate.outputs import simulation_outputs
+from curator.simulate.outputs import simulation_outputs, trajectory_system_count
 from pathlib import Path
 
 register_resolvers()
@@ -141,6 +141,28 @@ def _simulation_files(cfg):
     return list(dict.fromkeys(pool + warnings)), source[0] if len(source) == 1 else source
 
 
+def _restart_index(previous, source):
+    """A combined writer appends a full group of systems on each callback."""
+    simulator = previous.simulator
+    engine_outputs = (simulator.get("engine") or {}).get("outputs") or {}
+    combined = any(
+        callback.get("_target_", "").split(".")[-1] == "TrajectoryWriter" and not callback.get("per_system")
+        for callback in simulator.get("callbacks") or []
+    )
+    if engine_outputs.get("restart_source") or not combined:
+        return -1
+    if isinstance(source, list):
+        raise ValueError("Multiple trajectory writers include a combined file. Set simulator.read_traj and image_index.")
+    count = trajectory_system_count(simulator)
+    if count is None:
+        raise ValueError(
+            "Cannot infer the system count for a combined trajectory restart. "
+            "Set simulator.image_index to the final indices (e.g. [-2, -1] for two systems) "
+            "or provide simulator.read_traj for the next round."
+        )
+    return -1 if count == 1 else list(range(-count, 0))
+
+
 def simulate(
     deps: list[Task],
     model_path: list[str],
@@ -173,6 +195,7 @@ def simulate(
             sim = job_config.get("simulator")
             options = sim if isinstance(sim, DictConfig) else {}
             read_traj = options.pop("read_traj", None)
+            explicit_index = "image_index" in options
             image_index = options.pop("image_index", -1)
             cfg = read_user_config(job_config, config_name='simulate.yaml')
             if "defaults" in job_config:
@@ -194,6 +217,8 @@ def simulate(
                     prior = OmegaConf.load(snapshot) if snapshot.is_file() else cfg.copy()
                     prior.run_path = str(previous.resolve())
                     _, read_traj = _simulation_files(prior)
+                    if not explicit_index:
+                        image_index = _restart_index(prior, read_traj)
                 cfg.simulator.init_traj = read_traj
                 cfg.simulator.start_index = image_index
 
@@ -252,6 +277,9 @@ def select(
             # TODO: load old model and get pool_set and al_info
             cfg.model_path = model_path
             cfg.pool_set = pool_path[name]
+            # A stale standalone data_url takes priority over pool_set in the CLI.
+            # The labels must use exactly the pool whose indices were selected.
+            cfg.data_url = None
             al_info[name] = cfg.run_path + '/selected.json'
 
             OmegaConf.save(cfg, run_path / 'select.yaml', resolve=False)

@@ -252,3 +252,28 @@ def test_q5_consumes_workflow_shards_in_order(model, trajectory, tmp_path):
     record = tmp_path / "selection.json"
     assert _selector(model).select(sources, select_batch_size=4, save_json=record) == full
     assert json.loads(record.read_text())["dataset"]["pool"] == list(sources)
+
+
+def test_public_api_accepts_ordered_trajectory_paths(model, trajectory, tmp_path):
+    from curator.api import extract_features, select
+
+    frames = read(trajectory, index=":")
+    first, empty, last = [tmp_path / f"{name}.traj" for name in ("first", "empty", "last")]
+    write(first, frames[:7])
+    empty.touch()
+    write(last, frames[7:])
+    sources = [first, str(empty), last]
+    config = _q5_config()
+    options = dict(cfg=config, budget=4, method="kernel_maxdet")
+    expected = select(model, trajectory, out=tmp_path / "one", **options)
+    selected = select(model, sources, out=tmp_path / "many", **options)
+    assert selected["selected"] == expected["selected"]
+    exported = extract_features(model, tuple(sources), out=tmp_path / "features", cfg={
+        "feature_specs": [{"preset": "gnn-id"}], "transforms": config["transforms"],
+    })
+    for result in (selected, exported):
+        payload = json.loads(Path(result["artifacts"]["selection"]).read_text())
+        assert payload["dataset"]["pool"] == list(map(str, sources))
+        assert payload["summary"]["pool_size_before"] == len(frames)
+    with pytest.raises(ValueError, match="at least one"):
+        select(model, [], budget=1)

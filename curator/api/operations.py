@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from contextlib import contextmanager
 from numbers import Integral
 from pathlib import Path
@@ -168,7 +169,12 @@ def label(cfg=None, *, overrides=None) -> dict:
 
 def _selection(model, data, *, budget, method, device, out, cfg, overrides):
     config = prepare_config("select", cfg, overrides)
-    config.pool_set = os.fspath(data)
+    if isinstance(data, Sequence) and not isinstance(data, (str, bytes, os.PathLike)):
+        if not data:
+            raise ValueError("data must contain at least one trajectory path.")
+        config.pool_set = [os.fspath(path) for path in data]
+    else:
+        config.pool_set = os.fspath(data)
     config.data_url = None
     config.device = str(device)
     if isinstance(model, (str, os.PathLike)):
@@ -194,7 +200,7 @@ def _selection(model, data, *, budget, method, device, out, cfg, overrides):
 
 
 def select(model, data, *, budget, method=None, device="cpu", out=None, cfg=None, overrides=None) -> dict:
-    """Select original frame indices from a trajectory with a Torch model or model path.
+    """Select original frame indices from one trajectory or an ordered sequence of paths.
 
     Explicit arguments take precedence over cfg and overrides. Use fresh output
     paths. Without out or a configured run path, artifacts go to a temporary directory.
@@ -205,7 +211,7 @@ def select(model, data, *, budget, method=None, device="cpu", out=None, cfg=None
 
 
 def extract_features(model, data, *, device="cpu", out=None, cfg=None, overrides=None) -> dict:
-    """Export a trajectory's features to HDF5 without selecting any frames.
+    """Export features from one trajectory or an ordered sequence of paths to HDF5.
 
     Under the same output-directory rules as select(), the default file is
     features.h5. The returned features value is the absolute path to the store.

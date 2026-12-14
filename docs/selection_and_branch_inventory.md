@@ -142,7 +142,10 @@ outputs:
 Selection and labeling read the regular trajectories first, followed by
 the warning frames. Empty warning files contribute zero frames. Multiple
 paths stay in that order in `selected.json` under `dataset.pool`. Q5 anchor
-indices refer to this combined frame order.
+indices refer to this combined frame order. Both `curator.api.select` and
+`curator.api.extract_features` accept this ordered list as their `data`
+argument. Queued selection always uses the same paths as labeling, even
+if a standalone selection config had a `data_url` value.
 
 The next round reads the last frame from the previous job's restart source.
 Set `simulator.read_traj` and `simulator.image_index` to override the source
@@ -150,7 +153,14 @@ and index for later rounds. The default LAMMPS dump transfers positions.
 A new round initializes its own integrator. For callback-based runs, the
 workflow uses the actual trajectory writer names. Batched jobs writing
 one file per system need explicit start indices so the queue can plan
-the paths before the simulation has run.
+the paths before the simulation has run. File order follows the numeric
+system index, including batches of ten or more.
+
+For a combined trajectory (`per_system: false`), a restart reads the final
+frame of each system in order. To read all input frames, set `batch: true`
+and `start_index: null`. The queue cannot count future frames in this case.
+For subsequent rounds specify `simulator.image_index` explicitly, such as
+`[-2, -1]` for two systems, or set `simulator.read_traj` to a restart source.
 
 ## Historical CPU evidence and rollback
 
