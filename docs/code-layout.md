@@ -13,7 +13,7 @@ resolved configuration before importing the numerical runtime.
 |---|---|---|
 | Commands and defaults | [commands](../curator/commands), [configs](../curator/configs) | Add a CLI option or a Hydra preset. Keep reusable numerical work out of command handlers. |
 | Shared data rules | [core](../curator/core) | Split IDs, job partitions, batch capacities, index and topology caches, statistics, artifact serialization. Keep these importable without Torch, Lightning or JAX. |
-| Native kernels | [native](../curator/native) | CPU neighbor search, MTP and NEP CUDA kernels, optional PaiNN message fusion. |
+| Native kernels | [native](../curator/native) | CPU neighbor search, CUDA kernels for local descriptors, optional PaiNN message fusion. |
 | Torch input pipeline | [data](../curator/data) | Database access, readers, graph transforms, collation, sampling, padding and data modules. |
 | Torch model layers | [layer](../curator/layer) | Geometry and readouts at package level, message passing in `interaction/`, electrostatics and repulsion in `physics/`, features in `feature/` and backend-specific layers in `wrappers/`. |
 | Torch potentials | [model](../curator/model) | Representations, domain mapping in `multi_domain.py`, checkpoint upgrades and historical class names in `compat.py`. |
@@ -39,20 +39,26 @@ neighbor `j`. Gradients flow through geometry with the topology held fixed.
 | Operation | Start here | Implementation and boundary |
 |---|---|---|
 | CPU topology | [native_edges](../curator/core/topology.py) | `curator.native.neighbor_pairs` calls [neighbors](../curator/native/neighbors/neighbors.cpp) through the installed `_neighbors` extension. Expand half pairs to directed edges, negate reverse shifts and sort by center. |
+| ACE | [Torch formula](../curator/model/ace.py) → [adapter](../curator/model/ace_backend.py) → [CUDA](../curator/native/ace) | Species and radial channels index a neighbor density. Real spherical tensor contractions feed a linear atomic readout. |
+| CACE | [Torch formula](../curator/model/cace.py) → [adapter](../curator/model/cace_backend.py) → [CUDA](../curator/native/cace) | Cartesian monomials, element embeddings and radial mixing produce scalar features. The Torch readout supplies the descriptor gradient. |
+| DPA4C | [Torch formula](../curator/model/dpa4c.py) → [adapter](../curator/model/dpa4c_backend.py) → [CUDA](../curator/native/dpa4c) | [Nano and Small](dpa4c.md) share [angular functions](../curator/model/descriptor/dpa4c.py). Nano exports a compressed radial table. [Small](../curator/model/dpa4c_small.py) uses a separate differentiable CUDA extension. |
 | MTP | [Torch formula](../curator/model/mtp.py) → [adapter](../curator/model/mtp_backend.py) → [CUDA](../curator/native/mtp) | [Basis enumeration](../curator/core/mtp_basis.py) defines contractions of Cartesian moments. Torch and JAX share the enumeration. |
 | NEP | [Torch formula](../curator/model/nep.py) → [adapter](../curator/model/nep_backend.py) → [CUDA](../curator/native/nep) | Pair-dependent radial expansions and spherical harmonic densities feed an atomic network. |
 | PaiNN message sum | [interaction](../curator/layer/interaction/painn_message.py) → [eligibility](../curator/native/painn) → [Triton](../curator/native/painn/_triton.py) | `CURATOR_PAINN_FUSED=1` opts into eager inference on eligible CUDA FP32 inputs (compute capability ≥ 8, 1–256 features). Triton handles the sum and first derivatives. Higher derivatives use a Torch pullback. Training, scripting and unsupported inputs use Torch. |
 | JAX geometry and pooling | [geometry](../curator/backends/jax/ops/geometry.py) → [reductions](../curator/backends/jax/ops/reductions.py) | `edge_vectors` uses the current cell under strain. `edge_directions` masks padding before computing norms. Models mask messages and atomic outputs before `sum_per_graph`. `energy_and_forces` differentiates summed energies with respect to positions. [Observables](../curator/backends/jax/tasks/observables.py) also differentiate strain. |
 
-For MTP and NEP, read the adapter for backend selection, [row grouping](../curator/model/descriptor/native.py)
-and autograd. The [extension loader](../curator/native/extension.py) builds
-each model's `.cpp` bindings and `_cuda.cu` launches on demand. The `_math.h`
-headers hold per-center formulas that also run in C++ host tests. Both use
-[dual.h](../curator/native/dual.h) for directional derivatives.
+The [shared descriptor adapter](../curator/model/descriptor/backend.py) handles
+native dispatch, versioned input caches and gradient replay for ACE, CACE,
+MTP and DPA4C. [Row grouping](../curator/model/descriptor/native.py) preserves
+edge order and ghost neighbors. ACE, CACE and MTP share [Torch radial
+terms](../curator/model/descriptor/radial.py) and [CUDA formulas](../curator/native/radial.h).
+The [extension loader](../curator/native/extension.py) builds bindings and CUDA
+kernels on demand. MTP and NEP use [dual.h](../curator/native/dual.h) for
+directional derivatives and exercise their `_math.h` headers in C++ host tests.
 
 Trace `evaluate` for [training and its gradient conventions](descriptor_training.md).
-Trace `evaluate_edges` for atomic energies and edge gradients in the CUDA
-benchmark. The [CDESC exporter](../curator/model/descriptor/cdesc.py) packages
+Trace [bind_edge_kernel](../scripts/benchmarks/descriptor_runtime.py) for
+atomic energies and edge gradients in the CUDA benchmark. The [CDESC exporter](../curator/model/descriptor/cdesc.py) packages
 weights and calibration for [LAMMPS](../interface/README.md), which calls the
 `_cuda.h` interfaces directly and accumulates forces. The separate
 [ML-IAP bridge](../curator/simulate/lammps_mliap_interface.py) calls Python models.

@@ -1,8 +1,9 @@
 # Benchmark Curator inference
 
 Run from the checkout root with Curator, CUDA PyTorch, a compatible CUDA
-toolkit and Ninja installed. Use a trusted FP32 MTP or NEP
-`NeuralNetworkPotential` exported with `curator-deploy --python-object`.
+toolkit and Ninja installed. Use a trusted FP32 `NeuralNetworkPotential`
+exported with `curator-deploy --python-object`. The supported native profiles
+are [ACE, CACE, DPA4C Nano, MTP and NEP](../../docs/descriptor_training.md).
 The examples assume a periodic atomic LAMMPS data file in metal units. Replace
 `Li O P Fe` with the elements in ascending LAMMPS type-ID order.
 
@@ -43,6 +44,10 @@ components before interpreting speed. Both paths update geometry, apply
 FP32 calibration and accumulate in FP64. With `--neighbors exact` (the
 default), a positive skin triggers compaction on each call. `--neighbors full`
 reuses the entire candidate list. Both enforce the descriptor cutoffs.
+NEP uses explicit int32 rows. The other descriptors use int64 CSR. Native
+kernels return edge gradients and skip the atomic force scatter, which
+the harness measures separately. CACE runs the atomic network in Torch
+and obtains descriptor gradients with autograd.
 Pass the **same** explicit skin, for example `--skin 0.3`, in both runs.
 Without it, full mode reserves at least 0.3 Å and exact mode uses the minimum
 required by the frames. Do not start with coincident atoms. Edges excluded
@@ -123,7 +128,7 @@ before using any benchmark potential for science.
 ## Single-node multi-GPU checks
 
 The [MPI driver](lammps_multigpu.py) uses only the Python standard library
-and a [native MTP or NEP export](../../interface/README.md#native-mtp-and-nep-on-multiple-gpus).
+and a [native descriptor export](../../interface/README.md).
 Use a LAMMPS data file in metal units with consecutive atom IDs, masses and
 types in manifest order. The following dry run prepares the input decks and
 `plan.json` in a new directory. It does not start LAMMPS.
