@@ -45,6 +45,16 @@ def test_residual_add_scales_sum():
     torch.testing.assert_close(actual, torch.tensor([4.0, 6.0]) / math.sqrt(2.0))
 
 
+def test_residual_export_keeps_scale_out_of_checkpoint(tmp_path):
+    layer = ResidualAdd(1.0 / math.sqrt(2.0)).double()
+    path = tmp_path / "residual.pt"
+    torch.jit.script(layer).save(str(path))
+    restored = torch.jit.load(str(path), map_location="cpu")
+    assert not layer.state_dict() and not restored.state_dict()
+    x, update = torch.randn(2, 5, dtype=torch.float64)
+    torch.testing.assert_close(restored(x, update), layer(x, update), rtol=0, atol=0)
+
+
 def test_reset_linear_applies_xavier_weights_and_zero_bias():
     torch.manual_seed(7)
     linear = torch.nn.Linear(5, 3)
