@@ -11,16 +11,19 @@ from curator.core.mtp_basis import FAMILIES as _FAMILIES, enumerate_basis
 from curator.data import properties
 from curator.model.descriptor.outputs import descriptor_edges, descriptor_outputs
 from curator.layer import (
-    BesselBasis,
     CosineCutoff,
     GaussianBasis,
     OneHotAtomEncoding,
-    PolynomialCutoff,
     RadialBasisEdgeEncoding,
     SineBasis,
 )
 from curator.model.base import ParameterGroup, Representation
 from curator.model.descriptor import neighbor_density
+# Retain the aliases for unpickling MTP checkpoints.
+from curator.model.descriptor.radial import (
+    StableBesselBasis as _Bessel,
+    StablePolynomialCutoff as _Polynomial,
+)
 
 
 def _enumerate_basis(
@@ -32,30 +35,6 @@ def _enumerate_basis(
 ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
     indices, levels = enumerate_basis(num_channels, n_max, max_rank, max_correlation, max_level)
     return {name: torch.from_numpy(index) for name, index in indices.items()}, torch.from_numpy(levels)
-
-
-class _Bessel(BesselBasis):
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Direct differentiation of sin(w*r)/r loses curvature near zero.
-        angle = x.unsqueeze(-1) * self.bessel_weights
-        small = angle < 0.05
-        x2 = angle.square()
-        series = 1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 - x2 / 5040.0))
-        safe = torch.where(small, 1.0, angle)
-        return (self.prefactor * self.bessel_weights) * torch.where(
-            small, series, torch.sin(safe) / safe
-        )
-
-
-class _Polynomial(PolynomialCutoff):
-    def forward(self, distance: torch.Tensor) -> torch.Tensor:
-        x = torch.clamp(distance / self.cutoff, max=1.0)
-        y = 1.0 - x
-        # Factor out the triple root at the cutoff for the default power.
-        if self.p == 6.0:
-            return y**3 * (1.0 + x * (3.0 + x * (6.0 + x * (10.0 + x * (15.0 + x * 21.0)))))
-        c = self.p * (self.p + 1.0) * 0.5
-        return 1.0 - x**self.p * (1.0 + y * (self.p + c * y))
 
 
 class MTP(Representation):

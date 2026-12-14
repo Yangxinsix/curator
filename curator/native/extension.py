@@ -13,9 +13,14 @@ def _build(name: str, version: int) -> ModuleType:
     from torch.utils.cpp_extension import load
 
     path = Path(__file__).parent / name
+    if name == "dpa4c_small":
+        # This profile has a separate translation unit including its own binding.
+        sources = [path.parent / "dpa4c" / "dpa4c_small.cu"]
+    else:
+        sources = [path / f"{name}.cpp", path / f"{name}_cuda.cu"]
     return load(
         name=f"curator_{name}_cuda_v{version}",
-        sources=[str(path / f"{name}.cpp"), str(path / f"{name}_cuda.cu")],
+        sources=[str(source) for source in sources],
         extra_cflags=["-O3"], extra_cuda_cflags=["-O3"],
         with_cuda=True, verbose=False,
     )
@@ -27,7 +32,8 @@ def load_cuda_extension(name: str, *, version: int) -> ModuleType:
     Only compilation or import errors are cached. A kernel exception must
     always reach the caller, including when the backend is set to auto.
     """
-    if name not in ("mtp", "nep") or type(version) is not int or version < 1:
+    names = ("mtp", "nep", "ace", "cace", "dpa4c", "dpa4c_small")
+    if name not in names or type(version) is not int or version < 1:
         raise ValueError("Expected a native descriptor name and positive ABI version")
     key = (name, version)
     if key in _modules:
