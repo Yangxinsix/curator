@@ -35,6 +35,9 @@ def shards(tmp_path):
 def test_no_training_framework_in_data_import():
     subprocess.run([sys.executable, "-c", """
 from curator.backends.jax.data.datasets import training_domains
+from curator.backends.jax.train import pipeline
+from curator.backends.jax.tasks.calibration import Calibration
+assert Calibration(scale=2).scale == 2
 import sys
 assert not {'jax', 'torch', 'lightning', 'pytorch_lightning'} & set(sys.modules)
 """], check=True)

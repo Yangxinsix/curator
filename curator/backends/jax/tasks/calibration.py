@@ -4,8 +4,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .observables import physical
-
 
 @dataclass(frozen=True)
 class Calibration:
@@ -54,6 +52,9 @@ class Calibration:
                    scale=float(state[prefix + "scales.0.scale"].item()), atomic_energies=refs)
 
     def physical(self, predictions, batch):
+        # Calibration tables are also used while planning CPU-only batches.
+        from .observables import physical
+
         energy, forces = predictions
         result = physical({"energy": energy, "forces": forces}, batch, self)
         return result["energy"], result["forces"]
