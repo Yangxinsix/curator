@@ -230,13 +230,13 @@ def test_no_deployment_of_nonconservative_or_charge_models(tmp_path):
     assert not is_lammps_package(tmp_path)
 
 
-@pytest.mark.parametrize("family", ["mtp", "nep", "ace", "cace", "dpa4c"])
-def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
-    import torch
+_DESCRIPTORS = ("mtp", "nep", "ace", "cace", "dpa4c")
+
+
+def _descriptor_potential(family):
     from curator.layer import GradientOutput, PairwiseDistance
     from curator.model import ACE, CACE, MTP, NEP, NeuralNetworkPotential
     from curator.model.dpa4c import DPA4C
-    from curator.simulate.lammps_package import export_lammps_package
 
     options = dict(species=["O", "H"], cutoff=4., avg_num_neighbors=4.5)
     if family == "mtp":
@@ -249,7 +249,29 @@ def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
         rep = DPA4C(species=["O", "H"], cutoff=4., channels=8, n_radial=4, readout_hidden_features=[96] * 3)
     else:
         rep = NEP(**options, n_max_radial=1, n_max_angular=2, l_max=2, num_neurons=4, angular_cutoff=5.)
-    source = NeuralNetworkPotential(rep, [PairwiseDistance()], [GradientOutput()]).float()
+    return NeuralNetworkPotential(rep, [PairwiseDistance()], [GradientOutput()]).float()
+
+
+@pytest.mark.parametrize("family", _DESCRIPTORS)
+def test_descriptor_torchscript_package(tmp_path, family):
+    import torch
+    from curator.simulate.lammps_package import export_lammps_package
+
+    model = _descriptor_potential(family)
+    model.representation.set_inference_backend("native")
+    path = export_lammps_package(model, tmp_path, species=["O", "H"], backend="torchscript")
+    info = read_manifest(path)
+    assert info["backend"] == "torchscript" and info["family"] == family
+    assert model.representation.inference_backend == "native"
+    torch.jit.load(str(path.parent / info["payload"]["path"]), map_location="cpu")
+
+
+@pytest.mark.parametrize("family", _DESCRIPTORS)
+def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
+    import torch
+    from curator.simulate.lammps_package import export_lammps_package
+
+    source = _descriptor_potential(family)
     path = export_lammps_package(source, tmp_path, species=["O", "H"], backend="native")
     info = read_manifest(path)
     assert info["backend"] == "native_cuda" and info["runtime"]["kokkos_required"]
@@ -274,6 +296,7 @@ def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
     direct = export_lammps_package(source, tmp_path / "direct", backend="native_cuda", reference_fallback=False)
     assert "fallback" not in read_manifest(direct)
     assert not list(direct.parent.glob("reference*.pt"))
+
 
 def test_neighbor_limit_checked_before_lammps_disables_internal_graph(tmp_path):
     from curator.simulate.lammps_package import export_lammps_package

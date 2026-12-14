@@ -1,4 +1,4 @@
-"""CPU MTP / NEP benchmark on a replayable ASE split, with real optimizer updates."""
+"""CPU descriptor training on a replayable ASE split with real optimizer updates."""
 from __future__ import annotations
 
 import argparse
@@ -11,13 +11,25 @@ from time import perf_counter
 import numpy as np
 import torch
 from ase.data import chemical_symbols
+from hydra import compose, initialize_config_module
+from hydra.utils import instantiate
 
 from curator.core.artifacts import git_revision
 from curator.data import AseDataset, NativeNeighborList, collate_atoms_data
 from curator.data import properties as p
 from curator.layer import GradientOutput, PairwiseDistance
-from curator.model.mtp import MTP
-from curator.model.nep import NEP
+
+PRESETS = ("mtp", "nep", "ace", "cace", "dpa4c", "dpa4c_small")
+
+
+def _representation(preset, species, avg_num_neighbors):
+    # Use the same representation as curator-train. Keep the fixed graph
+    # cutoff for all comparisons, including the 6 Å DPA4C presets.
+    with initialize_config_module(config_module="curator.configs", version_base=None):
+        config = compose(config_name="train", overrides=[f"model/representation={preset}", "data.cutoff=5.0"])
+    config.data.species = species
+    config.data.avg_num_neighbors = avg_num_neighbors
+    return instantiate(config.model.representation, _convert_="all")
 
 
 def measure(args):
@@ -70,9 +82,7 @@ def measure(args):
     n_atoms = sum(len(b[p.Z]) for b in batches)
     numbers = sorted(set(torch.cat([b[p.Z] for b in batches]).tolist()))
     species = [chemical_symbols[z] for z in numbers]
-    model = (MTP if args.model == "mtp" else NEP)(
-        cutoff=5., avg_num_neighbors=n_edges / n_atoms, species=species
-    )
+    model = _representation(args.model, species, n_edges / n_atoms)
     distance, gradients = PairwiseDistance(), GradientOutput()
     optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0.)
     initial = [param.detach().clone() for param in model.parameters()]
@@ -160,7 +170,7 @@ def measure(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", choices=("mtp", "nep"))
+    parser.add_argument("model", choices=PRESETS)
     parser.add_argument("--trajectory", type=Path, default=Path("example/LiFePO4.traj"))
     parser.add_argument("--split", type=Path, default=Path("benchmarks/lifepo4_split.json"))
     parser.add_argument("--fixed", action="store_true", help="reuse collated training batches")
