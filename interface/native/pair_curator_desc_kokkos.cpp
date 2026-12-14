@@ -10,11 +10,13 @@
 #include "atom_kokkos.h"
 #include "atom_masks.h"
 #include "comm.h"
+#include "compute_curator_pressure_kokkos.h"
 #include "error.h"
 #include "force.h"
 #include "kokkos.h"
 #include "memory.h"
 #include "memory_kokkos.h"
+#include "modify.h"
 #include "neigh_request.h"
 #include "neighbor.h"
 #include "update.h"
@@ -120,8 +122,7 @@ PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp
   profile_stages_ = enabled("CURATOR_DESC_PROFILE_STAGES");
   benchmark_device_virial_ = enabled("CURATOR_DESC_BENCHMARK_DEVICE_VIRIAL");
   single_enable = 0;
-  if (benchmark_device_virial_)
-    d_benchmark_virial_ = Kokkos::View<EV_FLOAT, DeviceType>("curator_desc:benchmark_virial");
+  pressure_.timing = enabled("CURATOR_PRESSURE_TIMING");
   if (profile_stages_) {
     for (auto &event : profile_events_) {
       cudaEvent_t created = nullptr;
@@ -193,6 +194,10 @@ void PairCuratorDescKokkos<DeviceType>::validate_mpi_devices() const
 template <class DeviceType>
 PairCuratorDescKokkos<DeviceType>::~PairCuratorDescKokkos()
 {
+  if (pressure_.timing && comm->me == 0)
+    std::fprintf(stderr, "curator/pressure/kk timing: refreshes=%lld deferred_copies=%lld "
+                         "allreduce=%.3fms copy=%.3fms\n",
+                 pressure_.refreshes, pressure_.copies, pressure_.reduce_ms, pressure_.copy_ms);
   if (report_neighbor_stats_ && comm->me == 0) {
     const char *mode = neighbor_mode_ == NeighborMode::Exact ? "exact" :
         neighbor_mode_ == NeighborMode::Full ? "full" : "auto";
@@ -386,6 +391,14 @@ void PairCuratorDescKokkos<DeviceType>::init_style()
                "Pair style curator/kk requires Kokkos half neighbor storage "
                "from which it requests a full list");
 
+  // Rebuild the list of consumers on each run so uncompute restores the
+  // ordinary pressure path. Never retain pointers to user-owned computes.
+  pressure_.enabled = false;
+  for (auto *item : modify->get_compute_list())
+    if (dynamic_cast<ComputeCuratorPressureKokkos *>(item)) pressure_.enabled = true;
+  if ((pressure_.enabled || benchmark_device_virial_) && !d_virial_.data())
+    d_virial_ = Kokkos::View<EV_FLOAT, DeviceType>("curator_desc:device_virial");
+
   topology_list_ = nullptr;
   auto request = neighbor->add_request(this, NeighConst::REQ_FULL);
   request->set_kokkos_device(true);
@@ -535,7 +548,10 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
     sum.v[4] -= dx * gz;
     sum.v[5] -= dy * gz;
   };
-  if (vflag_global) {
+  pressure_.step = vflag_global ? update->ntimestep : -1;
+  pressure_.cached = false;
+  pressure_.pending = vflag_global && device_pressure_only();
+  if (vflag_global && !pressure_.pending) {
     EV_FLOAT ev;
     Kokkos::parallel_reduce(
         fuse_energy ? "curator_desc:global_energy_virial" : "curator_desc:global_virial",
@@ -543,11 +559,10 @@ void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
         reduce_ev, ev);
     if (fuse_energy) eng_vdwl += ev.evdwl;
     for (int k = 0; k < 6; ++k) virial[k] += ev.v[k];
-  } else if (benchmark_device_virial_) {
+  } else if (pressure_.pending || benchmark_device_virial_) {
     Kokkos::parallel_reduce(
-        "curator_desc:benchmark_device_virial",
-        Kokkos::RangePolicy<DeviceType>(exec, 0, edge_slots_), reduce_ev,
-        d_benchmark_virial_);
+        pressure_.pending ? "curator_desc:device_virial" : "curator_desc:benchmark_device_virial",
+        Kokkos::RangePolicy<DeviceType>(exec, 0, edge_slots_), reduce_ev, d_virial_);
   }
 
   if (eflag_global && !fuse_energy) {
@@ -624,7 +639,7 @@ void PairCuratorDescKokkos<DeviceType>::report_memory_once()
 {
   persistent_bytes_ = neighbor_bytes_ + d_type_to_model_.size() * sizeof(int64_t) +
       k_eatom_.d_view.size() * sizeof(double) + k_vatom_.d_view.size() * sizeof(double);
-  if (benchmark_device_virial_) persistent_bytes_ += sizeof(EV_FLOAT);
+  if (d_virial_.data()) persistent_bytes_ += sizeof(EV_FLOAT);
   if (!report_memory_ || memory_reported_) return;
   memory_reported_ = true;
   const size_t total = model_bytes_ + workspace_bytes_ + persistent_bytes_;
@@ -644,7 +659,7 @@ double PairCuratorDescKokkos<DeviceType>::memory_usage()
   const size_t persistent = neighbor_bytes_ + d_type_to_model_.size() * sizeof(int64_t) +
       k_eatom_.d_view.size() * sizeof(double) + k_vatom_.d_view.size() * sizeof(double);
   return static_cast<double>(model_bytes_ + workspace_bytes_ + persistent +
-                             (benchmark_device_virial_ ? sizeof(EV_FLOAT) : 0));
+                             (d_virial_.data() ? sizeof(EV_FLOAT) : 0));
 }
 
 template class PairCuratorDescKokkos<LMPDeviceType>;

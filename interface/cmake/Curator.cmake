@@ -45,7 +45,9 @@ if(CURATOR_NATIVE_CUDA)
   endif()
   target_compile_definitions(lammps PRIVATE CURATOR_NATIVE_CUDA)
   target_include_directories(lammps PRIVATE ${LAMMPS_SOURCE_DIR}/CURATOR/native)
+  AddStyleHeader(${LAMMPS_SOURCE_DIR}/CURATOR/native/compute_curator_pressure_kokkos.h COMPUTE)
   target_sources(lammps PRIVATE
+    ${LAMMPS_SOURCE_DIR}/CURATOR/native/compute_curator_pressure_kokkos.cpp
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/pair_curator_desc_kokkos.cpp
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/descriptor_model.cpp
     ${LAMMPS_SOURCE_DIR}/CURATOR/native/descriptor_neighbors.cpp

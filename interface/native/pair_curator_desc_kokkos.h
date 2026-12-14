@@ -29,6 +29,7 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   double init_one(int, int) override;
   double memory_usage() override;
 
+  const std::array<double, 6> &pressure_virial();
   void validate_payload(const std::vector<std::string> &, const std::string &) const;
   // Public because nvcc requires enclosing methods of extended device
   // lambdas to be publicly accessible.
@@ -40,6 +41,7 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   enum class NeighborMode { Exact, Full, Auto };
   enum class GeometryPath { Exact, Full, ZeroSkin };
 
+  bool device_pressure_only() const;
   void validate_mpi_devices() const;
   void allocate();
   void load_model(const std::string &);
@@ -53,7 +55,15 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   bool report_memory_ = false;
   bool report_neighbor_stats_ = false;
   bool profile_stages_ = false;
-  // For profiling only. A real global pressure request always populates Pair::virial.
+  struct PressureState {
+    std::array<double, 6> global{};
+    bigint step = -1;
+    bool enabled = false, pending = false, cached = false;
+    bool timing = false;
+    long long copies = 0, refreshes = 0;
+    double copy_ms = 0, reduce_ms = 0;
+  } pressure_;
+  // The benchmark switch never replaces a requested virial tally.
   bool benchmark_device_virial_ = false;
   std::unique_ptr<curator::cdesc::DescriptorModel> params_;
   int gpu_ = -1;
@@ -80,7 +90,7 @@ template <class DeviceType> class PairCuratorDescKokkos : public Pair {
   Kokkos::View<int64_t *, DeviceType> d_atom_types_;
   Kokkos::View<int64_t *, DeviceType> d_type_to_model_;
   Kokkos::View<float *, DeviceType> d_species_shift_;
-  Kokkos::View<EV_FLOAT, DeviceType> d_benchmark_virial_;
+  Kokkos::View<EV_FLOAT, DeviceType> d_virial_;
   DAT::tdual_efloat_1d k_eatom_;
   DAT::tdual_virial_array k_vatom_;
 

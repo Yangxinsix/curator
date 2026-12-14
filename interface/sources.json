@@ -16,6 +16,8 @@
     {"source": "interface/pair_curator_kokkos.h", "destination": "src/CURATOR/optional/pair_curator_kokkos.h", "module": "kokkos"},
     {"source": "interface/native/pair_curator_desc_kokkos.cpp", "destination": "src/CURATOR/native/pair_curator_desc_kokkos.cpp", "module": "native_cuda"},
     {"source": "interface/native/pair_curator_desc_kokkos.h", "destination": "src/CURATOR/native/pair_curator_desc_kokkos.h", "module": "native_cuda"},
+    {"source": "interface/native/compute_curator_pressure_kokkos.cpp", "destination": "src/CURATOR/native/compute_curator_pressure_kokkos.cpp", "module": "native_cuda"},
+    {"source": "interface/native/compute_curator_pressure_kokkos.h", "destination": "src/CURATOR/native/compute_curator_pressure_kokkos.h", "module": "native_cuda"},
     {"source": "interface/native/descriptor_model.cpp", "destination": "src/CURATOR/native/descriptor_model.cpp", "module": "native_cuda"},
     {"source": "interface/native/descriptor_model.h", "destination": "src/CURATOR/native/descriptor_model.h", "module": "native_cuda"},
     {"source": "interface/native/descriptor_neighbors.cpp", "destination": "src/CURATOR/native/descriptor_neighbors.cpp", "module": "native_cuda"},
