@@ -14,7 +14,10 @@ from curator.native import neighbor_pairs
 
 # This smoke environment has only NumPy. Both optional backends must be
 # discoverable without importing a training framework or plugin runtime.
-for package in ("curator.core", "curator.backends.jax", "curator.simulate.lammps_package", "curator_mcp"):
+for package in (
+    "curator.api", "curator.core", "curator.backends.jax", "curator.simulate.lammps_package",
+    "curator_mcp", "curator_mcp.direct",
+):
     importlib.import_module(package)
 assert not {"torch", "jax", "lightning", "mcp"}.intersection(sys.modules)
 for resource in (
@@ -29,6 +32,12 @@ for resource in (
     "native/cace/cace_cuda.h", "native/cace/cace_cuda.cu", "native/cace/cace.cpp",
     "native/dpa4c/dpa4c_cuda.h", "native/dpa4c/dpa4c_cuda.cu", "native/dpa4c/dpa4c.cpp",
     "native/dpa4c/dpa4c_small.cu",
+    "configs/model/force_output/direct.yaml", "configs/model/force_output/gradient.yaml",
+    "configs/model/atom_embedding/projected_teacher.yaml",
+    "configs/task/outputs/energy_force_node_feature_distill.yaml",
+    "configs/task/outputs/energy_force_gradient_distill.yaml",
+    "configs/trainer/callbacks/distill_loss_weight_schedule.yaml",
+    "configs/model/qeq_stationarity.yaml", "configs/task/outputs/energy_force_charge.yaml",
     "configs/model/representation/ace.yaml", "configs/model/representation/cace.yaml",
     "configs/model/representation/dpa4c.yaml", "configs/model/representation/dpa4c_small.yaml",
 ):
