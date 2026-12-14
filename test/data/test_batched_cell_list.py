@@ -105,9 +105,10 @@ def test_capacity_is_never_a_neighbor_cap(limit):
     assert p.edge_idx not in data
 
 
-def test_tilted_boundary_and_nearly_equal_distances():
-    # Symmetric sites from MP-20 frame 14. Tiny FP64 changes in inverse
-    # cell or sqrt used to select a different neighbor at this exact cap.
+@pytest.mark.parametrize("max_neighbors", [2, 8])
+def test_tilted_boundary_and_nearly_equal_distances(max_neighbors):
+    # Symmetric sites from MP-20 frame 14. FP64 contraction can change
+    # which neighbors make the cut at 2 and their ordering at 8.
     cell = [[8.51144998, 0., 0.], [4.255724990000001, 7.371131905720552, 0.],
             [4.255724990000001, 2.457043968573518, 6.949569807407361]]
     xyz = [
@@ -123,7 +124,7 @@ def test_tilted_boundary_and_nearly_equal_distances():
         [10.76892483529544, 6.217441652540669, 1.631564402824641],
     ]
     _compare({p.n_atoms: torch.tensor([10]), p.positions: torch.tensor(xyz, dtype=torch.double),
-              p.cell: torch.tensor(cell, dtype=torch.double)}, 5., 8)
+              p.cell: torch.tensor(cell, dtype=torch.double)}, 5., max_neighbors)
 
 
 def test_position_and_cell_gradients_include_periodic_images():
