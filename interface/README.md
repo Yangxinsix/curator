@@ -221,6 +221,7 @@ compute t all temp
 compute p all curator/pressure/kk t
 fix integrate all npt temp 300 300 0.1 iso 0.0 0.0 1.0
 fix_modify integrate temp t press p
+thermo 10
 thermo_style custom step c_t c_p c_p[1] c_p[2] c_p[3] vol
 run 100
 unfix integrate
@@ -233,8 +234,11 @@ Use `compute q all curator/pressure/kk NULL pair` to exclude the kinetic
 contribution. Scalar and tensor requests reuse the same global virial
 until the next force evaluation. The MPI path reduces six doubles on the
 host. A simultaneous standard pressure or global energy request retains
-the usual host tally. Set `CURATOR_PRESSURE_TIMING=1` to log refreshes,
-deferred copies and reduction time.
+the usual host tally. Some LAMMPS versions schedule every energy and pressure
+compute at each thermo output, even with a custom header. Use a thermo
+interval greater than one to allow deferred transfers between outputs.
+Set `CURATOR_PRESSURE_TIMING=1` to log refreshes, deferred copies and
+reduction time.
 
 Use standard pressure for hybrid pair styles, additional virials from
 fixes, bonded interactions, long-range solvers or tail corrections.

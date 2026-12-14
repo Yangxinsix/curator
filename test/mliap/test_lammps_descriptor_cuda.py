@@ -249,9 +249,9 @@ def _pressure_rows(stdout, phase, columns, steps):
     rows = [line.split() for line in lines.splitlines() if len(line.split()) == columns
             and line.split()[0].isdigit()]
     values = np.asarray(rows, dtype=float)
-    assert values.shape == (steps + 1, columns), stdout
+    assert values.shape == (len(steps), columns), stdout
     assert np.isfinite(values).all()
-    np.testing.assert_array_equal(np.diff(values[:, 0]), np.ones(steps))
+    np.testing.assert_array_equal(values[:, 0], steps)
     return values
 
 
@@ -260,8 +260,10 @@ def test_descriptor_device_pressure(tmp_path, monkeypatch, family):
     """Mixed requests, Nose-Hoover half-steps, same-step refreshes and uncompute."""
     write(tmp_path / "system.data", INITIAL, format="lammps-data", specorder=SPECIES, masses=True)
     h, d, conf = map(_pressure_columns, ("host", "device", "conf"))
-    # Request no energy during NPT so the pressure-only branch runs. At setup
-    # global energy is also requested and the executor uses a fused reduction.
+    # Some LAMMPS versions schedule all energy and pressure computes at each
+    # thermo output, even for a custom header. Leave steps between outputs
+    # where FixNH is the only pressure consumer. Keep two consecutive such
+    # steps to check that the next force evaluation invalidates the cache.
     (tmp_path / "run.in").write_text(f"""units metal
 atom_style atomic
 boundary p p p
@@ -282,14 +284,15 @@ thermo_modify format float %.16g
 velocity all create 10.0 437119 mom yes rot no dist gaussian
 fix drift all nve
 print "CURATOR_TEST mixed"
-run 2
+run 3
 unfix drift
 fix barostat all npt temp 10.0 10.0 0.1 iso 0.0 0.0 1.0
 fix_modify barostat temp t press device
+thermo 3
 thermo_style custom step {d} {conf} vol
 thermo_modify format float %.16g
 print "CURATOR_TEST npt"
-run 4
+run 6
 unfix barostat
 print "CURATOR_TEST before"
 run 0
@@ -302,21 +305,23 @@ run 0
 """)
     monkeypatch.setenv("CURATOR_PRESSURE_TIMING", "1")
     model, stdout = _run_lammps(tmp_path, monkeypatch, family, "exact")
-    mixed = _pressure_rows(stdout, "mixed", 23, 2)
+    mixed = _pressure_rows(stdout, "mixed", 23, [0, 1, 2, 3])
     np.testing.assert_allclose(mixed[:, 1:8], mixed[:, 8:15], atol=2e-6, rtol=2e-6)
     _, expected = _reference(model, INITIAL)
     np.testing.assert_allclose(mixed[0, 16:22] * mixed[0, -1] / BAR_A3_PER_EV,
                                expected["virial"], atol=3e-5, rtol=3e-5)
     assert np.linalg.norm(mixed[0, 16:22]) > 1e-4
-    npt = _pressure_rows(stdout, "npt", 16, 4)
+    npt = _pressure_rows(stdout, "npt", 16, [3, 6, 9])
     for start in (1, 8):
         np.testing.assert_allclose(npt[:, start], npt[:, start + 1:start + 4].mean(axis=1),
                                    atol=1e-6, rtol=1e-6)
-    before = _pressure_rows(stdout, "before", 16, 0)
-    after = _pressure_rows(stdout, "after", 9, 0)
+    before = _pressure_rows(stdout, "before", 16, [9])
+    after = _pressure_rows(stdout, "after", 9, [9])
     np.testing.assert_allclose(before[:, :8], after[:, :8], atol=3e-5, rtol=3e-5)
     timing = re.search(r"refreshes=(\d+) deferred_copies=(\d+)", stdout)
-    assert timing and int(timing[2]) > 0, stdout
+    assert timing and int(timing[2]) >= 4, stdout
     # All scalar, vector and configurational consumers share one virial per
-    # force call. The final run after uncompute should add no refreshes.
-    assert int(timing[1]) == len(mixed) + len(npt) + len(before)
+    # force call, including NPT steps without thermo output. The final run
+    # after uncompute should add no refreshes.
+    npt_evaluations = 1 + int(npt[-1, 0] - npt[0, 0])
+    assert int(timing[1]) == len(mixed) + npt_evaluations + len(before)
