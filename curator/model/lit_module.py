@@ -148,6 +148,8 @@ class LitNNP(pl.LightningModule):
             scale_map[str(key)] = val
         for key in getattr(module, "energy_derivatives", []):
             scale_map[key] = scale_map.get(properties.energy, 1.0)
+        for key in getattr(module, "force_derivatives", []):
+            scale_map[key] = scale_map.get(properties.forces, 1.0)
         return scale_map
 
     def _get_domain_id(self, batch: Dict) -> str:

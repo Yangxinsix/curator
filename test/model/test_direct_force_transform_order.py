@@ -98,3 +98,41 @@ def test_clone_rebinds_direct_head_and_preserves_compatible_weights():
     assert cloned_output.head is not source_head
     for key, value in source_head.state_dict().items():
         torch.testing.assert_close(cloned_output.head.state_dict()[key], value)
+
+
+def test_direct_jacobian_scales_with_the_force_head_in_both_output_orders():
+    from curator.layer import PairwiseDistance
+
+    torch.manual_seed(5)
+    key = properties.energy_hessian_projected
+    probes = torch.randn(2, 2, 3, dtype=torch.float64)
+    for scale_last in (True, False):
+        rescale = GlobalRescaleShift(heads=[
+            HeadConfig(key=properties.energy, scale_by=3.0),
+            HeadConfig(key=properties.forces, scale_by=11.0, reduction=None),
+        ])
+        hessian = EnergyHessianOutput(num_probes=2, vectorize=False, model_outputs=[key])
+        modules = [hessian, rescale] if scale_last else [rescale, hessian]
+        model = NeuralNetworkPotential(
+            Painn(1, 8, 5.0), input_modules=[PairwiseDistance()],
+            output_modules=[DirectForceOutput(), *modules],
+        ).double()
+        data = {
+            properties.positions: torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.1, 0.2]], dtype=torch.float64),
+            properties.edge_idx: torch.tensor([[0, 1], [1, 0]]),
+            properties.Z: torch.tensor([1, 6]),
+            properties.n_atoms: torch.tensor([2]),
+            properties.image_idx: torch.tensor([0, 0]),
+            properties.energy_hessian_probe_vectors: probes,
+        }
+        assert rescale.force_derivatives == [key]
+        assert not rescale.energy_derivatives
+        assert model.input_modules[0].compute_forces
+        assert model.input_modules[0].compute_distance_from_R
+        raw = model.train()(data)
+        physical = model.eval()(data)
+        assert raw[key].abs().max() > 1e-9
+        torch.testing.assert_close(physical[key], raw[key] * 11.)
+        torch.testing.assert_close(physical[properties.forces], raw[properties.forces] * 11.)
+        torch.testing.assert_close(rescale.scale(raw, force_process=True)[key], physical[key])
+        torch.testing.assert_close(rescale.unscale(physical, force_process=True)[key], raw[key])
