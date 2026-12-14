@@ -117,6 +117,41 @@ scalar/vector features and flattened e3nn irreps require different readouts.
 The [cluster guide](lammps/hhu-build.md) covers the CPU, SM80 and SM86
 profiles and optional Kokkos NPT patch.
 
+## Pass a simulation to the next selection round
+
+The queued workflow uses the output paths written by each engine or callback.
+For a LAMMPS job, the following fragment goes under the job name in the
+`simulate` section. Set the command and resource request for the local queue.
+
+```yaml
+defaults:
+  - simulator: lammps
+resources:
+  cores: 1
+simulator:
+  init_traj: seed.traj
+  start_index: 0
+  engine:
+    command: lmp
+outputs:
+  pool_set: ${run_path}/trajectory.traj
+  uncertain_set: ${run_path}/warning_struct.traj
+  restart_source: ${run_path}/resume.traj
+```
+
+Selection and labeling read the regular trajectories first, followed by
+the warning frames. Empty warning files contribute zero frames. Multiple
+paths stay in that order in `selected.json` under `dataset.pool`. Q5 anchor
+indices refer to this combined frame order.
+
+The next round reads the last frame from the previous job's restart source.
+Set `simulator.read_traj` and `simulator.image_index` to override the source
+and index for later rounds. The default LAMMPS dump transfers positions.
+A new round initializes its own integrator. For callback-based runs, the
+workflow uses the actual trajectory writer names. Batched jobs writing
+one file per system need explicit start indices so the queue can plan
+the paths before the simulation has run.
+
 ## Historical CPU evidence and rollback
 
 The selection, simulation and three recovered offline test groups passed

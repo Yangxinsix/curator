@@ -3,15 +3,13 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from glob import escape, glob
 from numbers import Integral
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import RLock
 
-from omegaconf import ListConfig
-
 from ..core.artifacts import read_json, to_jsonable, training_section
+from ..simulate.outputs import simulation_outputs as _simulation_outputs
 from .config import prepare_config
 
 # Command log handlers and the Slurm environment are process-wide.
@@ -88,44 +86,6 @@ def _require_new(paths):
     for path in paths:
         if path.exists() or path.is_symlink():
             raise FileExistsError(f"Output already exists: {path}. Choose a new output directory.")
-
-
-def _simulation_outputs(config):
-    """Include callback paths such as trajectory_sys{i}.traj, even for one system."""
-    root = Path(config.run_path)
-    yield "config", root / "config.yaml"
-    yield "log", root / "simulation.log"
-    simulator = config.simulator
-    engine = simulator.get("engine") or {}
-    if engine.get("outputs"):
-        for key, path in engine.outputs.items():
-            if path and key != "raw_dir":
-                yield key, root / path
-    for callback in simulator.get("callbacks") or []:
-        target = callback.get("_target_", "").split(".")[-1]
-        if target == "TrajectoryWriter":
-            path = callback.path
-            if callback.get("per_system"):
-                if "{i}" not in path:
-                    base = Path(path)
-                    path = str(base.with_name(base.stem + "_sys{i}" + (base.suffix or ".traj")))
-                batch = simulator.get("batch")
-                if batch is None:
-                    batch = any(isinstance(item, ListConfig) and len(item) > 1 for item in
-                                (simulator.get("init_traj"), simulator.get("start_index")))
-                if batch:
-                    for name in sorted(glob(escape(path).replace("{i}", "[0-9]*"))):
-                        yield "trajectories", Path(name)
-                else:
-                    yield "trajectories", Path(path.format(i=0))
-            else:
-                yield "trajectories", Path(path)
-        elif target == "SimulationSummaryWriter":
-            yield "summary", Path(callback.get("path", "simulation_summary.json"))
-        if target == "ThermoWithUncertainty":
-            save_path = callback.get("save_path", "warning_struct.traj")
-            if save_path:
-                yield "uncertain_set", Path(save_path)
 
 
 def _simulation(config):

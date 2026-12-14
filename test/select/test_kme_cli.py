@@ -237,3 +237,18 @@ def test_command_rejects_zero_budget_for_legacy_presets(tmp_path):
             "run_path": str(tmp_path), "feature_specs": [{"preset": "fg-sketch"}],
             "select_batch_size": 0,
         })
+
+
+def test_q5_consumes_workflow_shards_in_order(model, trajectory, tmp_path):
+    from omegaconf import OmegaConf
+
+    frames = read(trajectory, index=":")
+    regular, empty, warnings = [tmp_path / f"{name}.traj" for name in ("regular", "empty", "warnings")]
+    write(regular, frames[:7])
+    empty.touch()
+    write(warnings, frames[7:])
+    sources = OmegaConf.create([str(path) for path in (regular, empty, warnings)])
+    full = _selector(model).select(trajectory, select_batch_size=4)
+    record = tmp_path / "selection.json"
+    assert _selector(model).select(sources, select_batch_size=4, save_json=record) == full
+    assert json.loads(record.read_text())["dataset"]["pool"] == list(sources)

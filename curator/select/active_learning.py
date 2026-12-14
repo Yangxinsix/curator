@@ -70,6 +70,17 @@ SelectionName = Literal[
 ]
 
 
+TrajectorySource = Union[str, Path, Sequence[Union[str, Path]]]
+
+
+def _source_paths(source: Optional[TrajectorySource]):
+    if source is None:
+        return None
+    if isinstance(source, (str, Path)):
+        return str(source)
+    return [str(path) for path in source]
+
+
 class GeneralActiveLearning:
     """Compute features, build kernel matrices, and select structures."""
 
@@ -159,8 +170,8 @@ class GeneralActiveLearning:
 
     def select(
         self,
-        pool_set: Union[str, Path],
-        train_set: Optional[Union[str, Path]] = None,
+        pool_set: TrajectorySource,
+        train_set: Optional[TrajectorySource] = None,
         select_batch_size: int = 100,
         save_json: Optional[Union[str, Path]] = None,
         save_images: Optional[Union[bool, str, Path]] = None,
@@ -279,8 +290,8 @@ class GeneralActiveLearning:
                     "feature_normalization": feature_normalization,
                     "feature_store_normalization": "none",
                     "dataset": {
-                        "pool": str(pool_set),
-                        "train": str(train_set) if train_set is not None else None,
+                        "pool": _source_paths(pool_set),
+                        "train": _source_paths(train_set),
                     },
                     "selected": selected,
                     "summary": {
@@ -374,8 +385,8 @@ class GeneralActiveLearning:
                 "feature_normalization": feature_normalization,
                 "feature_store_normalization": "none",
                 "dataset": {
-                    "pool": str(pool_set),
-                    "train": str(train_set) if train_set is not None else None,
+                    "pool": _source_paths(pool_set),
+                    "train": _source_paths(train_set),
                 },
                 "selected": selected,
                 "summary": {
@@ -520,9 +531,13 @@ class GeneralActiveLearning:
         return filtered, self._index_map(dataset, filtered)
 
     @staticmethod
-    def _read_trajectory(source: Union[str, Path]):
+    def _read_trajectory(source: TrajectorySource):
         if not isinstance(source, (str, Path)):
-            raise TypeError("pool_set/train_set must be a path string.")
+            if not isinstance(source, Sequence) or not source or not all(
+                isinstance(path, (str, Path)) for path in source
+            ):
+                raise TypeError("pool_set/train_set must be a path or a nonempty sequence of paths.")
+            source = list(source)
         return read_trajectory(source)
 
     def _make_dataset(self, atoms):
