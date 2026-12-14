@@ -107,10 +107,10 @@ def test_cace_auto_without_torch_func(monkeypatch):
         model(_data())
 
 
-def _update(kind, backend, degree, order, layout, energy_only=False):
+def _update(kind, backend, degree, order, layout, energy_only=False, *, device="cuda"):
     torch.manual_seed(47)
-    model = _model(kind, backend, degree, order).cuda().train()
-    batch = _data("cuda", layout)
+    model = _model(kind, backend, degree, order).to(device).train()
+    batch = _data(device, layout)
     batch[p.edge_diff].requires_grad_()
     if energy_only and backend == "native":
         def fail_replay(*_args, **_kwargs):
@@ -128,6 +128,36 @@ def _update(kind, backend, degree, order, layout, energy_only=False):
     values = [out[key] for key in keys] + [loss, batch[p.edge_diff].grad]
     values += [param.grad for param in model.parameters()] + list(model.parameters())
     return [value.detach().cpu() for value in values]
+
+
+def _cpu_forward(rep, rows, centers, neighbors, diff, types, *args, **kwargs):
+    """Substitute only the CUDA primal, keeping the actual mixed backward."""
+    edge = torch.stack((centers, neighbors), dim=1)
+    readout = (rep.linear_coefficients, rep.atomic_bias) if isinstance(rep, ACE) else ()
+    with torch.enable_grad():
+        x = diff.detach().requires_grad_()
+        energy, features = rep._reference_from_geometry(edge, x, types, len(rows) - 1, *readout)
+        gradient, = torch.autograd.grad(energy.sum(), x)
+    forces = diff.new_zeros((len(types), 3))
+    forces.index_add_(0, centers, gradient)
+    forces.index_add_(0, neighbors, -gradient)
+    return energy.detach(), gradient, forces, features.detach()
+
+
+@pytest.mark.parametrize("kind", [ACE, CACE])
+@pytest.mark.parametrize("layout", ["single", "batch", "empty"])
+def test_mixed_backward_replay_on_cpu(kind, layout, monkeypatch):
+    from curator.model import ace_backend, cace_backend
+
+    module = ace_backend if kind is ACE else cace_backend
+    backend = module._NATIVE_BACKEND
+    monkeypatch.setattr(backend, "support_reason", lambda *_: "")
+    monkeypatch.setattr(backend, "_load_extension", lambda: None)
+    monkeypatch.setattr(backend, "_extension_forward", _cpu_forward)
+    expected = _update(kind, "reference", 2, 3, layout, device="cpu")
+    actual = _update(kind, "native", 2, 3, layout, device="cpu")
+    for result, target in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, target, atol=3e-5, rtol=3e-5)
 
 
 def _local(kind, backend):
