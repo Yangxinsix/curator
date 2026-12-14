@@ -1,16 +1,28 @@
 # Local descriptor training
 
-Run either Torch preset from `example/train` with Curator installed. The example
-uses one CPU epoch and two graphs per batch. Both presets infer species and
-mean neighbor count from the training data.
+From `example/train`, choose a Torch preset and run one CPU epoch on the
+included LiFePO₄ split. The example trains on 16 structures in batches of
+two and validates on four. The checkpoint and the compiled TorchScript
+model go under the selected run directory.
 
 ```sh
-curator-train cfg=config.yaml model/representation=mtp data.split_file=../../benchmarks/lifepo4_split.json run_path=../../runs/mtp
-curator-train cfg=config.yaml model/representation=nep data.split_file=../../benchmarks/lifepo4_split.json run_path=../../runs/nep
+preset=ace
+curator-train cfg=config.yaml model/representation="$preset" \
+  data.split_file=../../benchmarks/lifepo4_split.json run_path="../../runs/$preset"
 ```
+
+The six choices are `ace`, `cace`, `dpa4c` (Nano), `dpa4c_small`, `mtp`
+and `nep`. The training presets infer species from the data. The default
+cutoff is 5 Å for ACE, CACE, MTP and NEP, and 6 Å for DPA4C. If you
+change a cutoff, keep `data.cutoff` large enough for every radial and
+angular interaction.
 
 | Representation | Atomic energy and `node_feat` | Native CUDA limits |
 |---|---|---|
+| [ACE](../curator/model/ace.py) | Sum spherical harmonic densities by neighbor species and radial channel. Contract products into scalar invariants and apply a linear readout for each center species. | Fixed Bessel basis, `n_max` 1–32. Maximum `l_max` is 4 for correlation 1–2, 3 for correlation 3 and 2 for correlation 4. Density must fit device shared memory. |
+| [CACE](../curator/model/cace.py) | Pair learned element embeddings, mix radial channels by Cartesian degree and contract monomials. An atomic network maps local features to energy. | PyTorch 2+, fixed Bessel frequencies, both radial dimensions 1–32, `embedding_dim` 1–4, `l_max` 0–4 and correlation 1–4. Density must fit device shared memory. |
+| [DPA4C Nano](dpa4c.md) | Compress the radial network into a table for native evaluation. The Torch reference evaluates it directly. | `channels=8`, `l_max=2`, `radial_modes=0`, three 96-wide SiLU hidden layers. The cutoff must be a multiple of 0.002 Å. |
+| [DPA4C Small](dpa4c.md) | Differentiate the native message and invariant contractions through Torch. | `channels=32`, `l_max=3`, `radial_modes=4`, CUDA FP32 or FP64 in eager Torch. Use ML-IAP or TorchScript for LAMMPS. |
 | [MTP](../curator/model/mtp.py) | Group neighbors by species, form Cartesian moments of rank 0–2 and contract up to three moments into scalars. A species-specific linear readout maps these features to energy. | Bessel basis, 1–32 radial channels per element, cosine or polynomial cutoff. Torch reference also supports sine and Gaussian bases. |
 | [NEP](../curator/model/nep.py) | Learned pair coefficients weight Chebyshev expansions. Combine radial terms with angular density invariants, optionally `q_222` and `q_1111`. A shared or typewise network exposes its single tanh hidden layer as features. | `l_max` 1–4 (≥ 2 for `q_222`), both `basis_size_*` values 0–15, up to 128 hidden neurons. Neighbor normalization and `q_222` coefficients must be fixed. The descriptor must fit device shared memory. |
 
@@ -23,13 +35,14 @@ Changing only the backend preserves the state dictionary.
 | Setting | Behavior |
 |---|---|
 | `reference` (default) | Torch operations and autograd on CPU or GPU. Skips CUDA extension loading. TorchScript always exports this path. |
-| `native` | Requires CUDA FP32 parameters and geometry, int64 atom types and indices, and the limits above. Fails explicitly if unavailable. |
+| `native` | Requires CUDA FP32 parameters and geometry (Small also accepts FP64), int64 atom types and indices, and the limits above. Fails explicitly if unavailable. |
 | `auto` | Tries native execution. Reports unsupported configurations or extension load failures and uses the reference. Kernel errors propagate. |
 
 On a suitable CUDA host append `device=cuda trainer.accelerator=gpu model.representation.inference_backend=native`.
 The [loader](../curator/native/extension.py) needs a compatible CUDA compiler
 and Ninja. It caches builds and failures per process and ABI version.
-[The JAX backend](jax.md) uses pure JAX for `reference` and `auto` and rejects `native`.
+Of these families, [JAX](jax.md) currently implements MTP and NEP. Their JAX
+presets use pure JAX for `reference` and `auto` and reject `native`.
 
 ## Follow an edge through training
 
@@ -40,7 +53,7 @@ and Ninja. It caches builds and failures per process and ABI version.
    supply species. Only local centers contribute to the graph energy.
    [Masks](../curator/model/descriptor/outputs.py) exclude padded edges and zero dummy atomic energies and features.
 2. The native forward pass supplies `g = dE/dr` when geometry derivatives are
-   needed. Energy-only models can skip the force calculation.
+   needed. MTP and NEP can skip force work in energy-only models.
    [GradientOutput](../curator/layer/_grad_output.py) uses the convention
    `F[i] += g`, `F[j] -= g`, `virial -= outer(r, g)` and `stress = -virial / volume`
    for positive volumes. Apply a shared energy scale once. Species shifts are
@@ -58,7 +71,23 @@ and Ninja. It caches builds and failures per process and ABI version.
    [MTP](../curator/model/mtp_backend.py) and [NEP](../curator/model/nep_backend.py)
    replay their Torch formulas with the original inputs, even in `native` mode.
 
+[ACE](../curator/model/ace_backend.py) computes energy-loss parameter gradients
+directly in CUDA. Its mixed derivatives, [CACE](../curator/model/cace_backend.py)
+parameter gradients and [DPA4C Nano](../curator/model/dpa4c_backend.py)
+gradients use the [shared Torch replay](../curator/model/descriptor/backend.py).
+Nano replays the learned radial network, so interpolation error can affect
+comparisons with the native forward. [Small](../curator/model/dpa4c_small.py)
+supports a native double backward for force training.
+
 ## How the CUDA kernels share work
+
+[ACE](../curator/native/ace/ace_cuda.cu), [CACE](../curator/native/cace/cace_cuda.cu)
+and MTP share [radial kernels](../curator/native/radial.h) and matching
+[Torch formulas](../curator/model/descriptor/radial.py). The Bessel series
+near zero and factored polynomial near the cutoff keep force derivatives
+stable. CACE computes the descriptor and geometry derivative in CUDA. In
+eager Torch its readout uses autograd for the derivative with respect to
+the descriptor.
 
 [MTP](../curator/native/mtp/mtp_cuda.cu) can assign one 128-thread block
 to a center. Threads share moments, evaluate invariants and, when needed,
@@ -83,20 +112,40 @@ execution, opt in with `CURATOR_TEST_CUDA=1` on an idle, resource-limited GPU ho
 
 ```sh
 python -m pytest -q test/model/test_mtp*.py test/model/test_nep*.py test/model/test_descriptor_padding.py test/model/test_native_precomputed_scaling.py test/model/test_descriptor_runtime.py test/mliap/test_descriptor_mliap.py
-python -m benchmarks.descriptor_training mtp --output mtp-streamed.json
-python -m benchmarks.descriptor_training mtp --fixed --output mtp-fixed.json
-python -m benchmarks.descriptor_training nep --output nep-streamed.json
-python -m benchmarks.descriptor_training nep --fixed --output nep-fixed.json
+python -m pytest -q test/model/test_ace.py test/model/test_cace.py test/model/test_cluster_backends.py test/model/test_dpa4c*.py test/model/test_descriptor_training.py test/model/test_cdesc.py
+preset=cace
+python -m benchmarks.descriptor_training "$preset" --output "$preset-streamed.json"
+python -m benchmarks.descriptor_training "$preset" --fixed --output "$preset-fixed.json"
 ```
 
-The [CPU benchmark](../benchmarks/descriptor_training.py) uses a 16/4 LiFePO₄
-split, two graphs per batch, a 5 Å cutoff and one Torch thread. Streamed mode
+The [CPU benchmark](../benchmarks/descriptor_training.py) uses the six training
+presets above with a common 5 Å cutoff, a 16/4 LiFePO₄ split, two graphs per
+batch and one Torch thread. Streamed mode
 reads and builds graphs each step. `--fixed` reuses training batches. Both reuse
 validation batches. The warmup epoch updates weights. AdamW uses learning rate
 0.0005, zero weight decay and gradient clipping at 10. The loss combines
 normalized energy-per-atom MSE with 100 times force-component MSE. JSON includes
 stage medians, step P95, throughput, parameter change, data hash and validation
 errors in physical units.
+
+## Export a descriptor to LAMMPS
+
+Use a trained Curator checkpoint with a single energy head and conservative
+edge gradients. For a LiFePO₄ system, replace the path and list the species
+in your LAMMPS atom-type order.
+
+```sh
+curator-deploy model.ckpt --device cpu --target lammps --backend native_cuda \
+  --element-types Li O P Fe --target-path package
+```
+
+The [CDESC exporter](../curator/model/descriptor/cdesc.py) supports FP32 MTP,
+NEP, ACE, CACE and DPA4C Nano. It checks the model before writing its
+parameters, energy scale and per-species shifts. Use a standard CACE
+readout with uniform SiLU, tanh or identity hidden activations and a
+scalar linear output. The package includes an ML-IAP reference by default.
+For other models and DPA4C Small, use `--backend mliap` or `--backend torchscript`
+as described in the [LAMMPS guide](../interface/README.md).
 
 ## Replay CUDA inference
 
@@ -107,8 +156,9 @@ atomic LAMMPS `.data` file in metal units with `--specorder` in type-ID order.
 python -m scripts.benchmarks.descriptor_runtime model.pth frames.traj --frames 4 --warmup 10 --steps 100 --output replay.json
 ```
 
-[Replay](../scripts/benchmarks/descriptor_runtime.py) compares the [LAMMPS CDESC](../interface/README.md)
-edge kernels with Torch reference serially on one GPU. It updates geometry
+[Replay](../scripts/benchmarks/descriptor_runtime.py) compares native edge
+kernels with Torch reference serially on one GPU for the five CDESC profiles.
+CACE keeps its Torch readout in this benchmark. Replay updates geometry
 on a fixed neighbor list and reduces in FP64 after FP32 calibration.
 Use `--neighbors exact` to compact active edges or `--neighbors full` to
 retain candidates. Pass the same `--skin` to compare them. `ef` computes energy and forces, `virial` adds

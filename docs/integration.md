@@ -127,8 +127,8 @@ can still split the graph.
 | Checkpoints | `model_path.mode=model` keeps learned calibration. `weights` initializes the configured target for transfer. `resume` restores Lightning state and requires a completed accumulation window. Evaluation and automatic CPU export prefer ranked weights. A resume directory selects the recorded last checkpoint. |
 | [JAX](jax.md) | Set `training_backend=torch` and load a matching Torch checkpoint to return to Lightning. JAX supports seven native representations, QEq, fine-tuning, distillation, stress, virial, multiple domains and local data parallelism. Exchange standard single-domain PaiNN weights with the conversion CLI. Resume on the original backend. |
 | [Batched neighbors](batched_neighbors.md) | Use `neighbor_list="Native"` for the reference. Test candidate limits, periodic geometry and the optional skin on the target workload before enabling reuse. |
-| [MTP and NEP](descriptor_training.md) | Select `model.representation.inference_backend=reference`. Explicit native requests reject unsupported combinations. MTP and NEP provide opt-in CUDA paths. Validate energy and force training at a nonzero learning rate before switching. |
-| [LAMMPS](../interface/README.md) | Export with `--target lammps`. ML-IAP is the default. A native MTP or NEP package includes the reference payload unless disabled. Check the selected backend in the log. |
+| [Local descriptors](descriptor_training.md) | ACE, CACE, DPA4C Nano and Small, MTP and NEP offer opt-in CUDA paths in eager Torch. Select `model.representation.inference_backend=reference` for Torch autograd. Explicit native requests reject unsupported combinations. Validate energy and force training at a nonzero learning rate before switching. |
+| [LAMMPS](../interface/README.md) | Export with `--target lammps`. ML-IAP is the default. Native CUDA packages for ACE, CACE, DPA4C Nano, MTP and NEP include the reference payload unless disabled. Check the selected backend in the log. |
 | [Selection and simulation](selection_and_branch_inventory.md) | Fixed-budget selection, ASE and ordinary exports remain available. The inventory records the extracted KME, Agent and LAMMPS components and research code kept separately. |
 | [MCP runtimes](../runtimes/README.md) | Install the MCP extra only where needed. Give each request a fresh output directory. Host execution needs no separate project. Use a source checkout for isolated uv projects. |
 
@@ -139,7 +139,7 @@ finite difference, an ML-IAP edge-force comparison and a full checkpoint
 versus TorchScript evaluation. A separate job installs JAX and Optax. A
 manual CUDA workflow needs an idle self-hosted runner with CUDA-enabled
 Torch, a matching compiler and a single visible GPU. It runs the directed
-edge test, MTP and NEP mixed derivative checks and fused PaiNN tests
+edge test, descriptor training and edge replay checks and fused PaiNN tests
 serially. To run a real CPU LAMMPS or multi-rank integration test, set
 `CURATOR_LAMMPS_EXECUTABLE`, `CURATOR_LAMMPS_PYTHONPATH` and
 `CURATOR_LAMMPS_MPIEXEC` as described in the [build guide](../interface/README.md#build-lammps).
