@@ -75,7 +75,9 @@ def test_external_checkpoint_preserves_dtype_calibration_and_predictions(tmp_pat
     actual = load_model(path, device="cpu", load_compiled=False, load_weights_only=load_weights_only)
     assert torch.get_default_dtype() == original_dtype
     assert constructed_dtypes == [torch.float64]
-    assert actual.representation.constructor_constant == 2.0 ** 0.5
+    # Compare with the original FP64 constructor. Python's pow and Torch's
+    # sqrt can differ by one bit on different CPU implementations.
+    assert actual.representation.constructor_constant == expected.representation.constructor_constant
     assert actual._curator_external_model_spec == payload["external_model_spec"]
     assert actual._curator_checkpoint_save_mode == "state_dict"
     for key, value in expected.state_dict().items():
