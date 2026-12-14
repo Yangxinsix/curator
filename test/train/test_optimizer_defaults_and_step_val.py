@@ -7,15 +7,16 @@ from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from pytorch_lightning import Callback, Trainer
-from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
+from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor
 from pytorch_lightning.loggers import CSVLogger
 from torch import nn
 from torch.utils.data import DataLoader
 
+from curator._torch_compat import trusted_checkpoint_kwargs
 from curator.config_utils import normalize_config_sequences, prune_config_targets
 from curator.model.base import NeuralNetworkPotential
 from curator.model.lit_module import LitNNP
-from curator.train.callbacks import ExponentialMovingAverage, ValidationScheduler
+from curator.train.callbacks import ExponentialMovingAverage, ModelCheckpoint, ValidationScheduler
 
 
 @pytest.mark.parametrize("representation", ["painn", "nequip", "mace"])
@@ -148,7 +149,7 @@ def test_ema_tracks_raw_updates_and_checkpoints_the_evaluated_weights(tmp_path, 
     last, _, _ = load_and_check_ema_checkpoint(checkpoint.last_model_path, probe.ema)
     assert last["global_step"] == cadence * 3
 
-    trainer.test(task, val, ckpt_path=checkpoint.best_model_path, verbose=False)
+    trainer.test(task, val, verbose=False, **trusted_checkpoint_kwargs(trainer.test, checkpoint.best_model_path))
     torch.testing.assert_close(probe.test_weights[-1], shadow)
     torch.testing.assert_close(trainer.predict(task, val)[0], shadow)
 
@@ -164,7 +165,7 @@ def test_ema_tracks_raw_updates_and_checkpoints_the_evaluated_weights(tmp_path, 
     resumed, resumed_task, resumed_probe, resumed_stop, resumed_checkpoint = make_fit(
         tmp_path / "resumed", interval, cadence * 3, raw=raw.item(), shadow=shadow.item(),
     )
-    resumed.fit(resumed_task, train, val, ckpt_path=checkpoint.best_model_path)
+    resumed.fit(resumed_task, train, val, **trusted_checkpoint_kwargs(resumed.fit, checkpoint.best_model_path))
     assert resumed_probe.validation_steps == [cadence * 2, cadence * 3]
     assert resumed_stop.wait_count == 2
     torch.testing.assert_close(resumed_probe.raw, probe.raw)

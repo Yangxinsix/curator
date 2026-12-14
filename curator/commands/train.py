@@ -18,6 +18,7 @@ from .common import (
 from .deploy import deploy
 from .training_artifacts import resume_identity, save_training_manifest, training_inputs
 from .hydra_entrypoints import train, tmp_train, tmptrain
+from .._torch_compat import trusted_checkpoint_kwargs
 from ..config_utils import command_config
 
 _ALLOWED_FINETUNE = {None, "full", "head_only", "lora"}
@@ -486,7 +487,7 @@ def _torch_train(config: DictConfig, *, temporary: bool) -> None:
     if isinstance(trainer.logger, WandbLogger):
         os.makedirs(trainer.logger.save_dir + "/wandb", exist_ok=True)
 
-    trainer.fit(model=task, datamodule=datamodule, ckpt_path=loaded.resume_from)
+    trainer.fit(model=task, datamodule=datamodule, **trusted_checkpoint_kwargs(trainer.fit, loaded.resume_from))
 
     save_training_manifest(config, datamodule, task.model, trainer=trainer, management=management, inputs=inputs)
     if config.deploy_model and trainer.is_global_zero:

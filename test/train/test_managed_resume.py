@@ -11,10 +11,24 @@ import pytest
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 import torch
 
+from curator._torch_compat import trusted_checkpoint_kwargs
 from curator.commands.train import run_train_config
 from curator.config_utils import read_user_config
 from curator.train.callbacks import ValidationScheduler
 from curator.utils import find_best_model
+
+
+def test_only_explicit_lightning_restores_load_full_objects():
+    def legacy(*, ckpt_path=None):
+        pass
+
+    def current(*, ckpt_path=None, weights_only=None):
+        pass
+
+    path = Path("last.ckpt")
+    assert trusted_checkpoint_kwargs(legacy, path) == {"ckpt_path": path}
+    assert trusted_checkpoint_kwargs(current, None) == {"ckpt_path": None}
+    assert trusted_checkpoint_kwargs(current, path) == {"ckpt_path": path, "weights_only": False}
 
 
 def test_custom_lightning_policies_keep_their_own_hooks(tmp_path):

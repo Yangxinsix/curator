@@ -13,11 +13,12 @@ import pytorch_lightning as pl
 import torch
 
 from curator.core.training import Decision, Monitor, Policy, TrainingState, Validation, decide
+from .callbacks import ModelCheckpoint as RestartCheckpoint
 
 
 # Keep the Lightning class names. Its state keys use __qualname__, the
 # monitor and the trigger settings, so existing callback states still load.
-class ModelCheckpoint(pl.callbacks.ModelCheckpoint):
+class ModelCheckpoint(RestartCheckpoint):
     """Lightning handles checkpoint timing, serialization and file retention."""
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):

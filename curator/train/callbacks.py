@@ -7,6 +7,29 @@ from weakref import ref
 
 logger = logging.getLogger(__name__)
 
+
+class ModelCheckpoint(pl.callbacks.ModelCheckpoint):
+    """Keep the latest restart independent of the ranked validation result."""
+
+    def _save_unranked_last(self, trainer):
+        # Lightning 2.6 can omit last.ckpt when no score entered the top k.
+        # The guard also covers sanity checks and an already completed save.
+        if (self.save_last is True and self._every_n_epochs >= 1
+                and (trainer.current_epoch + 1) % self._every_n_epochs == 0
+                and not self._should_skip_saving_checkpoint(trainer)):
+            self._save_last_checkpoint(trainer, self._monitor_candidates(trainer))
+
+    def on_validation_end(self, trainer, pl_module):
+        super().on_validation_end(trainer, pl_module)
+        if not self._should_save_on_train_epoch_end(trainer):
+            self._save_unranked_last(trainer)
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        super().on_train_epoch_end(trainer, pl_module)
+        if self._should_save_on_train_epoch_end(trainer):
+            self._save_unranked_last(trainer)
+
+
 class ValidationScheduler(Callback):
     """Advance a metric scheduler once per completed fitting validation loop."""
 

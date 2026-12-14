@@ -80,6 +80,14 @@ restart between validations uses the latest available restart file.
 After an interruption before a manifest is written, Torch looks for
 `last.ckpt` and Lightning's versioned variants first.
 
+The default Torch preset updates `last.ckpt` at eligible checkpoints, even
+when the validation score ties or gets worse. The best checkpoint remains
+available for evaluation. When building your own Lightning trainer, use
+`curator.train.callbacks.ModelCheckpoint(save_last=True, monitor="val_total_loss")`
+for this behavior. Custom Lightning checkpoint callbacks keep their own
+save rules. Only resume from trusted Curator files. Full Torch checkpoints
+contain Python model objects as well as weights and optimizer state.
+
 The ordinary single-process Torch loader records the iterator and CPU
 random state. On resume it replays sampler indices, including short domains
 that cycled, without loading skipped frames. This does not capture private
