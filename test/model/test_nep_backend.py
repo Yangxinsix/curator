@@ -273,18 +273,16 @@ def test_cuda_explicit_rows_readout(cuda_guard, width, typewise, cutoff, angular
         offsets = torch.tensor([0, 3, 5], device="cuda", dtype=torch.int32)
         rows = torch.tensor([2, 0, 1], device="cuda", dtype=torch.int32)
         center, neighbor = edges.T.contiguous().to("cuda", torch.int32)
-        result = kernel(offsets, rows, center, neighbor, diff.detach().cuda(), types.cuda(),
-                        *(w.detach().contiguous().cuda() for w in weights), 3, cutoff, 4., 2.,
-                        model.l_max, model.include_q_222, model.include_q_1111, typewise, True)
+        args = (types.cuda(), *(w.detach().contiguous().cuda() for w in weights),
+                3, cutoff, 4., 2., model.l_max, model.include_q_222,
+                model.include_q_1111, typewise, True)
+        result = kernel(offsets, rows, center, neighbor, diff.detach().cuda(), *args)
         assert len(result) == 6 and result[3].numel() == 0
         actual = result[0].cpu(), result[1].cpu()
         # The active CSR prefix ends on the device. The uninitialized tail
         # may hold out-of-range indices, including when an entire list is empty.
         invalid = torch.full((7,), 999999, device="cuda", dtype=torch.int32)
         padding = torch.full((7, 3), float("nan"), device="cuda")
-        args = (types.cuda(), *(w.detach().contiguous().cuda() for w in weights),
-                3, 3., 4., 2., model.l_max, model.include_q_222,
-                model.include_q_1111, typewise, True)
         padded = kernel(torch.tensor([0, 3, 5, 5], device="cuda", dtype=torch.int32), rows,
                         torch.cat((center, invalid)), torch.cat((neighbor, invalid)),
                         torch.cat((diff.detach().cuda(), padding)), *args)
