@@ -4,11 +4,12 @@ import torch
 from curator.data import properties as p
 from curator.layer import PairwiseDistance, GradientOutput
 from curator.model.base import NeuralNetworkPotential
+from curator.model import ACE, CACE
 from curator.model.mtp import MTP
 from curator.model.nep import NEP
 
 
-@pytest.mark.parametrize("descriptor", [MTP, NEP])
+@pytest.mark.parametrize("descriptor", [MTP, NEP, ACE, CACE])
 def test_masked_descriptor_edges_features_and_bias(descriptor):
     torch.manual_seed(81)
     representation = descriptor(species=["Si"], avg_num_neighbors=2.)
@@ -33,7 +34,7 @@ def test_masked_descriptor_edges_features_and_bias(descriptor):
     }
     baseline = model(batch)
     actual = model(padded)
-    for key in (p.energy, p.atomic_energy, p.node_feat, p.edge_forces, p.forces):
+    for key in (p.energy, p.atomic_energy, p.node_feat, p.node_embedding, p.edge_forces, p.forces):
         n = len(baseline[key])
         torch.testing.assert_close(actual[key][:n], baseline[key])
         assert torch.count_nonzero(actual[key][n:]) == 0

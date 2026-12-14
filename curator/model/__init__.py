@@ -9,6 +9,8 @@ ensure_torch_safe_globals()
 from .painn import Painn
 from .mtp import MTP
 from .nep import NEP
+from .ace import ACE
+from .cace import CACE
 from .nequip import Nequip
 from .mace import MACE
 
