@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping, Optional
 
 from curator.model.adapter import parse_external_model_spec
@@ -146,7 +146,10 @@ def _runtime_root(runtime_root: Optional[str] = None) -> Path:
 
 
 def _venv_python(project_dir: Path) -> Path:
-    return project_dir / ".venv" / "bin" / "python"
+    root = project_dir / ".venv"
+    if isinstance(project_dir, PureWindowsPath):
+        return root / "Scripts" / "python.exe"
+    return root / "bin" / "python"
 
 
 def _module_status(modules: list[str]) -> dict[str, bool]:

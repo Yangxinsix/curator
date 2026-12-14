@@ -1,8 +1,15 @@
 """Runtime discovery must also work outside the source checkout."""
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from curator_mcp.runners import backend_runtime as backend
+
+
+def test_runtime_interpreter_follows_virtual_environment_layout():
+    windows = PureWindowsPath("C:/Curator/mace")
+    posix = PurePosixPath("/opt/curator/mace")
+    assert backend._venv_python(windows) == windows / ".venv/Scripts/python.exe"
+    assert backend._venv_python(posix) == posix / ".venv/bin/python"
 
 
 def test_wheel_uses_writable_cache_without_installing(tmp_path, monkeypatch):
