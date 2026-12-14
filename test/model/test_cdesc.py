@@ -12,7 +12,8 @@ import torch
 
 from curator.data.properties import HeadConfig
 from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
-from curator.model import MTP, NEP, NeuralNetworkPotential, Painn
+from curator.model import ACE, CACE, MTP, NEP, NeuralNetworkPotential, Painn
+from curator.model.dpa4c import DPA4C
 from curator.model.descriptor.cdesc import export_cdesc
 from curator.model.mtp_backend import _NATIVE_BACKEND
 
@@ -29,6 +30,19 @@ def _model(kind="nep", **config):
     kwargs = dict(species=["O", "H"], avg_num_neighbors=3.5, cutoff=4.)
     if kind == "mtp":
         rep = MTP(**kwargs, n_max=2, max_level=8, **config)
+    elif kind == "ace":
+        rep = ACE(**kwargs, **dict({"n_max": 2, "l_max": 1, "correlation": 2}, **config))
+    elif kind == "cace":
+        rep = CACE(**kwargs, **dict({
+            "num_raw_radial": 2, "num_radial": 2, "l_max": 2,
+            "correlation": 2, "embedding_dim": 2, "readout_hidden_features": [5],
+        }, **config))
+    elif kind == "dpa4c":
+        del kwargs["avg_num_neighbors"]
+        rep = DPA4C(**kwargs, **dict({
+            "channels": 8, "l_max": 2, "radial_modes": 0, "n_radial": 4,
+            "readout_hidden_features": [96, 96, 96],
+        }, **config))
     else:
         rep = NEP(**kwargs, n_max_radial=1, n_max_angular=2, **config)
     return NeuralNetworkPotential(
@@ -37,11 +51,26 @@ def _model(kind="nep", **config):
     ).eval()
 
 
+def _ace_model(**kwargs):
+    return _model("ace", **kwargs)
+
+
+def _cace_model(activation="silu", **kwargs):
+    return _model("cace", readout_activation=activation, **kwargs)
+
+
+def _dpa4c_model(**kwargs):
+    return _model("dpa4c", **kwargs)
+
+
+_LAYOUT = {"nep": (1, 18), "ace": (2, 21), "cace": (3, 26), "mtp": (4, 14), "dpa4c": (5, 27)}
+
+
 def _decode(data, kind, expected_digest):
     # Independent unpacking using the native file layout and numeric IDs.
     header = struct.unpack_from("<8sIIIIIIQ", data)
-    assert header == (b"CDESC\0\0\0", 1, 0x01020304, 4 if kind == "mtp" else 1,
-                      2, 14 if kind == "mtp" else 18, 0, len(data))
+    kind_id, count = _LAYOUT[kind]
+    assert header == (b"CDESC\0\0\0", 1, 0x01020304, kind_id, 2, count, 0, len(data))
     pos = 40
     for symbol in (b"H", b"O"):
         assert data[pos:pos + 16] == struct.pack("<II", 1, 0) + symbol + bytes(7)
@@ -77,6 +106,7 @@ def _graph():
 @pytest.mark.parametrize("kind,config", [
     ("mtp", {"cutoff_fn": "cosine"}), ("mtp", {"cutoff_fn": "polynomial"}),
     ("nep", {"typewise_network": True}), ("nep", {"include_q_1111": True}),
+    ("ace", {"cutoff_fn": "cosine"}), ("cace", {"readout_activation": "silu"}), ("dpa4c", {}),
 ])
 def test_cdesc_payload_matches_physical_model(kind, config, tmp_path):
     model = _model(kind, **config)
@@ -93,6 +123,22 @@ def test_cdesc_payload_matches_physical_model(kind, config, tmp_path):
                                     rep.linear_coefficients, rep.atomic_bias, family, index)):
             np.testing.assert_array_equal(fields[400+i], tensor.detach())
         assert fields[408] == (rep.cutoff_fn_name == "cosine")
+    elif kind == "ace":
+        from curator.model.ace_backend import _NATIVE_BACKEND as ace
+        for i, value in enumerate(ace._packed(rep)):
+            np.testing.assert_array_equal(fields[203 + i], value.detach())
+        assert fields[214] == 1
+    elif kind == "cace":
+        from curator.model.cace_backend import _NATIVE_BACKEND as cace
+        for i, value in enumerate(cace._packed(rep)):
+            np.testing.assert_array_equal(fields[303 + i], value.detach())
+        assert fields[316] == 1
+    elif kind == "dpa4c":
+        np.testing.assert_array_equal(fields[500], [8, 4, 4, 4, 2])
+        np.testing.assert_array_equal(fields[518], [70, 96, 96, 96, 1])
+        np.testing.assert_array_equal(fields[506], rep.element_embedding.weight.detach())
+        np.testing.assert_array_equal(fields[515], rep.calibration_inv_std)
+        assert fields[503].shape == (2001, 8, 3)
     else:
         for i, name in enumerate(("radial_coefficients", "angular_coefficients", "hidden_weight",
                                   "hidden_bias", "type_hidden_bias", "output_weight", "atomic_bias",
@@ -113,6 +159,81 @@ def test_cdesc_payload_matches_physical_model(kind, config, tmp_path):
     data = path.read_bytes()
     assert export_cdesc(raw, path) == digest
     assert path.read_bytes() != data  # calibration is outside the parameter digest
+
+
+@pytest.mark.parametrize("activation,code", [("identity", 0), ("silu", 1), ("tanh", 2)])
+def test_cdesc_cace_readout_weights_match_runtime(tmp_path, activation, code):
+    model = _cace_model(activation)
+    path = tmp_path / "cace.cdesc"
+    digest = export_cdesc(model, path)
+    fields = _decode(path.read_bytes(), "cace", digest)
+    assert fields[316] == code
+    descriptor = torch.randn(3, model.representation.descriptor_dim)
+    value = descriptor
+    weight_offset = bias_offset = 0
+    dims = fields[317].tolist()
+    for index, (inputs, outputs) in enumerate(zip(dims, dims[1:])):
+        count = inputs * outputs
+        weight = torch.tensor(fields[318][weight_offset:weight_offset + count])
+        bias = torch.tensor(fields[319][bias_offset:bias_offset + outputs])
+        value = value @ weight.reshape(inputs, outputs) + bias
+        if index < len(dims) - 2:
+            if activation == "silu":
+                value = torch.nn.functional.silu(value)
+            elif activation == "tanh":
+                value = torch.tanh(value)
+        weight_offset += count
+        bias_offset += outputs
+    torch.testing.assert_close(value, model.representation.readout(descriptor))
+
+
+@pytest.mark.parametrize("kind,config,match", [
+    ("ace", {"radial_basis": "sine"}, "Bessel"),
+    ("cace", {"radial_basis": "sine"}, "Bessel"),
+    ("cace", {"trainable_radial": True}, "fixed Bessel"),
+    ("cace", {"embedding_dim": 5}, "dimensions"),
+    ("dpa4c", {"readout_hidden_features": [64]}, "SiLU"),
+    ("dpa4c", {"readout_activation": "tanh"}, "SiLU"),
+    ("dpa4c", {"channels": 32}, "Nano"),
+])
+def test_cdesc_rejects_unsupported_descriptor_profiles(tmp_path, kind, config, match):
+    path = tmp_path / "invalid.cdesc"
+    with pytest.raises(ValueError, match=match):
+        export_cdesc(_model(kind, **config), path)
+    assert not path.exists()
+
+
+def test_cdesc_rejects_unrepresentable_cace_readouts(tmp_path):
+    from curator.layer import Dense
+    from curator.layer.wrappers.scalar import build_scalar_linear
+
+    model = _cace_model()
+    model.representation.readout[0].activation = torch.nn.ReLU()
+    with pytest.raises(ValueError, match="activation"):
+        export_cdesc(model, tmp_path / "cace-relu.cdesc")
+
+    model = _cace_model()
+    model.representation.readout[0].linear.weight_multiplier = 2.0
+    with pytest.raises(ValueError, match="multipliers"):
+        export_cdesc(model, tmp_path / "cace-multiplier.cdesc")
+
+    model = _cace_model()
+    model.representation.readout[-1] = Dense(5, 2)
+    with pytest.raises(ValueError, match="one scalar"):
+        export_cdesc(model, tmp_path / "cace-vector.cdesc")
+
+    model = _cace_model()
+    model.representation.readout[0] = torch.nn.Linear(model.representation.descriptor_dim, 5)
+    with pytest.raises(ValueError, match="Dense/ScalarLinear"):
+        export_cdesc(model, tmp_path / "cace-linear.cdesc")
+
+    model.representation.readout[0] = build_scalar_linear(
+        model.representation.descriptor_dim, 5, use_elora=True, rank=2, alpha=2., activation=torch.nn.SiLU()
+    )
+    with pytest.raises(ValueError, match="unmerged LoRA"):
+        export_cdesc(model, tmp_path / "cace-elora.cdesc")
+    model.representation.readout[0].merge_elora()
+    assert len(export_cdesc(model, tmp_path / "cace-merged-elora.cdesc")) == 64
 
 
 def test_cdesc_v1_golden_bytes(tmp_path):
@@ -213,13 +334,15 @@ def cdesc_reader(tmp_path_factory):
 
 @pytest.mark.parametrize("kind,config", [
     ("mtp", {}), ("nep", {"typewise_network": True}), ("nep", {"include_q_222": False}),
+    ("ace", {}), ("ace", {"correlation": 4}), ("cace", {}), ("cace", {"correlation": 1}),
+    ("dpa4c", {}),
 ])
 def test_native_reader_accepts_exported_model(cdesc_reader, tmp_path, kind, config):
     path = tmp_path / "model.cdesc"
     digest = export_cdesc(_model(kind, **config), path)
     result = subprocess.run([cdesc_reader, path], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == f"{4 if kind == 'mtp' else 1} {digest} H 4 8"
+    assert result.stdout == f"{_LAYOUT[kind][0]} {digest} H 4 8"
 
 
 def _records(data):
@@ -262,7 +385,7 @@ def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
     reject(original[:16], "truncated")
     reject(original[:-8], "file size")
     change(12, "I", 0x04030201, "endian")
-    change(16, "I", 2, "model kind")
+    change(16, "I", 99, "model kind")
     change(20, "I", 2**32 - 1, "species count")
     change(24, "I", len(fields) + 1, "field count")
     change(49, "B", 1, "padding")

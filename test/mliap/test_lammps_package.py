@@ -230,16 +230,23 @@ def test_no_deployment_of_nonconservative_or_charge_models(tmp_path):
     assert not is_lammps_package(tmp_path)
 
 
-@pytest.mark.parametrize("family", ["mtp", "nep"])
+@pytest.mark.parametrize("family", ["mtp", "nep", "ace", "cace", "dpa4c"])
 def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
     import torch
     from curator.layer import GradientOutput, PairwiseDistance
-    from curator.model import MTP, NEP, NeuralNetworkPotential
+    from curator.model import ACE, CACE, MTP, NEP, NeuralNetworkPotential
+    from curator.model.dpa4c import DPA4C
     from curator.simulate.lammps_package import export_lammps_package
 
     options = dict(species=["O", "H"], cutoff=4., avg_num_neighbors=4.5)
     if family == "mtp":
         rep = MTP(**options, n_max=2, max_level=8)
+    elif family == "ace":
+        rep = ACE(**options, n_max=2, l_max=1, correlation=2)
+    elif family == "cace":
+        rep = CACE(**options, num_raw_radial=2, num_radial=2, embedding_dim=2, readout_hidden_features=[6])
+    elif family == "dpa4c":
+        rep = DPA4C(species=["O", "H"], cutoff=4., channels=8, n_radial=4, readout_hidden_features=[96] * 3)
     else:
         rep = NEP(**options, n_max_radial=1, n_max_angular=2, l_max=2, num_neurons=4, angular_cutoff=5.)
     source = NeuralNetworkPotential(rep, [PairwiseDistance()], [GradientOutput()]).float()
@@ -253,7 +260,8 @@ def test_native_is_explicit_and_can_bundle_a_cpu_reference(tmp_path, family):
     with pytest.raises(ValueError, match="host brick"):
         validate_capabilities(info, mpi_ranks=2, kokkos=True, use_fallback=True)
     assert info["model_species"] == ["H", "O"] and info["species"] == ["O", "H"]
-    assert info["cutoff"] == (4. if family == "mtp" else 5.)
+    assert info["cutoff"] == (5. if family == "nep" else 4.)
+    assert info["family"] == family
     assert (tmp_path / info["payload"]["path"]).read_bytes().startswith(b"CDESC")
     fallback = info["fallback"]
     assert fallback["backend"] == "mliap" and fallback["runtime"]["python_required"]
