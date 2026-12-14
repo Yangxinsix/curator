@@ -43,6 +43,7 @@ def test_default_input_distinguishes_md_from_single_point(raw_engine, system):
     np.testing.assert_allclose(data.get_velocities(), system.atoms.get_velocities())
 
     engine.run(3)
+    assert engine.ctx.step == 3
     lines = engine.input_file.read_text().splitlines()
     assert lines[-3:] == ["timestep 0.001", "fix curator_nve all nve", "run 3"]
     assert sum(line.startswith("fix ") for line in lines) == 1
@@ -50,6 +51,7 @@ def test_default_input_distinguishes_md_from_single_point(raw_engine, system):
     assert f'pair_coeff * * "{engine.model_path}" 8 1' in lines
 
     engine.run(0)
+    assert engine.ctx.step == 0
     lines = engine.input_file.read_text().splitlines()
     assert lines[-1] == "run 0"
     assert not any(line.startswith(("fix ", "timestep ")) for line in lines)
@@ -73,6 +75,7 @@ def test_custom_script_keeps_its_own_integrator(raw_engine, system, tmp_path, in
     engine = raw_engine(**source, input_variables={"integration": thermostat})
     engine.setup(system)
     engine.run(2)
+    assert engine.ctx.step == 0
     assert engine.input_file.read_text() == script.format(integration=thermostat, steps=2)
     assert "Velocities" not in engine.data_file.read_text()
 

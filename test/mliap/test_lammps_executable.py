@@ -125,6 +125,7 @@ def test_default_nve_uses_initial_velocity(model, tmp_path):
                           outputs={"raw_dir": tmp_path / "md"})
     engine.setup(SimContext(atoms=atoms))
     engine.run(3)
+    assert engine.ctx.step == 3
     frames = read(engine.dump_file, index=":", format="lammps-dump-text")
     assert len(frames) == 4
     from ase.units import fs

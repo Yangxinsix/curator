@@ -362,3 +362,8 @@ class LammpsEngine(BaseEngine):
         if restart_source is not None and pool_set is not None and restart_source != pool_set:
             restart_source.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(pool_set, restart_source)
+
+        # The packaged input executes one exact run and shell engines have
+        # no per-step callbacks. A custom script may have its own run count.
+        if self._use_default_input:
+            self.ctx.step = int(steps)
