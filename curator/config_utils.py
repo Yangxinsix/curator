@@ -10,7 +10,7 @@ from typing import Any, List, Optional, Union
 import hydra
 from ase import units
 from hydra import compose, initialize, initialize_config_dir
-from hydra.utils import get_class
+from hydra.utils import get_object
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
 
@@ -109,6 +109,19 @@ def _dictify_sequence_nodes(config: Optional[DictConfig]) -> set:
     if "model" in config:
         _dictify_field(config.model, "input_modules", "input_module", "model.input_modules", converted)
         _dictify_field(config.model, "output_modules", "output_module", "model.output_modules", converted)
+        outputs = config.model.get("output_modules") if config.model is not None else None
+        if (
+            "model.output_modules" not in converted
+            and isinstance(outputs, DictConfig)
+            and "gradient_output" in outputs
+        ):
+            if "force_output" in outputs:
+                raise ValueError(
+                    "model.output_modules cannot define both legacy 'gradient_output' "
+                    "and the new stable 'force_output' slot."
+                )
+            with open_dict(outputs):
+                outputs["force_output"] = outputs.pop("gradient_output")
 
     if "task" in config:
         _dictify_field(config.task, "outputs", "output", "task.outputs", converted)
@@ -117,6 +130,43 @@ def _dictify_sequence_nodes(config: Optional[DictConfig]) -> set:
         _dictify_field(config.simulator, "callbacks", "callback", "simulator.callbacks", converted)
 
     return converted
+
+
+def _resolve_force_output(model: DictConfig) -> None:
+    """Keep the chosen force head while composing optional derivative tasks."""
+    if model is None:
+        return
+    outputs = model.get("output_modules")
+    if not isinstance(outputs, DictConfig) or "force_output" not in outputs:
+        return
+    force = outputs.force_output
+    if not isinstance(force, DictConfig):
+        return
+    # A ++model.output_modules.gradient_output.* CLI patch may arrive
+    # precomposed by Hydra before read_user_config can migrate the old name.
+    if "gradient_output" in outputs and force.get("_target_") == "curator.layer.GradientOutput":
+        outputs.force_output = OmegaConf.merge(force, outputs.pop("gradient_output"))
+        force = outputs.force_output
+    target = force.get("_target_")
+    if target == "curator.layer.GradientOutput":
+        # The conservative Hessian presets historically differentiated
+        # positions. Leave an explicit custom gradient convention untouched.
+        if "energy_hessian_output" in outputs and not {"grad_on_positions", "grad_on_edge_diff"}.intersection(force):
+            force.grad_on_positions = True
+            force.grad_on_edge_diff = False
+    elif target == "curator.layer.DirectForceOutput":
+        # Virial and stress still come from energy. A second GradientOutput
+        # can write strain derivatives, but must never overwrite direct forces.
+        derivatives = [k for k in force.pop("model_outputs", []) if k not in ("energy", "forces")]
+        for key in ("grad_on_edge_diff", "grad_on_positions"):
+            force.pop(key, None)
+        if derivatives:
+            if "strain_output" in outputs or set(derivatives) - {"virial", "stress", "edge_forces"}:
+                raise ValueError("Configure strain and edge derivatives in one separate GradientOutput.")
+            outputs.strain_output = {
+                "_target_": "curator.layer.GradientOutput",
+                "model_outputs": derivatives,
+            }
 
 
 def normalize_config_sequences(config: Optional[DictConfig]) -> None:
@@ -128,6 +178,7 @@ def normalize_config_sequences(config: Optional[DictConfig]) -> None:
         _listify_config_field(config.trainer, "callbacks")
 
     if "model" in config:
+        _resolve_force_output(config.model)
         _listify_config_field(config.model, "input_modules")
         _listify_config_field(config.model, "output_modules")
 
@@ -157,7 +208,7 @@ def prune_config_targets(config: Optional[DictConfig], logger: Optional[logging.
         target = node.get("_target_")
         if target:
             try:
-                obj = get_class(str(target))
+                obj = get_object(str(target))
             except Exception:
                 obj = None
 
@@ -255,6 +306,15 @@ def read_user_config(
         if isinstance(overrides, str):
             overrides = [overrides]
         override_list.extend(overrides)
+
+    # Legacy dotted overrides passed through the Python API use the old slot.
+    if config_name in ("train", "train.yaml"):
+        override_list = [
+            item.replace("model.output_modules.gradient_output.", "model.output_modules.force_output.", 1)
+            if item.lstrip("+~").startswith("model.output_modules.gradient_output.")
+            and "model.output_modules" not in converted_fields else item
+            for item in override_list
+        ]
 
     global_hydra = hydra.core.global_hydra.GlobalHydra.instance()
     outer_hydra = global_hydra.hydra
