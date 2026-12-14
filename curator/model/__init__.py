@@ -6,6 +6,7 @@ from curator.data._uncertainty import UncertaintyModule, collect_uncertainty_out
 ensure_torch_safe_globals()
 
 # Native representations
+from .features import IrrepsFeatureSpec, ScalarVectorFeatureSpec
 from .painn import Painn
 from .mtp import MTP
 from .nep import NEP

@@ -27,6 +27,8 @@ from curator.layer import (
     AgnesiTransform,
     AtomwiseNN,
     AtomwiseReduce,
+    DirectForceOutput,
+    EnergyHessianOutput,
     GlobalRescaleShift,
     GradientOutput,
     MACEAtomwiseNN,
@@ -244,74 +246,47 @@ def _transform_model_to_direct_force_impl(
     if not isinstance(model, NeuralNetworkPotential):
         raise TypeError(f"Expected NeuralNetworkPotential, got {type(model)}")
 
-    representation = getattr(model, "representation", None)
-    if representation is None:
-        raise TypeError("Expected model to expose a representation.")
+    # Clone the whole model once. Deep-copying outputs individually also
+    # copies the parent once per bound callback and can duplicate large models.
+    direct_model = copy.deepcopy(model)
+    direct_model.heads = heads or [properties.energy, properties.forces]
+    outputs = direct_model.output_modules
+    direct = next((m for m in outputs if isinstance(m, DirectForceOutput)), None)
+    if direct is None:
+        replacement = DirectForceOutput()
+        for index, module in enumerate(outputs):
+            if not isinstance(module, GradientOutput) or not module.produces_forces:
+                continue
+            unsupported = set(module.model_outputs) & {
+                properties.stress, properties.virial, properties.edge_forces,
+            }
+            if unsupported:
+                raise ValueError(
+                    "The direct_force transform cannot preserve GradientOutput "
+                    f"derivatives {sorted(unsupported)}. Configure a separate derivative output."
+                )
+            outputs[index] = replacement
+            break
+        else:
+            # An energy-only model may already carry a Hessian output.
+            position = next(
+                (i for i, m in enumerate(outputs) if isinstance(m, EnergyHessianOutput)),
+                len(outputs),
+            )
+            outputs.insert(position, replacement)
 
-    export_fn = getattr(representation, "export_init_kwargs", None)
-    if not callable(export_fn):
-        raise TypeError(
-            f"{representation.__class__.__name__} does not implement export_init_kwargs()."
-        )
-
-    direct_heads = heads or [properties.energy, properties.forces]
-    readout_cls = MACEAtomwiseNN if isinstance(getattr(representation, "readout", None), MACEAtomwiseNN) else AtomwiseNN
-
-    rep_kwargs = dict(export_fn())
-    rep_kwargs["heads"] = direct_heads
-    rep_kwargs["readout"] = partial(
-        readout_cls,
-        heads=direct_heads,
-        separate_heads=True,
+    needs_positions = any(
+        isinstance(m, EnergyHessianOutput) or getattr(m, "is_energy_gradient_auxiliary", False)
+        for m in outputs
     )
-    direct_representation = representation.__class__(**rep_kwargs)
-
-    input_modules: List[torch.nn.Module] = []
-    for module in getattr(model, "input_modules", []):
-        copied = copy.deepcopy(module)
-        if isinstance(copied, PairwiseDistance):
-            copied.compute_forces = False
-        input_modules.append(copied)
-
-    output_modules: List[torch.nn.Module] = []
-    removed_output_modules: List[str] = []
-    for module in getattr(model, "output_modules", []):
-        if isinstance(module, GradientOutput):
-            removed_output_modules.append(type(module).__name__)
-            continue
-        if isinstance(module, AtomwiseReduce):
-            removed_output_modules.append(type(module).__name__)
-            continue
-        if isinstance(module, GlobalRescaleShift):
-            copied = GlobalRescaleShift(heads=direct_heads)
-            _load_state_dict_by_shape(copied, module.state_dict())
-            output_modules.append(copied)
-            continue
-        output_modules.append(copy.deepcopy(module))
-
-    direct_model = NeuralNetworkPotential(
-        representation=direct_representation,
-        input_modules=input_modules,
-        output_modules=output_modules,
-        model_outputs=[properties.energy, properties.forces],
-        heads=direct_heads,
-    )
-    loaded_tensors = load_pretrained_weights_from_model(direct_model, model)
-    direct_model._initialized = getattr(model, "_initialized", False)
+    needs_gradient = any(isinstance(m, GradientOutput) for m in outputs)
+    for module in direct_model.input_modules:
+        if isinstance(module, PairwiseDistance):
+            module.compute_forces = needs_positions or needs_gradient
+            if needs_positions:
+                module.compute_distance_from_R = True
+    direct_model.collect_outputs()
     direct_model.train(model.training)
-    logger.info(
-        "Applied model transform 'direct_force': readout=%s heads=%s removed_outputs=%s "
-        "pairwise_compute_forces=%s loaded_tensors=%d",
-        type(direct_representation.readout).__name__,
-        [head.key for head in direct_representation.readout.heads],
-        removed_output_modules or ["none"],
-        [
-            module.compute_forces
-            for module in input_modules
-            if isinstance(module, PairwiseDistance)
-        ],
-        loaded_tensors,
-    )
     return direct_model
 
 

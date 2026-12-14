@@ -84,6 +84,7 @@ edge_dist_embedding: Final[str] = "_edge_dist_embedding"        # this will not 
 node_embedding: Final[str] = "_node_embedding"                  # this is typically generated from node embedding block in the model, and will not change once generated
 node_attr: Final[str] = "_node_attribute"                       # this will not change during forward once generated
 node_feat: Final[str] = "_node_feature"
+node_final_feature: Final[str] = "_node_final_feature"
 node_vect: Final[str] = "_node_vector"
 sc: Final[str] = "_skip_connection"
 
@@ -102,6 +103,8 @@ _DEFAULT_INDEX_FIELDS: Set[str] = {
 _DEFAULT_NODE_FIELDS: Set[str] = {
     positions,
     node_feat,
+    node_final_feature,
+    node_vect,
     node_attr,
     symbols,
     atomic_numbers,
