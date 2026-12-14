@@ -135,7 +135,8 @@ def test_zero_budget_skips_calibration_and_protects_existing_protocol(model, tra
     assert _selector(model.train()).select(trajectory, select_batch_size=0) == []
 
 
-def test_cli_from_saved_model(model, trajectory, tmp_path):
+@pytest.mark.parametrize("budget", [0, 4])
+def test_cli_from_saved_model(model, trajectory, tmp_path, budget):
     pytest.importorskip("curator.native._neighbors")
     torch.save(model.float().train(), tmp_path / "model.ckpt")
     config = tmp_path / "select_q5.yaml"
@@ -149,13 +150,90 @@ selection_kwargs: {anchors: [2, 9], seed: 71}
 select_batch_size: 4
 """)
     root = Path(__file__).resolve().parents[2]
+    command = [sys.executable, "-c", "from curator.commands.select import select; select()", f"cfg={config.name}"]
+    if budget == 0:
+        command.append("select_batch_size=0")
     subprocess.run(
-        [sys.executable, "-c", "from curator.commands.select import select; select()", f"cfg={config.name}"],
+        command,
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": ""},
         check=True, timeout=100,
     )
     record = json.loads((tmp_path / "selection_q5" / "selected.json").read_text())
-    assert len(set(record["selected"])) == 4 and set(record["selected"]).isdisjoint([2, 9])
+    assert len(set(record["selected"])) == budget and set(record["selected"]).isdisjoint([2, 9])
     assert record["selection_kwargs"] == {"anchors": [2, 9], "seed": 71}
-    assert record["diagnostics"]["mapping"]["dimension"] == 2048
-    assert record["diagnostics"]["mapping"]["seed"] == 17
+    if budget == 0:
+        assert record["diagnostics"] == {"batch_size": 0}
+    else:
+        assert record["diagnostics"]["mapping"]["dimension"] == 2048
+        assert record["diagnostics"]["mapping"]["seed"] == 17
+
+
+def _q5_config():
+    return {
+        "feature_specs": [{"preset": "fg-q5-nystrom", "num_features": 12, "seed": 123}],
+        "selection_kwargs": {"anchors": [9, 2], "seed": 47},
+        "data_batch_size": 4,
+        "save_images": True,
+        "transforms": [{"_target_": "curator.data.TorchNeighborList", "cutoff": 4.5}],
+    }
+
+
+def test_q5_api_matches_checkpoint_and_leaves_in_memory_model_unchanged(model, trajectory, tmp_path):
+    from curator.api import select
+
+    model.float().train()
+    model.representation.readout.eval()
+    parameter = next(model.parameters())
+    parameter.grad = torch.full_like(parameter, 0.25)
+    checkpoint = tmp_path / "model.ckpt"
+    torch.save(model, checkpoint)
+    pristine = {k: v.clone() for k, v in model.state_dict().items()}
+    modes = [module.training for module in model.modules()]
+    hooks = [(len(m._forward_pre_hooks), len(m._forward_hooks)) for m in model.modules()]
+    config = _q5_config()
+    for name, source in (("file", checkpoint), ("memory", model)):
+        result = select(
+            source, trajectory, budget=3, method="kernel_maxdet",
+            cfg=config, out=tmp_path / name,
+        )
+        assert result["ok"] and result["count"] == 3
+        assert len(set(result["selected"])) == 3
+        assert set(result["selected"]).isdisjoint({9, 2})
+        record = json.loads(Path(result["artifacts"]["selection"]).read_text())
+        assert result["selected"] == record["selected"]
+        assert record["diagnostics"]["mapping"]["seed"] == 123
+        assert record["selection_kwargs"] == config["selection_kwargs"]
+        assert len(read(result["artifacts"]["images"], index=":")) == 3
+        if name == "file":
+            expected = record
+        else:
+            assert record == expected
+    assert config == _q5_config()
+    assert modes == [m.training for m in model.modules()]
+    assert hooks == [(len(m._forward_pre_hooks), len(m._forward_hooks)) for m in model.modules()]
+    assert parameter is next(model.parameters())
+    torch.testing.assert_close(parameter.grad, torch.full_like(parameter, 0.25))
+    for key, tensor in model.state_dict().items():
+        torch.testing.assert_close(tensor, pristine[key], rtol=0, atol=0)
+
+
+def test_api_rejects_mixed_q5_presets_before_attaching_hooks(model, trajectory, tmp_path):
+    from curator.api import select
+
+    config = _q5_config()
+    config["feature_specs"].insert(0, {"preset": "fg-sketch"})
+    with pytest.raises(ValueError, match="one feature spec"):
+        select(model, trajectory, budget=1, method="fps", cfg=config, out=tmp_path / "mixed")
+    assert all(not m._forward_pre_hooks and not m._forward_hooks for m in model.modules())
+    assert not (tmp_path / "mixed" / "selected.json").exists()
+
+
+def test_command_rejects_zero_budget_for_legacy_presets(tmp_path):
+    from curator.api.operations import run_operation
+
+    with pytest.raises(ValueError, match="positive integer"):
+        run_operation("select", {
+            "model_path": "unused.ckpt", "pool_set": "unused.traj", "device": "cpu",
+            "run_path": str(tmp_path), "feature_specs": [{"preset": "fg-sketch"}],
+            "select_batch_size": 0,
+        })

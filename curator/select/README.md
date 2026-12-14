@@ -52,6 +52,28 @@ Q5 uses the last scalar head for a list of layerwise readouts. Edge readouts,
 force-only models and ASE calculators without an accessible atomic tensor
 head cannot provide the required per-atom parameter gradients.
 
+### Run the same round in Python
+
+```python
+from curator.api import select
+
+result = select(
+    "model.ckpt", "pool.traj", budget=4, method="op_maxdet",
+    device="cpu", out="selection_q5_api",
+    cfg={
+        "feature_specs": [{"preset": "fg-q5-nystrom", "seed": 2026092901}],
+        "selection_kwargs": {"anchors": [2, 9], "seed": 3407},
+        "save_images": True,
+    },
+)
+print(result["selected"], result["artifacts"]["selection"])
+```
+
+`curator.api.select` requires a positive budget and a fresh output path.
+If you pass a Torch module, the Q5 path uses a private copy for FP64 evaluation
+and preserves the caller's precision, training mode and hooks. For large
+models, supplying a checkpoint path avoids copying a live module.
+
 ### Reuse a map from Python
 
 ```python
