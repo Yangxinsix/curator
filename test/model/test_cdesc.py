@@ -14,7 +14,9 @@ from curator.data.properties import HeadConfig
 from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
 from curator.model import ACE, CACE, MTP, NEP, NeuralNetworkPotential, Painn
 from curator.model.dpa4c import DPA4C
-from curator.model.descriptor.cdesc import export_cdesc
+from curator.model.descriptor.cdesc import (
+    COMMON_FIELD_IDS, MODEL_FIELD_IDS, export_cdesc, read_cdesc, write_cdesc,
+)
 from curator.model.mtp_backend import _NATIVE_BACKEND
 
 
@@ -358,6 +360,40 @@ def test_native_reader_accepts_exported_model(cdesc_reader, tmp_path, kind, conf
     assert result.stdout == f"{_LAYOUT[kind][0]} {digest} H 4 8"
 
 
+@pytest.mark.parametrize("kind", _LAYOUT)
+def test_raw_round_trip_preserves_export_bytes_and_digest(tmp_path, kind):
+    path = tmp_path / "model.cdesc"
+    digest = export_cdesc(_model(kind), path)
+    source = path.read_bytes()
+    expected = _decode(source, kind, digest)
+    artifact = read_cdesc(path)
+    fields = artifact.pop("fields")
+    assert artifact == {"version": 1, "model_kind": kind, "species": ["H", "O"], "parameter_sha256": digest}
+    ids = {**COMMON_FIELD_IDS, **MODEL_FIELD_IDS[kind]}
+    assert {ids[name] for name in fields} == expected.keys()
+    for name, value in fields.items():
+        assert value.device.type == "cpu"
+        assert value.numpy().dtype == expected[ids[name]].dtype
+        np.testing.assert_array_equal(value.numpy(), expected[ids[name]])
+    assert bytes(fields.pop("parameter_sha256").tolist()).hex() == digest
+    # The writer computes the digest and sorts by numeric field ID, independent
+    # of insertion order and whether callers supply names or numbers.
+    numbered = {ids[k]: v for k, v in reversed(fields.items())}
+    for values in (fields, numbered):
+        assert write_cdesc(path, kind, artifact["species"], values) == digest
+        assert path.read_bytes() == source
+
+
+def test_dpa4c_raw_pair_modulation_requires_two_species_axes(tmp_path):
+    path = tmp_path / "model.cdesc"
+    export_cdesc(_dpa4c_model(), path)
+    fields = read_cdesc(path)["fields"]
+    del fields["parameter_sha256"]
+    fields["pair_scale"] = torch.ones(2, 8)
+    with pytest.raises(ValueError, match="pair modulation"):
+        write_cdesc(path, "dpa4c", ["H", "O"], fields)
+
+
 def _records(data):
     """Locate the record headers and data slices for controlled corruptions."""
     pos = 40 + 2 * 16  # the H/O fixture uses two one-byte symbols
@@ -370,8 +406,11 @@ def _records(data):
     return records
 
 
-@pytest.mark.parametrize("kind", ["mtp", "nep", "ace", "cace", "dpa4c"])
-def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
+@pytest.mark.parametrize("kind", _LAYOUT)
+@pytest.mark.parametrize("reader", ["python", "cpp"])
+def test_native_reader_rejects_invalid_payloads(request, tmp_path, kind, reader):
+    # The Python cases run even on hosts without a compiler or libcrypto.
+    cdesc_reader = request.getfixturevalue("cdesc_reader") if reader == "cpp" else None
     path = tmp_path / "model.cdesc"
     export_cdesc(_model(kind), path)
     original = path.read_bytes()
@@ -379,6 +418,10 @@ def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
 
     def reject(data, reason):
         path.write_bytes(data)
+        if cdesc_reader is None:
+            with pytest.raises(ValueError, match=f"(?i){reason}"):
+                read_cdesc(path)
+            return
         result = subprocess.run([cdesc_reader, path], capture_output=True, text=True)
         assert result.returncode == 1 and reason in result.stderr, result
 
@@ -397,6 +440,9 @@ def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
 
     reject(original[:16], "truncated")
     reject(original[:-8], "file size")
+    trailing = bytearray(original + bytes(8))
+    struct.pack_into("<Q", trailing, 32, len(trailing))
+    reject(trailing, "trailing")
     change(12, "I", 0x04030201, "endian")
     change(16, "I", 99, "model kind")
     change(20, "I", 2**32 - 1, "species count")
@@ -404,6 +450,10 @@ def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
     change(49, "B", 1, "padding")
     change(64, "B", ord("H"), "species")
     change(fields[1][0] + 4, "B", 9, "invalid or duplicate")
+    change(fields[1][0] + 5, "B", 5, "invalid or duplicate")
+    change(fields[1][0] + 6, "H", 1, "invalid or duplicate")
+    change(fields[1][0] + 16, "Q", 1, "invalid or duplicate")
+    change(fields[1][2], "B", 3, "padding")
     change(fields[3][0], "I", 1, "duplicate")
     change(fields[8][0], "I", 999, "missing required")
     change(fields[9][0] + 8, "Q", 2**64 - 1, "byte count")
