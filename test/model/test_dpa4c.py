@@ -503,3 +503,32 @@ def test_dpa4c_calibration_and_detached_export():
     torch.testing.assert_close(payload["calibration_mean"], mean)
     assert torch.isfinite(payload["radial_table"]).all()
     assert not payload["radial_table"].requires_grad
+
+
+@pytest.mark.parametrize("profile", ["dpa4c", "dpa4c_small"])
+def test_dpa4c_direct_forces_and_independent_virial(profile):
+    from curator.config_utils import read_user_config
+
+    torch.manual_seed(759)
+    cfg = read_user_config(
+        overrides=[
+            f"model/representation={profile}",
+            "model/force_output@model.output_modules.force_output=direct",
+            "task/outputs=energy_force_virial",
+            "data.species=[Si,O]",
+        ]
+    )
+    model = instantiate(cfg.model).double()
+    numbers = torch.tensor([8, 14, 8])
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.2, 0.1, 0.0], [-0.2, 1.3, 0.4]], dtype=torch.double)
+    out = model(_data(positions, numbers))
+    assert out[properties.virial].shape == (1, 6)
+    out[properties.forces].square().sum().backward()
+    gradient = model.representation.pair_network.input.linear.weight.grad
+    assert torch.isfinite(gradient).all() and gradient.abs().max() > 0
+
+    scripted = torch.jit.script(model.eval())
+    inverted = scripted(_data(-positions, numbers))
+    torch.testing.assert_close(out[properties.energy], inverted[properties.energy])
+    torch.testing.assert_close(out[properties.virial], inverted[properties.virial])
+    torch.testing.assert_close(out[properties.forces], -inverted[properties.forces])

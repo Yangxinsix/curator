@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from copy import deepcopy
 from math import ceil, isfinite, sqrt
 from typing import Any
 
@@ -606,6 +607,28 @@ class DPA4C(Representation):
         intervals = round(self.cutoff / step)
         if abs(intervals * step - self.cutoff) > 1.0e-10 * self.cutoff:
             raise ValueError("DPA4C cutoff must be an integer multiple of table step")
+        # Loading a checkpoint inside torch.inference_mode creates inference
+        # tensors. The radial table needs two derivatives even during export.
+        model = self
+        if any(t.is_inference() for t in (*self.parameters(), *self.buffers())):
+            model = deepcopy(self)
+        return model._native_payload(intervals, step)
+
+    @torch.jit.ignore
+    def _native_payload(self, intervals: int, step: float) -> dict[str, Any]:
+        # Native kernels use probe values as indices. Check values and their
+        # agreement with the flattened reference lookups after checkpoint load.
+        valid = []
+        for probes, lookup, widths in (
+            (self.bispectrum_probe_112, self.bispectrum_index_112, (4, 4, 2)),
+            (self.bispectrum_probe_222, self.bispectrum_index_222, (2, 2, 2)),
+        ):
+            flat = (probes[:, 0] * widths[1] + probes[:, 1]) * widths[2] + probes[:, 2]
+            valid.append(
+                ((probes >= 0) & (probes < probes.new_tensor(widths))).all() & (flat == lookup).all()
+            )
+        if not torch.stack(valid).all():
+            raise ValueError("Inconsistent DPA4C Nano bispectrum probe indices")
         device = self.element_embedding.weight.device
         dtype = self.element_embedding.weight.dtype
         distance = torch.arange(intervals + 1, device=device, dtype=dtype) * step
