@@ -6,7 +6,7 @@ from curator.data import properties
 from curator.core.validation import summarize
 from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
-from curator.train.reduction import EpochSummary, combine_losses, loss_fn
+from curator.train.reduction import EpochSummary, combine_losses, loss_fn, normalized_labels
 import warnings
 import pytorch_lightning as pl
 from omegaconf import DictConfig
@@ -175,6 +175,8 @@ class LitNNP(pl.LightningModule):
         dom = self._get_domain_id(batch)
         scale_map = self._domain_loss_scales.get(dom) or self._domain_loss_scales.get("0") or {}
         key = output.target_property or output.name
+        if output.prediction_property == properties.energy_gradient_forces:
+            key = output.prediction_property
         scale = scale_map.get(key, None)
         if scale is None or scale == 0:
             return 1.0
@@ -359,10 +361,10 @@ class LitNNP(pl.LightningModule):
 
         # The training model emits normalized predictions. Evaluation and
         # physical metrics use calibrated values. Always normalize labels once.
-        normalized_batch, normalized_pred = batch, pred
-        for layer in self.rescale_layers:
-            normalized_batch = layer.unscale(normalized_batch, force_process=True)
-            if stage != "train":
+        normalized_batch = normalized_labels(batch, self.outputs, self.rescale_layers)
+        normalized_pred = pred
+        if stage != "train":
+            for layer in self.rescale_layers:
                 normalized_pred = layer.unscale(normalized_pred, force_process=True)
         if debug:
             self._log_rescale_debug(stage, batch=normalized_batch, pred=normalized_pred, note="post-unscale")

@@ -35,6 +35,7 @@ precomputed_forces: Final[str] = "_precomputed_forces"
 # chemical properties
 energy: Final[str] = "energy"
 forces: Final[str] = "forces"
+energy_gradient_forces: Final[str] = "energy_gradient_forces"
 energy_hessian: Final[str] = "energy_hessian"
 energy_hessian_sampled: Final[str] = "energy_hessian_sampled"
 energy_hessian_sample_indices: Final[str] = "energy_hessian_sample_indices"
@@ -116,6 +117,7 @@ _DEFAULT_NODE_FIELDS: Set[str] = {
     atomic_energy,
     atomic_energy_sd,
     forces,
+    energy_gradient_forces,
     force_sd_per_atom,
     maha_dist_per_atom,
     image_idx,

@@ -28,6 +28,7 @@ class ModelOutput(nn.Module):
         sample_fn: Optional[Callable] = None,
         is_penalty: bool = False,
         per_atom_loss: bool = False,
+        only_train: bool = False,
         # per_species_loss: bool=False,
         # per_species_metrics: bool=False,
     ) -> None:
@@ -48,6 +49,7 @@ class ModelOutput(nn.Module):
         self.target_property = target_property or name
         self.is_penalty = is_penalty
         self.per_atom_loss = per_atom_loss
+        self.only_train = bool(only_train)
         self.loss_fn = loss_fn
         self.loss_weight = loss_weight
         self.sampler = OutputSampler(
@@ -78,6 +80,10 @@ class ModelOutput(nn.Module):
             target = dict(target)
         if not apply_sampling:
             return pred, target
+        if (self.prediction_property == properties.energy_gradient_forces
+                and self.target_property == properties.forces and target is not None
+                and self.prediction_property in target):
+            target[self.target_property] = target[self.prediction_property]
         return self.sampler.resolve_inputs(
             pred,
             target,
@@ -133,6 +139,11 @@ class ModelOutput(nn.Module):
         return self.loss_weight == 0 or (not self.is_penalty and missing)
 
     def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True):
+        if getattr(self, "only_train", False) and not self.training:
+            # Training-only derivatives are absent from evaluation predictions.
+            sample = next((value for value in pred.values() if torch.is_tensor(value)), None)
+            zero = torch.zeros((), device=sample.device if sample is not None else None)
+            return (zero, zero.long()) if return_num_obs else zero
         if self._skip_loss(target):
             # Keep a zero path to the model on a rank with no local labels.
             value = self._flatten_value(pred[self.prediction_property])
@@ -302,6 +313,7 @@ class DistillOutput(ModelOutput):
             sample_index_key=sample_index_key,
             sample_fn=sample_fn,
             is_penalty=False,
+            only_train=only_train,
         )
         self.teacher_model_path = str(teacher_model_path) if teacher_model_path is not None else None
         self.student_property = student_property or name
@@ -312,12 +324,18 @@ class DistillOutput(ModelOutput):
             if isinstance(teacher_cfg, dict)
             else teacher_cfg
         )
-        self.only_train = bool(only_train)
         self.cache_key = cache_key or self.teacher_model_path or self.name
         self.teacher_projection_probe_key = teacher_projection_probe_key
         self.online_teacher_columns = dict(online_teacher_columns or {})
         self._teacher_state: Dict[str, Any] = {}
         self._student_rescale_layers = []
+
+    def __getstate__(self):
+        # Lightning serializes outputs for fine-tuning. The online teacher
+        # belongs to the process-local cache and can be reconstructed lazily.
+        state = super().__getstate__()
+        state["_teacher_state"] = {}
+        return state
 
     def bind_rescale_layers(self, layers) -> None:
         self._student_rescale_layers = list(layers)
@@ -489,4 +507,4 @@ class DistillOutput(ModelOutput):
         return None if self.teacher_model_path else self.teacher_property
 
     def _skip_loss(self, target):
-        return self.loss_weight == 0 or (self.only_train and not self.training)
+        return self.loss_weight == 0

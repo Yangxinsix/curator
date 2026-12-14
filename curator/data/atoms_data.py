@@ -25,6 +25,7 @@ _TARGET_KEY_ALIASES: Dict[str, str] = {
 
 _ATOMWISE_TARGETS = {
     properties.forces,
+    properties.energy_gradient_forces,
     properties.atomic_charge,
     properties.atomic_energy,
     properties.teacher_node_features,

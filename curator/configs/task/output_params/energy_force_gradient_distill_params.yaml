@@ -1,0 +1,15 @@
+# @package _global_
+model:
+  input_modules:
+    pairwise_distance:
+      compute_distance_from_R: true
+      compute_forces: true
+  output_modules:
+    force_output:
+      _target_: curator.layer.DirectForceOutput
+      hidden_channels: null
+    energy_gradient_output:
+      _target_: curator.layer.EnergyGradientOutput
+task:
+  loss_weights:
+    energy_gradient_distill: 1.0

@@ -2,7 +2,7 @@ import torch
 from collections.abc import Mapping
 
 from curator.data.collate_atoms_data import move_atoms_batch as move_batch
-from .reduction import loss_fn
+from .reduction import loss_fn, normalized_labels
 import logging
 
 logger = logging.getLogger(__name__)
@@ -22,12 +22,8 @@ def run_step(model, batch, outputs, rescale_layers, device, optimizer=None, stag
     pred = model(batch)
     pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
 
+    unscaled_batch = normalized_labels(batch, outputs, rescale_layers)
     if stage == 'train':
-        # Unscale batch for loss calculation
-        unscaled_batch = batch
-        for layer in rescale_layers:
-            unscaled_batch = layer.unscale(unscaled_batch, force_process=True)
-
         # Compute loss
         loss_dict, counts = loss_fn(outputs, pred, unscaled_batch, stage)
 
@@ -47,10 +43,8 @@ def run_step(model, batch, outputs, rescale_layers, device, optimizer=None, stag
             optimizer.step()
     else:
         # Unscale batch and predictions for loss calculation
-        unscaled_batch = batch
         unscaled_pred = pred
         for layer in rescale_layers:
-            unscaled_batch = layer.unscale(unscaled_batch, force_process=True)
             unscaled_pred = layer.unscale(unscaled_pred, force_process=True)
 
         # Compute loss

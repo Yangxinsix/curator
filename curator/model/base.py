@@ -175,6 +175,8 @@ class Representation(nn.Module):
 class NeuralNetworkPotential(nn.Module):
     """Base class for neural network potentials."""
 
+    _training_only_outputs: List[str]
+
     def __init__(
         self,
         representation: nn.Module,
@@ -285,6 +287,8 @@ class NeuralNetworkPotential(nn.Module):
 
     def __setstate__(self, state):
         super().__setstate__(state)
+        if "_training_only_outputs" not in state:
+            self._training_only_outputs = []
         # Only migrate old pickles. During deepcopy of an output module the
         # parent can be restored before its children via a bound callback.
         if "energy_derivative_scaling_version" not in state:
@@ -310,6 +314,10 @@ class NeuralNetworkPotential(nn.Module):
         from curator.layer import EnergyHessianOutput, ForceOutput, GlobalRescaleShift, GradientOutput
 
         self.configure_force_outputs()
+        self._training_only_outputs = [
+            key for module in self.output_modules if getattr(module, "only_train", False)
+            for key in getattr(module, "model_outputs", [])
+        ]
         producers = {}
         force_derivatives = {}
         direct_index = None
@@ -379,6 +387,13 @@ class NeuralNetworkPotential(nn.Module):
     def extract_outputs(self, data: properties.Type) -> properties.Type:
         if "all" in self.model_outputs:
             return data
+        if not self.training and self._training_only_outputs:
+            # Never expose placeholder derivatives or a copy of a batch label as a prediction.
+            result = torch.jit.annotate(properties.Type, {})
+            for key in self.model_outputs:
+                if key not in self._training_only_outputs:
+                    result[key] = data[key]
+            return result
         return {key: data[key] for key in self.model_outputs}
 
     def register_callbacks(self, target_module: Union[nn.Module, List[nn.Module], None] = None) -> None:

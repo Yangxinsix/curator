@@ -161,6 +161,17 @@ def combine_losses(parts, subset, *, sync=False):
     return loss_dict, counts_dict
 
 
+def normalized_labels(batch, outputs, rescale_layers):
+    """Use the same physical forces for direct and energy-derived supervision."""
+    if p.forces in batch and any(out.prediction_property == p.energy_gradient_forces for out in outputs):
+        # These heads can have different scales. Share storage before undoing
+        # either calibration, keeping the original labels for physical metrics.
+        batch = {**batch, p.energy_gradient_forces: batch[p.forces]}
+    for layer in rescale_layers:
+        batch = layer.unscale(batch, force_process=True)
+    return batch
+
+
 def loss_fn(outputs, pred, batch, subset, *, scale_factor=None, sync=True):
     """Shared loss path for Lightning and the compatibility training loop."""
     means, counts = {}, {}

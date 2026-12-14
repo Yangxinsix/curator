@@ -58,7 +58,7 @@ from ._symmetric_contraction import Contraction, SymmetricContraction
 
 # Derivative outputs and calibration
 from ._energy_hessian import EnergyHessianOutput
-from ._grad_output import GradientOutput
+from ._grad_output import EnergyGradientOutput, GradientOutput
 from ._force_output import DirectForceOutput, ForceOutput, IrrepsForceHead, ScalarVectorForceHead
 from ._rescale import GlobalRescaleShift, MultiDomainRescaleShift, PerSpeciesRescaleShift, PerSpeciesScale
 
@@ -123,7 +123,7 @@ __all__ = [
     "RealAgnosticInteractionBlock", "RealAgnosticResidualInteractionBlock",
     "ChargeEquilibration", "EwaldSummation", "PairRepulsionEnergy", "ZBLBasis",
     "Contraction", "SymmetricContraction",
-    "EnergyHessianOutput", "GradientOutput", "GlobalRescaleShift", "MultiDomainRescaleShift",
+    "EnergyGradientOutput", "EnergyHessianOutput", "GradientOutput", "GlobalRescaleShift", "MultiDomainRescaleShift",
     "PerSpeciesRescaleShift", "PerSpeciesScale",
     "BaseKMEAggregator", "DistanceMetrics", "FeatureAggregator", "FeatureCalculator",
     "FeatureExtractor", "FeatureKernel", "FeatureSpec", "FeatureStatistics", "H5Feature",
