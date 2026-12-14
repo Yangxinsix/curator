@@ -263,3 +263,20 @@ def test_native_small_feature_force_loss_double_backward(monkeypatch, device, em
     for a, b in zip(expected, actual, strict=True):
         # Fresh Curator models initialize constant coupling buffers in FP32.
         torch.testing.assert_close(a, b, atol=3e-6, rtol=1e-6)
+
+
+def test_nano_materialization_after_loading_inference_tensors():
+    with torch.inference_mode():
+        rep = _model().representation
+        payload = rep._materialize_native(step=0.5)
+    assert torch.isfinite(payload["radial_table"]).all()
+    assert not payload["radial_table"].is_inference()
+    assert rep.atomic_bias.is_inference()
+
+
+@pytest.mark.parametrize("field", ["bispectrum_probe_112", "bispectrum_probe_222", "bispectrum_index_222"])
+def test_nano_rejects_corrupt_probe_indices(field):
+    rep = _model().representation
+    getattr(rep, field).view(-1)[0] = 7
+    with pytest.raises(ValueError, match="bispectrum probe indices"):
+        rep._materialize_native(step=0.5)
