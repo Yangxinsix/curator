@@ -1,5 +1,6 @@
 "keys to access properties of structures"
 
+from collections.abc import Mapping
 from typing import Final, Dict, Set, List, Optional, Union, Literal
 import torch
 from dataclasses import dataclass
@@ -293,7 +294,7 @@ def resolve_heads(heads: List[Union[str, HeadConfig, Dict]]) -> List[HeadConfig]
             if h not in HEAD_PRESETS:
                 raise KeyError(f"Unknown head preset '{h}'. Available: {list(HEAD_PRESETS.keys())}")
             resolved.append(HeadConfig(**HEAD_PRESETS[h].__dict__.copy()))
-        elif isinstance(h, dict):
+        elif isinstance(h, Mapping):
             key = h.get("key")
             if key in HEAD_PRESETS:
                 base = HEAD_PRESETS[key].__dict__.copy()
@@ -304,6 +305,21 @@ def resolve_heads(heads: List[Union[str, HeadConfig, Dict]]) -> List[HeadConfig]
         else:
             raise TypeError(f"Unsupported head spec type: {type(h)}")
     return resolved
+
+
+def resolve_rescale_heads(heads, rescale_shift_heads) -> List[HeadConfig]:
+    """Select calibration heads once for both initialization and logging."""
+    if isinstance(heads, str):
+        heads = [heads]
+    configured = {head.key: head for head in resolve_heads(heads or [])}
+    selected = {}
+    for spec in [energy, *(rescale_shift_heads or [])]:
+        if isinstance(spec, str) and spec in configured:
+            head = configured[spec]
+        else:
+            head = resolve_heads([spec])[0]
+        selected[head.key] = head
+    return list(selected.values())
 
 
 class HeadConfigFactory:

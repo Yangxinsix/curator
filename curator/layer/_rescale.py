@@ -20,14 +20,9 @@ def _mask_rows(value: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 
 
 def _effective_rescale_heads(dm) -> List[HeadConfig]:
-    specs: List[Any] = [properties.energy]
-    specs.extend(getattr(dm, "rescale_shift_heads", None) or [])
-
-    by_key: Dict[str, HeadConfig] = {}
-    for spec in specs:
-        head = resolve_heads([spec])[0]
-        by_key[head.key] = head
-    return list(by_key.values())
+    return properties.resolve_rescale_heads(
+        getattr(dm, "heads", None), getattr(dm, "rescale_shift_heads", None)
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -2,6 +2,19 @@ import torch
 from curator.data import properties, BatchNeighborList
 from typing import Optional
 
+
+def _image_displacements(data: properties.Type, delta: torch.Tensor) -> torch.Tensor:
+    # Older external graphs only carry the shifted edge vector. Recover its
+    # translation once at the reference geometry, before any strain is applied.
+    # Reusing the graph at new coordinates must still change the distances.
+    if properties.cell_displacements not in data:
+        if properties.edge_diff in data:
+            data[properties.cell_displacements] = data[properties.edge_diff].detach() - delta.detach()
+        else:
+            data[properties.cell_displacements] = torch.zeros_like(delta)
+    return data[properties.cell_displacements]
+
+
 def get_pair_distance(data: properties.Type, force_process: bool=False) -> properties.Type:
     if properties.edge_dist not in data or force_process:
         pos = data[properties.positions]
@@ -22,9 +35,8 @@ def get_pair_distance(data: properties.Type, force_process: bool=False) -> prope
                 shifts = torch.bmm(offsets[:, None, :], cells[frames]).squeeze(1)
             edge_diff = (pos[edge[:, 1]].double() - pos[edge[:, 0]].double() + shifts).to(pos.dtype)
         else:
-            edge_diff = pos[edge[:, 1]] - pos[edge[:, 0]]
-            if properties.cell_displacements in data:
-                edge_diff = edge_diff + data[properties.cell_displacements]
+            delta = pos[edge[:, 1]] - pos[edge[:, 0]]
+            edge_diff = delta + _image_displacements(data, delta)
         if "edge_mask" in data:
             # Padded self-loops have zero physical image. Retain the finite
             # placeholder direction supplied by micro_pad before taking norms.

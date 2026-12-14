@@ -57,6 +57,13 @@ transform negates geometric vectors and edge forces, copies other
 registered edge fields, and accepts extra names in `antisymmetric_fields`.
 It updates `_n_pairs` and rebuilds `_edge_ptr` when present.
 
+For a graph with only edge vectors, pass the matching reference positions
+to `PairwiseDistance(compute_distance_from_R=True)` on its first call.
+It recovers Cartesian image translations once, preserving periodic
+self-images and position gradients when coordinates change. Supply
+integer shifts for variable-cell trajectories so the translations track
+the current cell.
+
 When constructing a new Torch graph, pass `symmetrize_edges=True` to
 `NativeNeighborList`, `TorchNeighborList` or `BatchNeighborList` to use
 the union of both directions after nearest-neighbor selection. **Final

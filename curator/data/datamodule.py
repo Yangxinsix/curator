@@ -660,35 +660,19 @@ class AtomsDataModule(pl.LightningDataModule):
         return self._format_table(heads=heads)
 
     def _heads_summary(self) -> str:
-        heads = list(self.heads) if self.heads is not None else ["energy"]
-        if isinstance(heads, str):
-            heads = [heads]
+        heads = [self.heads] if isinstance(self.heads, str) else self.heads
+        configured = resolve_heads(heads or [])
+        rescale_heads = properties.resolve_rescale_heads(configured, self.rescale_shift_heads)
+        rescale_config = {h.key: h for h in rescale_heads}
+        display = {h.key: h for h in configured + rescale_heads}
 
-        rescale_heads = [properties.energy]
-        for h in self.rescale_shift_heads or []:
-            if h not in rescale_heads:
-                rescale_heads.append(h)
-
-        display_heads = list(heads)
-        for h in rescale_heads:
-            if h not in display_heads:
-                display_heads.append(h)
-
-        ctx = None
         try:
-            resolved = resolve_heads(rescale_heads)
-            ctx = self.build_context(resolved)
+            ctx = self.build_context(rescale_heads)
         except Exception:
             ctx = None
 
-        rescale_config = {}
-        try:
-            rescale_config = {h.key: h for h in resolve_heads(rescale_heads)}
-        except Exception:
-            rescale_config = {}
-
         head_parts = []
-        for h in resolve_heads(display_heads):
+        for h in display.values():
             rescale_head = rescale_config.get(h.key)
             if rescale_head is None:
                 head_parts.append(str(h.key))
