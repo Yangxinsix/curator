@@ -307,7 +307,7 @@ class NeuralNetworkPotential(nn.Module):
 
     def bind_energy_derivatives(self) -> None:
         """Associate each derivative with the head it actually differentiates."""
-        from curator.layer import DirectForceOutput, EnergyHessianOutput, GlobalRescaleShift, GradientOutput
+        from curator.layer import EnergyHessianOutput, ForceOutput, GlobalRescaleShift, GradientOutput
 
         self.configure_force_outputs()
         producers = {}
@@ -315,9 +315,6 @@ class NeuralNetworkPotential(nn.Module):
         direct_index = None
         needs_positions = False
         for index, output in enumerate(self.output_modules):
-            if isinstance(output, DirectForceOutput):
-                direct_index = index
-                continue
             if isinstance(output, GradientOutput):
                 output.requires_higher_order = False
                 keys = set(output.model_outputs) & {
@@ -327,6 +324,9 @@ class NeuralNetworkPotential(nn.Module):
                     keys.discard(properties.forces)
                 if properties.stress in keys:
                     keys.add(properties.virial)
+            elif isinstance(output, ForceOutput) and output.produces_forces:
+                direct_index = index
+                continue
             elif getattr(output, "is_energy_gradient_auxiliary", False):
                 needs_positions = True
                 keys = {output.output_key}
