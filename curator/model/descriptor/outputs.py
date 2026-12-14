@@ -5,7 +5,7 @@ from curator.data import properties as p
 
 
 def descriptor_edges(data: p.Type) -> torch.Tensor:
-    # Both evaluators treat exact zero as inactive and mask it before the
+    # The evaluators treat exact zero as inactive and mask it before the
     # radial division. The original edge tensor stays available to GradientOutput.
     diff = data[p.edge_diff]
     if "edge_mask" in data:
@@ -13,7 +13,10 @@ def descriptor_edges(data: p.Type) -> torch.Tensor:
     return diff
 
 
-def descriptor_outputs(data: p.Type, atomic: torch.Tensor, features: torch.Tensor) -> p.Type:
+def descriptor_outputs(
+    data: p.Type, atomic: torch.Tensor, features: torch.Tensor,
+    embedding: torch.Tensor | None = None,
+) -> p.Type:
     """Sum local centers only. Ghost and dummy atoms must not add an energy bias."""
     count = atomic.shape[0]
     images = data.get(p.image_idx)
@@ -28,10 +31,12 @@ def descriptor_outputs(data: p.Type, atomic: torch.Tensor, features: torch.Tenso
         mask = data["node_mask"][:count]
         atomic = torch.where(mask, atomic, 0.)
         features = torch.where(mask[:, None], features, 0.)
+        if embedding is not None:
+            embedding = torch.where(mask[:, None], embedding, 0.)
 
     data[p.image_idx] = images
     data[p.atomic_energy] = atomic
     data[p.energy] = atomic.new_zeros((graphs,)).index_add_(0, images, atomic)
     data[p.node_feat] = features
-    data[p.node_embedding] = features
+    data[p.node_embedding] = features if embedding is None else embedding
     return data
