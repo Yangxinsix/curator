@@ -101,7 +101,7 @@ class GeneralActiveLearning:
         self.num_layers = num_layers
         self.invariants_only = invariants_only
         self.batch_size = batch_size
-        self.device = device or next(models[0].parameters()).device
+        self.device = device or getattr(next(models[0].parameters(), None), "device", "cpu")
         if dataset_cutoff is None:
             representation = getattr(models[0], "representation", None)
             dataset_cutoff = getattr(representation, "cutoff", None)

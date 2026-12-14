@@ -46,6 +46,12 @@ output multiplier also affects the bias derivative. The Q5 preset does not
 use labels, a separate training trajectory, variance normalization or the
 legacy H5 feature cache.
 
+Adapters can expose a scalar tensor head through `target_layer` if they can
+run in FP64 evaluation mode with gradient tracking off for the backbone.
+Q5 uses the last scalar head for a list of layerwise readouts. Edge readouts,
+force-only models and ASE calculators without an accessible atomic tensor
+head cannot provide the required per-atom parameter gradients.
+
 ### Reuse a map from Python
 
 ```python
@@ -95,21 +101,23 @@ shortfall instead of silently returning a smaller batch.
 
 ## Core classes
 
-### FeatureExtractor (`curator/layer/_feature.py`)
+### [FeatureExtractor](../layer/feature/extractor.py)
 - Purpose: attach hooks to a target layer and collect per-layer features/gradients.
 - Input/Output: consumes a batch dict and writes `properties.feature` and
   `properties.gradient` into it.
 - Notes: can be attached to a model via `register_repr_callback`.
 
-### FeatureProjector / RandomProjections (`curator/layer/_feature.py`)
-- Purpose: define a projection for feature/gradient pairs.
-- RandomProjections creates Gaussian projection buffers per linear-like layer.
+### [KME aggregators](../layer/feature/kme.py)
+The standard selection path combines atom features into structure features.
+Use [Gaussian projections](../layer/feature/gaussian.py) for joint readout
+gradients and [Nyström maps](../layer/feature/nystrom.py) for frozen atomic
+landmarks. [Q5](../layer/feature/q5.py) calibrates its map on the ordered pool.
 
-### FeatureKernel (`curator/layer/_feature.py`)
+### [FeatureKernel](../layer/feature/kernel.py)
 - Purpose: compute a single kernel feature from `(image_idx, feats, grads)`.
 - Supports global and local variants (e.g. `full-gradient` vs `local_full-gradient`).
 
-### FeatureCalculator (`curator/layer/_feature.py`)
+### [FeatureCalculator](../layer/feature/calculator.py)
 - Purpose: orchestrate extraction and kernel computation.
 - Two modes:
   - Attached to a model via `output_modules`: forward uses already-captured hooks.
@@ -118,12 +126,12 @@ shortfall instead of silently returning a smaller batch.
 - Can emit `properties.maha_dist` when distance buffers are registered.
 - `distance_kernel` chooses which kernel to use for distance (default: first kernel).
 
-### H5Feature (`curator/layer/_feature.py`)
+### [H5Feature](../layer/feature/store.py)
 - Purpose: append-only HDF5 cache for features, counts, and `image_idx`.
 - Shape: per kernel datasets stored as `(num_models, n, n_features)`.
 - Used for checkpoint/resume and large datasets.
 
-### FeatureStatistics (`curator/layer/_feature.py`)
+### [FeatureStatistics](../layer/feature/statistics.py)
 - Purpose: compute features for a dataset using one or more FeatureCalculators.
 - Supports:
   - Multiple kernels per forward.
@@ -133,7 +141,7 @@ shortfall instead of silently returning a smaller batch.
 - Uses `FeatureCalculator.compute(...)` directly, so it still returns features even if
   a calculator has `output_features=False` for inference.
 
-### DistanceMetrics (`curator/layer/_feature.py`)
+### [DistanceMetrics](../layer/feature/distance.py)
 - Purpose: compute distance statistics from feature tensors (mean/std/precision).
 - Fit/score works on feature arrays only; this class has no kernel awareness.
 - Provides Mahalanobis plus Euclidean/Cosine helpers for quick scoring.
@@ -168,8 +176,9 @@ graph TD
   Datasets["Datasets<br/>raw inputs"]
   FE["FeatureExtractor<br/>hook feats/grads"]
   FK["FeatureKernel<br/>kernel compute"]
-  FP["FeatureProjector<br/>projection basis"]
-  RP["RandomProjections<br/>rand basis"]
+  KME["KME aggregator"]
+  Q5["Atomic readout gradients<br/>Q5 Nyström map"]
+  QSEL["select_kme<br/>ordered anchors"]
   FC["FeatureCalculator<br/>orchestrate compute"]
   FS["FeatureStatistics<br/>dataset features"]
   H5["H5Feature optional<br/>checkpoint cache"]
@@ -182,8 +191,8 @@ graph TD
 
   Datasets --> FS
   FE --> FC
-  RP --> FP
-  FP --> FK
+  KME --> FK
+  Datasets --> Q5 --> QSEL
   FK --> FC
   FC --> FS
   FS --> H5
@@ -206,9 +215,14 @@ graph TD
 5. `H5Feature` stores features and `image_idx` if checkpointing is enabled.
 
 ### Active learning flow
-1. `GeneralActiveLearning.select(...)` builds FeatureStatistics for pool/train.
-2. Features become a KernelMatrix (FeatureKernelMatrix or DiagonalKernelMatrix).
-3. A selection method in `select.py` picks indices.
+1. `GeneralActiveLearning.select(...)` prepares the ordered pool and applies filters.
+2. For `fg-q5-nystrom`, [q5_pool.py](q5_pool.py) extracts the atomic gradients,
+   fits Q5 and sends the result to [select_kme](kme.py). Earlier selections
+   are supplied as anchors in the same pool.
+3. Other presets use FeatureStatistics for the pool and optional train set.
+   The resulting KernelMatrix is passed to a selector in [select.py](select.py).
+4. The returned IDs refer to the original frames. HDF5 subsets index the
+   filtered feature store.
 
 ### Distance flow (Mahalanobis)
 1. `FeatureStatistics` computes features on the training set.

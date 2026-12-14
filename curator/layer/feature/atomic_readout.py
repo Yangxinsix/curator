@@ -44,10 +44,16 @@ def _scalar_head(
         layer = find_layer_by_name_recursive(representation, target_layer)
     if not isinstance(layer, nn.Module):
         raise ValueError(f"Cannot find a hookable readout layer named {target_layer!r}.")
+    if target_layer == "edge_readout" or layer is getattr(representation, "edge_readout", None):
+        # Some edge models expose the same layer under the readout alias.
+        # A graph may have exactly as many edges as atoms.
+        raise ValueError("Atomic readout gradients require an atomwise head. Edge readouts are unsupported.")
     if getattr(layer, "separate_heads", False):
         raise ValueError("Separate readout heads require an explicit scalar tensor head.")
     # Match FeatureExtractor's last-readout convention for layerwise heads.
     layer = FeatureExtractor._default_target(layer)
+    if isinstance(layer, nn.ModuleList) and len(layer):
+        layer = layer[-1]
     return getattr(layer, "readout_mlp", layer)
 
 
@@ -75,7 +81,11 @@ def atomic_readout_factors(
         raise ValueError("Call model.eval() before extracting atomic readout gradients.")
     if any(p.is_floating_point() and p.dtype != torch.float64 for p in model.parameters()):
         raise ValueError("Atomic readout gradients require an FP64 model.")
-    representation = getattr(model, "representation", model)
+    representation = getattr(model, "representation", None)
+    # External adapters may expose cutoff metadata as ``representation`` and
+    # bind the actual readout to the adapter itself.
+    if not isinstance(representation, nn.Module):
+        representation = model
     # Input modules may enable gradients in place on positions or edge vectors.
     graph = data.copy()
     for key, value in graph.items():
@@ -90,8 +100,9 @@ def atomic_readout_factors(
         inputs.append(args[0].detach().clone())
 
     with torch.no_grad(), head.register_forward_pre_hook(capture):
-        for module in getattr(model, "input_modules", ()):
-            graph = module(graph)
+        if representation is not model:
+            for module in getattr(model, "input_modules", ()):
+                graph = module(graph)
         representation(graph)
     if len(inputs) != 1:
         raise ValueError("The selected scalar readout head must execute exactly once per batch.")

@@ -318,3 +318,40 @@ def test_atomic_factors_support_scalar_e3nn_readout():
     x = torch.tensor([[0.1, 0.4, 1.2], [0.9, 0.4, -1.7]], dtype=torch.float64)
     pairs = atomic_readout_factors(model, {properties.node_feat: x})
     _check_jacobian(pairs, head, x)
+
+
+def test_atomic_readout_uses_adapter_aliases_and_rejects_edge_rows():
+    from curator.model.adapter.utils import build_representation
+    from curator.model.utils import bind_target_layer_aliases
+
+    class Adapter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.representation = build_representation(cutoff=4.0)
+            layers = nn.ModuleList([nn.Linear(2, 1), nn.Linear(2, 1)])
+            bind_target_layer_aliases(self, "readouts", layers)
+
+        def forward(self, data):
+            return sum(layer(data[properties.node_feat]) for layer in self.readouts)
+
+    model = Adapter().double().eval()
+    x = torch.tensor([[1.0, 2.0], [0.5, -1.5]], dtype=torch.float64)
+    graph = {properties.node_feat: x, properties.n_atoms: torch.tensor([2])}
+    pairs = atomic_readout_factors(model, graph)
+    _check_jacobian(pairs, model.readouts[-1], x)
+    bind_target_layer_aliases(model, "edge_readout", model.readouts[-1])
+    with pytest.raises(ValueError, match="atomwise head"):
+        atomic_readout_factors(model, graph)
+
+
+def test_q5_requires_an_accessible_head_for_calculator_adapters():
+    from curator.model.adapter import ASECalculatorAdapter
+    from curator.select import GeneralActiveLearning
+
+    model = ASECalculatorAdapter(calculator=None, cutoff=4.0).eval()
+    selector = GeneralActiveLearning(
+        [model], selection="fps", feature_specs=[{"preset": "fg-q5-nystrom"}],
+    )
+    assert str(selector.device) == "cpu"
+    with pytest.raises(ValueError, match="hookable readout"):
+        atomic_readout_factors(model, {})

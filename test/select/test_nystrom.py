@@ -401,3 +401,23 @@ def test_existing_lcmd_accepts_nystrom_vectors_and_matches_exact_kme(n_train):
     for i in range(len(exact_gram)):
         torch.testing.assert_close(mapped.get_sq_dists(i), exact.get_sq_dists(i), atol=2e-12, rtol=2e-12)
     torch.testing.assert_close(lcmd_greedy(mapped, batch_size=3, n_train=n_train), lcmd_greedy(exact, batch_size=3, n_train=n_train))
+
+
+def test_readout_layout_preserves_frozen_pre_q5_native_map(tmp_path):
+    from curator.layer.wrappers.scalar import build_scalar_linear
+
+    layer = build_scalar_linear(3, 2, bias=False).double()
+    pairs = _pairs(4)[:1]
+    layout = readout_parameter_layout(layer)
+    saved = {k: v for k, v in layout.items() if k != "has_activation"}
+    mapper = NystromMap.fit(pairs, sigma=1.0, metadata={"raw_feature": "full-gradient", "readout_layouts": [saved]})
+    state_path = tmp_path / "fg.pt"
+    mapper.save(state_path)
+    extracted = ExtractedFeatures(
+        image_idx=torch.arange(4),
+        feats=[torch.cat([pairs[0][0], torch.ones(4, 1, dtype=torch.float64)], dim=1)],
+        grads=[pairs[0][1]],
+        readout_layouts=[layout],
+    )
+    kernel = FeatureKernel({"preset": "fg-nystrom", "nystrom_state": str(state_path), "sigma": 1.0, "num_features": 4})
+    torch.testing.assert_close(kernel.compute(extracted), mapper.transform(pairs))

@@ -48,8 +48,10 @@ mapping requests it.
                 kind="curator_scalar_linear",
                 weight_scale=module.weight_multiplier / module.weight_divisor,
                 output_scale=module.output_multiplier,
-                has_activation=module.activation is not None,
             )
+            # Existing frozen Nyström maps compare the entire layout dictionary.
+            if module.activation is not None:
+                layout["has_activation"] = True
         layout.pop("reason")
         return layout
     try:
