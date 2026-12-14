@@ -18,8 +18,11 @@ struct CDescField {
 
 using Fields = std::unordered_map<uint32_t, CDescField>;
 
+enum ModelKind : uint32_t { NEP = 1, ACE = 2, CACE = 3, MTP = 4, DPA4C = 5 };
+
 struct CDescFile {
-  uint32_t model_kind = 0;
+  ModelKind model_kind{};
+  std::vector<int64_t> readout_dims;
   std::vector<std::string> species;
   Fields fields;
   std::string parameter_sha256;

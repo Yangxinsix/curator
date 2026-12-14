@@ -25,7 +25,6 @@ const CDescField &required_field(const Fields &fields, uint32_t id)
 
 namespace {
 
-constexpr uint32_t NEP = 1, MTP = 4;
 constexpr uint8_t Float32 = 1, Int32 = 2, UInt8 = 3;
 constexpr uint64_t MaxIndex = std::numeric_limits<int32_t>::max();
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559, "CDESC requires float32");
@@ -105,7 +104,7 @@ void read_field(Reader &input, Fields &fields)
   const auto rank = input.get<uint8_t>();
   const auto reserved = input.get<uint16_t>();
   const auto bytes = input.get<uint64_t>();
-  if (reserved || input.get<uint64_t>() || fields.count(id) || rank > 3 ||
+  if (reserved || input.get<uint64_t>() || fields.count(id) || rank > 4 ||
       (dtype != Float32 && dtype != Int32 && dtype != UInt8))
     throw std::runtime_error("invalid or duplicate CDESC field " + std::to_string(id));
 
@@ -229,6 +228,215 @@ void validate_mtp(const Fields &fields, uint64_t ntypes)
   }
 }
 
+// Shared radial convention for ACE and CACE. The CUDA kernels use polynomial
+// derivatives at the cutoff unless the cosine switch is selected.
+void validate_radial(const Fields &fields, uint32_t prefactor)
+{
+  const auto scale = scalar_field<float>(fields, prefactor, Float32);
+  const auto power = scalar_field<float>(fields, prefactor + 1, Float32);
+  const bool cosine = flag(fields, prefactor + 2);
+  if (scale <= 0 || (!cosine && power < 2))
+    throw std::runtime_error("unsupported CDESC radial cutoff metadata");
+}
+
+uint64_t rows(const Fields &fields, uint32_t id, uint64_t width)
+{
+  const auto &field = required_field(fields, id);
+  if (field.dtype != Int32 || field.shape.size() != 2 || field.shape[1] != width)
+    throw std::runtime_error("invalid CDESC index matrix " + std::to_string(id));
+  return field.shape[0];
+}
+
+std::array<int32_t, 5> offsets(const Fields &fields, uint32_t id, uint64_t end)
+{
+  const auto &field = tensor(fields, id, Int32, {5});
+  std::array<int32_t, 5> values;
+  for (size_t i = 0; i < values.size(); ++i) values[i] = index_at(field, i);
+  if (values[0] || values.back() != static_cast<int32_t>(end) ||
+      !std::is_sorted(values.begin(), values.end()))
+    throw std::runtime_error("invalid CDESC ACE offsets");
+  return values;
+}
+
+void validate_ace(const Fields &fields, uint64_t ntypes)
+{
+  const auto lmax = scalar_field<int32_t>(fields, 4, Int32);
+  const auto nmax = scalar_field<int32_t>(fields, 210, Int32);
+  const auto correlation = scalar_field<int32_t>(fields, 211, Int32);
+  if (lmax < 0 || lmax > 4 || nmax < 1 || nmax > 32 || correlation < 1 || correlation > 4)
+    throw std::runtime_error("unsupported CDESC ACE radial or angular metadata");
+  validate_radial(fields, 212);
+  tensor(fields, 200, Float32, {static_cast<uint64_t>(nmax)});
+  const auto &linear = required_field(fields, 201);
+  if (linear.dtype != Float32 || linear.shape.size() != 2 || linear.shape[0] != ntypes ||
+      !linear.shape[1])
+    throw std::runtime_error("invalid CDESC ACE readout shape");
+  tensor(fields, 202, Float32, {ntypes});
+  const auto combinations = offsets(fields, 204, rows(fields, 203, 4));
+  const auto entries = rows(fields, 205, 5);
+  tensor(fields, 206, Float32, {entries});
+  const auto couplings = offsets(fields, 207, entries);
+  const auto &paths = tensor(fields, 208, Int32, {4});
+  const auto features = offsets(fields, 209, linear.shape[1]);
+  const auto &selected = required_field(fields, 203);
+  const auto &indices = required_field(fields, 205);
+  const int channels = static_cast<int>(ntypes) * nmax;
+  const int angular = (lmax + 1) * (lmax + 1);
+  for (int order = 1; order <= 4; ++order) {
+    const auto count = index_at(paths, order - 1);
+    const int64_t width = combinations[order] - combinations[order - 1];
+    const int terms = couplings[order] - couplings[order - 1];
+    if ((order <= correlation ? (count <= 0 || !width || !terms) : (count || width || terms)) ||
+        features[order] - features[order - 1] != width * count)
+      throw std::runtime_error("invalid CDESC ACE feature offsets or path counts");
+    for (int i = combinations[order - 1]; i < combinations[order]; ++i) {
+      for (int j = 0; j < order; ++j) {
+        const auto index = index_at(selected, 4 * i + j);
+        if (index < 0 || index >= channels)
+          throw std::runtime_error("invalid CDESC ACE channel index");
+      }
+    }
+    for (int i = couplings[order - 1]; i < couplings[order]; ++i) {
+      for (int j = 0; j < order; ++j) {
+        const auto index = index_at(indices, 5 * i + j);
+        if (index < 0 || index >= angular)
+          throw std::runtime_error("invalid CDESC ACE angular index");
+      }
+      const auto path = index_at(indices, 5 * i + 4);
+      if (path < 0 || path >= count)
+        throw std::runtime_error("invalid CDESC ACE path index");
+    }
+  }
+}
+
+std::vector<int64_t> readout(const Fields &fields, uint32_t dimensions, uint32_t weights,
+                             uint64_t descriptor_size)
+{
+  const auto &field = required_field(fields, dimensions);
+  if (field.dtype != Int32 || field.shape.size() != 1 || field.shape[0] < 2)
+    throw std::runtime_error("invalid CDESC readout dimensions");
+  std::vector<int64_t> dims;
+  uint64_t num_weights = 0, num_biases = 0;
+  for (size_t i = 0; i < field.shape[0]; ++i) {
+    const auto width = index_at(field, i);
+    if (width <= 0 || (!i && static_cast<uint64_t>(width) != descriptor_size))
+      throw std::runtime_error("invalid CDESC readout width");
+    if (i) {
+      num_weights += dims.back() * width;
+      num_biases += width;
+      if (num_weights > MaxIndex || num_biases > MaxIndex)
+        throw std::runtime_error("CDESC readout exceeds native index capacity");
+    }
+    dims.push_back(width);
+  }
+  if (dims.back() != 1) throw std::runtime_error("CDESC readout must return one scalar");
+  tensor(fields, weights, Float32, {num_weights});
+  tensor(fields, weights + 1, Float32, {num_biases});
+  return dims;
+}
+
+std::vector<int64_t> validate_cace(const Fields &fields, uint64_t ntypes)
+{
+  const auto lmax = scalar_field<int32_t>(fields, 4, Int32);
+  const auto raw = scalar_field<int32_t>(fields, 310, Int32);
+  const auto radial = scalar_field<int32_t>(fields, 311, Int32);
+  const auto angular = scalar_field<int32_t>(fields, 312, Int32);
+  if (raw < 1 || raw > 32 || radial < 1 || radial > 32 || lmax < 0 || lmax > 4 ||
+      angular < 1 || scalar_field<uint8_t>(fields, 316, UInt8) > 2)
+    throw std::runtime_error("unsupported CDESC CACE scalar metadata");
+  validate_radial(fields, 313);
+  tensor(fields, 300, Float32, {static_cast<uint64_t>(raw)});
+  const auto &embedding = required_field(fields, 301);
+  if (embedding.dtype != Float32 || embedding.shape.size() != 2 || embedding.shape[0] != ntypes ||
+      embedding.shape[1] < 1 || embedding.shape[1] > 4)
+    throw std::runtime_error("invalid CDESC CACE embedding");
+  const auto channels = embedding.shape[1] * embedding.shape[1];
+  tensor(fields, 302, Float32, {channels, static_cast<uint64_t>(lmax + 1),
+                               static_cast<uint64_t>(raw), static_cast<uint64_t>(radial)});
+  const auto monomials = rows(fields, 303, 3);
+  if (monomials < 1 || monomials > 35)
+    throw std::runtime_error("invalid CDESC CACE monomial count");
+  const auto &exponents = required_field(fields, 303);
+  const auto &degrees = tensor(fields, 304, Int32, {monomials});
+  for (size_t i = 0; i < monomials; ++i) {
+    int degree = 0;
+    for (int j = 0; j < 3; ++j) {
+      const auto exponent = index_at(exponents, 3 * i + j);
+      if (exponent < 0 || exponent > lmax)
+        throw std::runtime_error("invalid CDESC CACE Cartesian exponent");
+      degree += exponent;
+    }
+    if (degree > lmax || degree != index_at(degrees, i))
+      throw std::runtime_error("invalid CDESC CACE angular degree");
+  }
+  const auto terms = rows(fields, 305, 4);
+  const auto &indices = required_field(fields, 305);
+  tensor(fields, 306, Float32, {terms});
+  const auto &outputs = tensor(fields, 307, Int32, {terms});
+  const auto &orders = tensor(fields, 308, Int32, {terms});
+  for (size_t i = 0; i < terms; ++i) {
+    const auto order = index_at(orders, i), output = index_at(outputs, i);
+    if (order < 2 || order > 4 || output < 1 || output >= angular)
+      throw std::runtime_error("invalid CDESC CACE angular term");
+    for (int j = 0; j < order; ++j) {
+      const auto index = index_at(indices, 4 * i + j);
+      if (index < 0 || index >= static_cast<int32_t>(monomials))
+        throw std::runtime_error("invalid CDESC CACE term index");
+    }
+  }
+  tensor(fields, 309, Float32, {ntypes});
+  return readout(fields, 317, 318, channels * radial * angular);
+}
+
+std::vector<int64_t> validate_dpa4c(const Fields &fields, uint64_t ntypes)
+{
+  // The CUDA kernel specializes all moment and readout widths for Nano.
+  constexpr int32_t nano[] = {8, 4, 4, 4, 2};
+  const auto &profile = tensor(fields, 500, Int32, {5});
+  if (std::memcmp(nano, profile.data.data(), sizeof(nano)) ||
+      scalar_field<int32_t>(fields, 4, Int32) != 2 ||
+      scalar_field<int32_t>(fields, 501, Int32) != 0 ||
+      scalar_field<int32_t>(fields, 520, Int32) != 0)
+    throw std::runtime_error("unsupported CDESC DPA4C profile or activation");
+  const auto &table = required_field(fields, 503);
+  const double step = scalar_field<float>(fields, 502, Float32);
+  const double cutoff = scalar_field<float>(fields, 1, Float32);
+  if (table.dtype != Float32 || table.shape.size() != 3 || table.shape[0] < 2 ||
+      table.shape[1] != 8 || table.shape[2] != 3 || step <= 0 ||
+      std::abs((table.shape[0] - 1) * step - cutoff) > 1.e-5 * std::max(1., cutoff))
+    throw std::runtime_error("invalid CDESC DPA4C radial table");
+  for (uint32_t id : {504u, 505u}) tensor(fields, id, Float32, {ntypes, ntypes, 8});
+  tensor(fields, 506, Float32, {ntypes, 8});
+  for (uint32_t id : {507u, 508u, 509u}) tensor(fields, id, Float32, {4, 4});
+  tensor(fields, 510, Float32, {4, 2});
+
+  const auto &degrees = tensor(fields, 511, Int32, {24});
+  const auto &indices = tensor(fields, 512, Int32, {24, 3});
+  tensor(fields, 513, Float32, {24});
+  for (size_t i = 0; i < 24; ++i) {
+    const auto a = index_at(indices, 3 * i);
+    const auto b = index_at(indices, 3 * i + 1);
+    const auto c = index_at(indices, 3 * i + 2);
+    const auto degree = index_at(degrees, i);
+    const bool valid_112 = degree == 0 && a >= 0 && a <= c && c < 4 && b >= 0 && b < 2;
+    const bool valid_222 = degree == 1 && a >= 0 && a <= b && b <= c && c < 2;
+    if (!valid_112 && !valid_222)
+      throw std::runtime_error("invalid CDESC DPA4C bispectrum index");
+  }
+  tensor(fields, 514, Float32, {70});
+  const auto &inv_std = tensor(fields, 515, Float32, {70});
+  for (size_t i = 0; i < 70; ++i) {
+    float value;
+    std::memcpy(&value, inv_std.data.data() + i * sizeof(value), sizeof(value));
+    if (value <= 0) throw std::runtime_error("invalid CDESC DPA4C calibration");
+  }
+  tensor(fields, 519, Float32, {ntypes});
+  auto dims = readout(fields, 518, 516, 70);
+  if (dims != std::vector<int64_t>{70, 96, 96, 96, 1})
+    throw std::runtime_error("unsupported CDESC DPA4C readout");
+  return dims;
+}
+
 std::string parameter_digest(const Fields &fields, uint32_t first, uint32_t last)
 {
   const auto &expected = tensor(fields, 10, UInt8, {32});
@@ -279,13 +487,14 @@ CDescFile read_cdesc(const std::string &path)
       input.get<uint32_t>() != 0x01020304)
     throw std::runtime_error("invalid CDESC magic, version or endian marker");
   CDescFile result;
-  result.model_kind = input.get<uint32_t>();
+  result.model_kind = input.get<ModelKind>();
   const auto species = input.get<uint32_t>();
   const auto count = input.get<uint32_t>();
   if (input.get<uint32_t>() != 0 || input.get<uint64_t>() != size || size % 8)
     throw std::runtime_error("invalid CDESC flags or file size");
   // Require the exact v1 schema. Extra fields would escape the parameter hash.
-  if (!((result.model_kind == NEP && count == 18) || (result.model_kind == MTP && count == 14)))
+  constexpr uint32_t counts[] = {0, 18, 21, 26, 14, 27};
+  if (result.model_kind < NEP || result.model_kind > DPA4C || count != counts[result.model_kind])
     throw std::runtime_error("unsupported CDESC model kind or field count");
   read_species(input, result, species);
   for (uint32_t i = 0; i < count; ++i) read_field(input, result.fields);
@@ -295,12 +504,27 @@ CDescFile read_cdesc(const std::string &path)
     throw std::runtime_error("invalid CDESC cutoff or average neighbor count");
   scalar_field<float>(fields, 8, Float32);
   tensor(fields, 9, Float32, {species});
-  if (result.model_kind == NEP) {
-    validate_nep(fields, species);
-    result.parameter_sha256 = parameter_digest(fields, 100, 107);
-  } else {
-    validate_mtp(fields, species);
-    result.parameter_sha256 = parameter_digest(fields, 400, 408);
+  switch (result.model_kind) {
+    case NEP:
+      validate_nep(fields, species);
+      result.parameter_sha256 = parameter_digest(fields, 100, 107);
+      break;
+    case ACE:
+      validate_ace(fields, species);
+      result.parameter_sha256 = parameter_digest(fields, 200, 214);
+      break;
+    case CACE:
+      result.readout_dims = validate_cace(fields, species);
+      result.parameter_sha256 = parameter_digest(fields, 300, 319);
+      break;
+    case MTP:
+      validate_mtp(fields, species);
+      result.parameter_sha256 = parameter_digest(fields, 400, 408);
+      break;
+    case DPA4C:
+      result.readout_dims = validate_dpa4c(fields, species);
+      result.parameter_sha256 = parameter_digest(fields, 500, 520);
+      break;
   }
   return result;
 }

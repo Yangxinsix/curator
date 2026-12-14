@@ -241,7 +241,7 @@ void PairCuratorDescKokkos<DeviceType>::update_geometry_and_types()
       "curator_desc:atom_types", Kokkos::RangePolicy<DeviceType>(exec, 0, nall),
       KOKKOS_LAMBDA(const int atom_index) { atom_types(atom_index) = type_map(type(atom_index)); });
 
-  // Both descriptor kernels independently gate energy and gradients at
+  // The descriptor kernels independently gate energy and gradients at
   // their own cutoffs. No host-result scan is needed between list rebuilds.
   if (geometry_path_ != GeometryPath::Exact) {
     edge_slots_ = num_full_edges_;

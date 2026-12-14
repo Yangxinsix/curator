@@ -15,6 +15,8 @@ include interface/curator_model_manifest.cpp interface/curator_model_manifest.h
 include interface/pair_curator.cpp interface/pair_curator.h interface/pair_curator_kokkos.h
 include interface/pair_curator_torch.cpp interface/pair_curator_torch.h
 include interface/native/pair_curator_desc_kokkos.cpp interface/native/pair_curator_desc_kokkos.h
+include interface/native/compute_curator_pressure_kokkos.cpp interface/native/compute_curator_pressure_kokkos.h
+include interface/native/descriptor_model.cpp interface/native/descriptor_model.h
 include interface/native/descriptor_neighbors.cpp
 include interface/compute_uncertainty.cpp interface/compute_uncertainty.h
 include interface/compute_uncertainty_atom.cpp interface/compute_uncertainty_atom.h
