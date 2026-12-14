@@ -1,124 +1,208 @@
-import copy
-import torch
-from collections import OrderedDict
-from torch import nn
-from typing import Tuple, List, Optional, Dict, Type, Union, Any
-from functools import partial
+"""PaiNN with shared geometry and optional scalar/vector calibration."""
 
-from curator.data import (
-    properties,
-)
+import copy
+from collections import OrderedDict
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
+
+import torch
+from torch import nn
+
+from curator.data import properties
 from curator.layer import (
-    PainnMessage, 
-    PainnUpdate,
     AtomwiseNN,
     CosineCutoff,
+    PainnMessage,
+    PainnUpdate,
+    ResidualAdd,
     SineBasis,
+    VarianceScale,
 )
 from curator.model.base import ParameterGroup, Representation
 from curator.model.features import ScalarVectorFeatureSpec
 
 
+ModuleFactory = Union[nn.Module, Callable[..., nn.Module]]
+LayerScaleSpec = Union[nn.Module, float, None]
+
+
+def _make_module(spec: ModuleFactory, *args) -> nn.Module:
+    """Hydra can supply a module instance or a partial constructor."""
+    return copy.deepcopy(spec) if isinstance(spec, nn.Module) else spec(*args)
+
+
 class Painn(Representation):
-    """Painn without edge updating"""
+    """PaiNN representation with optional scalar normalization and residual scales.
+
+    The standard embedding uses the atomic number as its row. Use
+    ``atomic_number_offset=1`` for embeddings whose first row represents H.
+    ``layer_scales`` takes one multiplier, module or unfitted entry per block.
+    """
+
     def __init__(
-        self, 
-        num_interactions: int, 
+        self,
+        num_interactions: int,
         num_features: int,
         cutoff: float,
         num_basis: int = 20,
-        cutoff_fn: Optional[nn.Module]=None,
-        radial_basis: Optional[nn.Module]=None,
+        cutoff_fn: Optional[nn.Module] = None,
+        radial_basis: Optional[nn.Module] = None,
         readout: Union[AtomwiseNN, Type[AtomwiseNN], partial] = AtomwiseNN,
         heads: Optional[list] = None,
         num_elements: int = 119,
         atomic_number_offset: int = 0,
         atom_embedding: Optional[nn.Module] = None,
+        activation: ModuleFactory = nn.SiLU,
+        scalar_norm: Optional[ModuleFactory] = None,
+        message_residual_scale: float = 1.0,
+        state_vector_scale: float = 1.0,
+        message_vector_scale: float = 1.0,
+        inner_product_scale: float = 1.0,
+        scalar_update_scale: float = 1.0,
+        norm_eps: float = 1e-8,
+        vector_bias: bool = False,
+        update_scalar_first: bool = False,
+        layer_scales: Optional[Sequence[LayerScaleSpec]] = None,
+        linear_initializer: Optional[Callable[[nn.Module], None]] = None,
+        reuse_geometry: Optional[bool] = None,
+        cutoff_before_filter: bool = False,
         **kwargs,
-    ):
-        """Painn without edge updating
-
-        Args:
-            num_interactions (int): Number of interaction blocks
-            num_features (int): Number of features
-            cutoff (float): Cutoff radius
-            num_basis (int, optional): Number of radial basis. Defaults to 20.
-            cutoff_fn (Optional[nn.Module], optional): Cutoff function. Defaults to None.
-            radial_basis (Optional[nn.Module], optional): Radial basis. Defaults to None.
-        """
+    ) -> None:
         super().__init__(heads=heads)
-        
-        if num_elements <= 0:
-            raise ValueError("num_elements must be positive.")
+        if min(num_interactions, num_features, num_basis, num_elements) <= 0:
+            raise ValueError("PaiNN interaction, feature, basis and element counts must be positive.")
+        if layer_scales is not None and len(layer_scales) != num_interactions:
+            raise ValueError("layer_scales must contain one entry per PaiNN interaction.")
         self.num_elements = int(num_elements)
         self.atomic_number_offset = int(atomic_number_offset)
-        self.cutoff = cutoff
-        self.num_interactions = num_interactions
-        self.num_features = num_features
-        self.num_basis = num_basis
-        # Share only the standard stateless geometry. Custom layers can carry
-        # independent learned parameters, hooks or stochastic state.
+        self.cutoff = float(cutoff)
+        self.num_interactions = int(num_interactions)
+        self.num_features = int(num_features)
+        self.num_basis = int(num_basis)
+        self.message_residual_scale = float(message_residual_scale)
+        self.norm_eps = float(norm_eps)
+        self.cutoff_before_filter = bool(cutoff_before_filter)
+        self.linear_initializer = linear_initializer
+        # Custom layers can carry independent learned parameters, hooks or
+        # stochastic state. Only share them when explicitly requested.
         self._reuse_geometry = (
             (cutoff_fn is None or type(cutoff_fn) is CosineCutoff)
             and (radial_basis is None or type(radial_basis) is SineBasis)
-        )
+        ) if reuse_geometry is None else bool(reuse_geometry)
         self.cutoff_fn = cutoff_fn
         self.radial_basis = radial_basis
-
-        # Setup atom embeddings
         self.atom_embedding = (
-            nn.Embedding(self.num_elements, num_features)
+            nn.Embedding(self.num_elements, self.num_features)
             if atom_embedding is None else atom_embedding
         )
-
-        # Setup message-passing layers
-        self.message_layers = nn.ModuleList(
-            [
-                PainnMessage(self.num_features, self.num_basis, self.cutoff, cutoff_fn, radial_basis)
-                for _ in range(self.num_interactions)
-            ]
+        self.message_layers = nn.ModuleList([
+            PainnMessage(
+                self.num_features, self.num_basis, self.cutoff, cutoff_fn, radial_basis,
+                resnet=self.message_residual_scale == 1.0,
+                activation=_make_module(activation),
+                scalar_norm=None if scalar_norm is None else _make_module(scalar_norm, self.num_features),
+                state_vector_scale=state_vector_scale,
+                message_vector_scale=message_vector_scale,
+                linear_initializer=linear_initializer,
+                cutoff_before_filter=self.cutoff_before_filter,
+            )
+            for _ in range(self.num_interactions)
+        ])
+        self.update_layers = nn.ModuleList([
+            PainnUpdate(
+                self.num_features,
+                activation=_make_module(activation),
+                inner_product_scale=inner_product_scale,
+                scalar_update_scale=scalar_update_scale,
+                eps=self.norm_eps,
+                vector_bias=vector_bias,
+                scalar_first=update_scalar_first,
+                linear_initializer=linear_initializer,
+            )
+            for _ in range(self.num_interactions)
+        ])
+        self.message_residuals = nn.ModuleList([
+            ResidualAdd(self.message_residual_scale) for _ in range(self.num_interactions)
+        ])
+        self.layer_scales = nn.ModuleList(
+            [nn.Identity() for _ in range(self.num_interactions)] if layer_scales is None else
+            [copy.deepcopy(spec) if isinstance(spec, nn.Module) else VarianceScale(spec)
+             for spec in layer_scales]
         )
-        self.update_layers = nn.ModuleList(
-            [
-                PainnUpdate(self.num_features)
-                for _ in range(self.num_interactions)
-            ]            
-        )
-        
-        readout = self._normalize_readout_factory(
-            readout,
-            base_cls=AtomwiseNN,
-        )
-
-        # Setup readout function
+        self._has_layer_scales = any(type(m) is not nn.Identity for m in self.layer_scales)
         self.readout = self._instantiate_readout(
-            readout,
+            self._normalize_readout_factory(readout, base_cls=AtomwiseNN),
             heads=self.heads,
             in_features=self.num_features,
         )
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self.num_elements = state.get("num_elements", 119)
+        self.atomic_number_offset = state.get("atomic_number_offset", 0)
+        self.message_residual_scale = state.get("message_residual_scale", 1.0)
+        self.norm_eps = state.get("norm_eps", 1e-8)
+        self.linear_initializer = state.get("linear_initializer")
+        self.cutoff_before_filter = state.get("cutoff_before_filter", False)
+        self._reuse_geometry = state.get("_reuse_geometry", False)
+        # Original agent-curator pickles put the radial encoding on the parent
+        # and applied both residuals outside the message and update modules.
+        if hasattr(self, "radial_encoding"):
+            self.cutoff_fn = self.radial_encoding.cutoff_fn
+            self.radial_basis = self.radial_encoding.basis
+            del self.radial_encoding
+            self._reuse_geometry = True
+            self.cutoff_before_filter = True
+            for message, update in zip(self.message_layers, self.update_layers):
+                message.cutoff = self.cutoff
+                message.cutoff_fn = self.cutoff_fn
+                message.radial_basis = self.radial_basis
+                message.cutoff_before_filter = True
+                message.resnet = self.message_residual_scale == 1.0
+                update.resnet = True
+        if not hasattr(self, "message_residuals"):
+            self.message_residuals = nn.ModuleList([
+                ResidualAdd(self.message_residual_scale) for _ in range(self.num_interactions)
+            ])
+        if not hasattr(self, "layer_scales"):
+            self.layer_scales = nn.ModuleList([nn.Identity() for _ in range(self.num_interactions)])
+        self._has_layer_scales = any(type(m) is not nn.Identity for m in self.layer_scales)
+
     def export_init_kwargs(self) -> Dict[str, Any]:
+        message, update = self.message_layers[0], self.update_layers[0]
         rep_config = {
             "num_interactions": self.num_interactions,
             "num_features": self.num_features,
             "cutoff": self.cutoff,
             "num_basis": self.num_basis,
-            "num_elements": getattr(self, "num_elements", 119),
-            "atomic_number_offset": getattr(self, "atomic_number_offset", 0),
+            "num_elements": self.num_elements,
+            "atomic_number_offset": self.atomic_number_offset,
             "atom_embedding": copy.deepcopy(self.atom_embedding),
-            "cutoff_fn": self.cutoff_fn,
-            "radial_basis": self.radial_basis,
+            "cutoff_fn": copy.deepcopy(self.cutoff_fn),
+            "radial_basis": copy.deepcopy(self.radial_basis),
+            "reuse_geometry": self._reuse_geometry,
+            "cutoff_before_filter": self.cutoff_before_filter,
+            "activation": copy.deepcopy(message.scalar_message_mlp[1]),
+            "scalar_norm": copy.deepcopy(message.scalar_norm),
+            "message_residual_scale": self.message_residual_scale,
+            "state_vector_scale": message.state_vector_scale,
+            "message_vector_scale": message.message_vector_scale,
+            "inner_product_scale": update.inner_product_scale,
+            "scalar_update_scale": update.scalar_update_scale,
+            "norm_eps": self.norm_eps,
+            "update_scalar_first": update.scalar_first,
+            "layer_scales": copy.deepcopy(list(self.layer_scales)) if self._has_layer_scales else None,
+            "linear_initializer": self.linear_initializer,
         }
-        readout = getattr(self, "readout", None)
-        if readout is not None and hasattr(readout, "heads"):
-            readout_kwargs: Dict[str, Any] = {"heads": list(readout.heads)}
-            if getattr(readout, "separate_heads", False):
+        if hasattr(self.readout, "heads"):
+            readout_kwargs: Dict[str, Any] = {"heads": list(self.readout.heads)}
+            if getattr(self.readout, "separate_heads", False):
                 readout_kwargs["separate_heads"] = True
-            rep_config["readout"] = partial(readout.__class__, **readout_kwargs)
+            rep_config["readout"] = partial(self.readout.__class__, **readout_kwargs)
         return rep_config
 
     def forward(
-        self, 
+        self,
         data: properties.Type,
         lammps_data: Optional[Any] = None,
         n_local: Optional[int] = None,
@@ -128,25 +212,21 @@ class Painn(Representation):
         edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         atom_types = data[properties.Z]
-        offset = getattr(self, "atomic_number_offset", 0)
-        if offset:
-            atom_types = atom_types - offset
+        if self.atomic_number_offset:
+            atom_types = atom_types - self.atomic_number_offset
             if "node_mask" in data:
                 atom_types = torch.where(data["node_mask"], atom_types, 0)
         node_scalar = self.atom_embedding(atom_types)
-        total_atoms = node_scalar.shape[0]
-        node_vector = torch.zeros(
-            (total_atoms, self.num_features * 3),
-            device=data[properties.edge_diff].device,
-            dtype=data[properties.edge_diff].dtype,
-        )
+        node_vector = data[properties.edge_diff].new_zeros((node_scalar.shape[0], self.num_features * 3))
         node_feat = torch.cat([node_scalar, node_vector], dim=-1)
-        data[properties.node_embedding] = node_scalar        # store node embedding for some modules (charge equilibration)
-        
-        for message_layer, update_layer in zip(self.message_layers, self.update_layers):
-            if getattr(self, "_reuse_geometry", False) and geometry is None:
-                geometry = message_layer.geometry(data[properties.edge_dist], data[properties.edge_diff], mask)
-            node_feat = message_layer(
+        data[properties.node_embedding] = node_scalar
+
+        for message, update, residual, layer_scale in zip(
+            self.message_layers, self.update_layers, self.message_residuals, self.layer_scales,
+        ):
+            if self._reuse_geometry and geometry is None:
+                geometry = message.geometry(data[properties.edge_dist], data[properties.edge_diff], mask)
+            result = message(
                 node_feat,
                 data[properties.edge_idx],
                 data[properties.edge_dist],
@@ -157,14 +237,28 @@ class Painn(Representation):
                 geometry=geometry,
                 edge_mask=mask,
             )
-            node_feat = update_layer(node_feat)
-        
+            if not message.resnet:
+                # The message is a delta. Only scalar residuals are scaled.
+                owned = node_feat[:result.shape[0]]
+                scalar = residual(owned[:, :self.num_features], result[:, :self.num_features])
+                vector = owned[:, self.num_features:] + result[:, self.num_features:]
+                result = torch.cat([scalar, vector], dim=-1)
+            node_feat = update(result)
+            if self._has_layer_scales:
+                scalar = node_feat[:, :self.num_features]
+                if torch.jit.is_scripting():
+                    scalar = layer_scale(scalar)
+                elif isinstance(layer_scale, VarianceScale):
+                    valid = data.get("node_mask")
+                    scalar = layer_scale(scalar, mask=valid[:scalar.shape[0]] if valid is not None else None)
+                else:
+                    scalar = layer_scale(scalar)
+                node_feat = torch.cat([scalar, node_feat[:, self.num_features:]], dim=-1)
+
         data[properties.node_feat] = node_feat[:, :self.num_features]
         data[properties.node_final_feature] = data[properties.node_feat]
         data[properties.node_vect] = node_feat[:, self.num_features:].reshape(-1, 3, self.num_features)
         data = self.readout(data)
-
-        # restore neighbor list
         self._restore_cutoff_mask(data, edge_cache)
         return data
 

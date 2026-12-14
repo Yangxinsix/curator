@@ -6,7 +6,7 @@ from .._ops import ScalarLinear
 from .base import Interaction
 from ..cutoff import CosineCutoff
 from ..radial_basis import SineBasis
-from typing import Optional, Any, Tuple
+from typing import Any, Callable, Optional, Tuple
 try:
     from torch_scatter import scatter_add
 except ImportError:
@@ -22,6 +22,13 @@ class PainnMessage(Interaction):
         cutoff_fn: Optional[nn.Module] = None,
         radial_basis: Optional[nn.Module] = None,
         resnet: bool = True,
+        *,
+        activation: Optional[nn.Module] = None,
+        scalar_norm: Optional[nn.Module] = None,
+        state_vector_scale: float = 1.0,
+        message_vector_scale: float = 1.0,
+        linear_initializer: Optional[Callable[[nn.Module], None]] = None,
+        cutoff_before_filter: bool = False,
     ):
         super().__init__()
         
@@ -29,6 +36,10 @@ class PainnMessage(Interaction):
         self.num_features = num_features
         self.cutoff = cutoff
         self.resnet = resnet
+        self.state_vector_scale = float(state_vector_scale)
+        self.message_vector_scale = float(message_vector_scale)
+        self.scalar_norm = nn.Identity() if scalar_norm is None else scalar_norm
+        self.cutoff_before_filter = bool(cutoff_before_filter)
         
         if cutoff_fn is None:
             cutoff_fn = CosineCutoff(cutoff=self.cutoff)
@@ -39,12 +50,23 @@ class PainnMessage(Interaction):
         
         self.scalar_message_mlp = nn.Sequential(
             ScalarLinear(num_features, num_features, bias=True),
-            nn.SiLU(),
+            nn.SiLU() if activation is None else activation,
             ScalarLinear(num_features, num_features * 3, bias=True),
         )
         
         self.filter_layer = ScalarLinear(num_basis, num_features * 3, bias=True)
-        
+        if linear_initializer is not None:
+            for layer in (self.scalar_message_mlp[0], self.scalar_message_mlp[2], self.filter_layer):
+                linear_initializer(layer)
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self.state_vector_scale = state.get("state_vector_scale", 1.0)
+        self.message_vector_scale = state.get("message_vector_scale", 1.0)
+        self.cutoff_before_filter = state.get("cutoff_before_filter", False)
+        if not hasattr(self, "scalar_norm"):
+            self.scalar_norm = nn.Identity()
+
     def geometry(
         self, edge_dist: torch.Tensor, edge_diff: torch.Tensor,
         edge_mask: Optional[torch.Tensor] = None,
@@ -118,11 +140,25 @@ class PainnMessage(Interaction):
         if geometry is None:
             geometry = self.geometry(edge_dist, edge_diff, edge_mask)
         basis, envelope, direction = geometry
-        filter_weight = self.filter_layer(basis) * envelope
+        if self.cutoff_before_filter:
+            # Old agent-curator models multiplied the basis before the affine
+            # map. Their bias is active on real edges, never on padding.
+            filter_weight = self.filter_layer(basis * envelope)
+            if edge_mask is not None:
+                active = edge_mask & (edge_dist < self.cutoff)
+                filter_weight = torch.where(active[:, None], filter_weight, 0.0)
+        else:
+            filter_weight = self.filter_layer(basis) * envelope
 
         node_scalar, node_vector = torch.split(node_feat, [self.num_features * 1, self.num_features * 3], dim=-1)
-        node_scalar = node_scalar.clone()
-        node_scalar = self.scalar_message_mlp(node_scalar)
+        node_scalar = self.scalar_message_mlp(self.scalar_norm(node_scalar.clone()))
+        # Apply constant factors per node so the reference and fused message
+        # reductions use identical operands without allocating edge temporaries.
+        if self.state_vector_scale != 1.0:
+            node_vector = node_vector * self.state_vector_scale
+        if self.message_vector_scale != 1.0:
+            vector_gates, scalar = node_scalar.split([2 * self.num_features, self.num_features], dim=1)
+            node_scalar = torch.cat((vector_gates * self.message_vector_scale, scalar), dim=1)
 
         # exchange node features between processors
         new_node_feat = torch.cat([node_scalar, node_vector], dim=-1)

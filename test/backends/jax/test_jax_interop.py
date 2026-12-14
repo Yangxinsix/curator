@@ -211,3 +211,19 @@ def test_deploy_single_domain_jax_run_uses_ema_and_rejects_capped_graph(tmp_path
     # Weight conversion alone does not select an external neighbor list.
     main(["to-torch", str(path), str(target), "--format", "weights"])
     assert target.is_file()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"message_residual_scale": 0.5},
+    {"atomic_number_offset": 1},
+    {"state_vector_scale": 2.0},
+    {"inner_product_scale": 0.75},
+    {"norm_eps": 1e-6},
+    {"layer_scales": [0.8]},
+    {"cutoff_before_filter": True},
+])
+def test_unsupported_painn_options_are_not_silently_dropped(kwargs):
+    from curator.model import Painn
+
+    with pytest.raises(ValueError, match="standard PaiNN"):
+        from_torch(Painn(1, 8, 4., **kwargs))

@@ -104,7 +104,15 @@ def _module_state(module):
     heads = rep.readout.heads
     if len(heads) != 1 or heads[0].key != "energy" or heads[0].reduction != "sum":
         raise ValueError("Only a single summed energy readout is supported")
+    if (type(rep.atom_embedding) is not torch.nn.Embedding or rep.atomic_number_offset != 0
+            or rep.message_residual_scale != 1. or any(type(m) is not torch.nn.Identity for m in rep.layer_scales)):
+        raise ValueError("Expected standard PaiNN embedding, residuals and layer scales")
     for msg, update in zip(rep.message_layers, rep.update_layers):
+        if (type(msg.scalar_norm) is not torch.nn.Identity or msg.cutoff_before_filter
+                or msg.state_vector_scale != 1. or msg.message_vector_scale != 1.
+                or not update.resnet or update.inner_product_scale != 1. or update.scalar_update_scale != 1.
+                or update.scalar_first or update.eps != 1.e-8):
+            raise ValueError("Expected standard PaiNN message and update equations")
         if (not msg.resnet or type(msg.cutoff_fn) is not CosineCutoff
                 or type(msg.radial_basis) is not SineBasis
                 or msg.cutoff_fn.cutoff != rep.cutoff or msg.radial_basis.cutoff != rep.cutoff

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 class ForceOutput(nn.Module):
     """Marker base class for modules that produce atomic forces."""
 
-    produces_forces: bool = True
+    produces_forces = True
 
 
 class ScalarVectorForceHead(nn.Module):
@@ -195,7 +195,7 @@ class DirectForceOutput(ForceOutput):
     def forward(self, data: properties.Type) -> properties.Type:
         forces = self.head(data)
         if "node_mask" in data:
-            forces = torch.where(data["node_mask"][:, None], forces, 0.0)
+            forces = torch.where(data["node_mask"][:forces.shape[0], None], forces, 0.0)
         data[properties.forces] = forces
         return data
 
