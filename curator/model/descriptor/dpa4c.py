@@ -102,7 +102,9 @@ def _degree_triples(l_max: int) -> list[tuple[int, int, int]]:
     ]
 
 
-def _probe_entries(degrees: tuple[int, int, int], ranks: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+def _probe_entries(
+    degrees: tuple[int, int, int], ranks: list[int], *, dtype: torch.dtype | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     widths = [ranks[degree - 1] for degree in degrees]
     entries: list[tuple[int, int, int]] = []
     scales: list[float] = []
@@ -129,7 +131,7 @@ def _probe_entries(degrees: tuple[int, int, int], ranks: list[int]) -> tuple[tor
                 for third in range(widths[2]):
                     entries.append((first, second, third))
                     scales.append(1.0)
-    return torch.tensor(entries, dtype=torch.long), torch.tensor(scales)
+    return torch.tensor(entries, dtype=torch.long), torch.tensor(scales, dtype=dtype)
 
 
 def _gaunt_coupling(degrees: tuple[int, int, int], l_max: int) -> torch.Tensor:

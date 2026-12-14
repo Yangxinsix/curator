@@ -1,4 +1,4 @@
-import shutil
+import os
 
 import pytest
 import torch
@@ -6,12 +6,14 @@ import torch
 from curator.data import properties
 from curator.model.dpa4c import DPA4C
 
+_CUDA = pytest.mark.skipif(os.getenv("CURATOR_TEST_CUDA") != "1", reason="set CURATOR_TEST_CUDA=1")
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_CUDA)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_cutoff_value_and_radial_derivatives_near_the_boundary(device, dtype):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+def test_cutoff_value_and_radial_derivatives_near_the_boundary(device, dtype, request):
+    if device == "cuda":
+        request.getfixturevalue("cuda_guard")
     cutoff = 5.5
     model = DPA4C(species=["H"], cutoff=cutoff)
     boundary = torch.tensor(cutoff, device=device, dtype=dtype)
@@ -41,8 +43,8 @@ def test_cutoff_value_and_radial_derivatives_near_the_boundary(device, dtype):
     assert (first[:-2] < 0).all()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or not shutil.which("nvcc"), reason="CUDA toolkit required")
-def test_native_nano_cutoff_moments_and_edge_gradients():
+@_CUDA
+def test_native_nano_cutoff_moments_and_edge_gradients(cuda_guard):
     torch.manual_seed(831)
     model = (
         DPA4C(
@@ -52,28 +54,12 @@ def test_native_nano_cutoff_moments_and_edge_gradients():
             l_max=2,
             radial_modes=0,
             readout_hidden_features=[96] * 3,
-            inference_backend="native",
-        )
-        .cuda()
-        .eval()
-    )
-    reference = (
-        DPA4C(
-            species=["H"],
-            cutoff=5.5,
-            channels=8,
-            l_max=2,
-            radial_modes=0,
-            readout_hidden_features=[96] * 3,
-            inference_backend="reference",
         )
         .double()
-        .cuda()
         .eval()
     )
-    reference.load_state_dict(model.state_dict())
-    distances = torch.tensor([5.45, 5.495, 5.499, 5.5, 5.51], device="cuda")
-    atoms = torch.arange(2 * len(distances), device="cuda")
+    distances = torch.tensor([5.45, 5.495, 5.499, 5.5, 5.51])
+    atoms = torch.arange(2 * len(distances))
     edges = torch.stack((atoms[::2], atoms[1::2]), dim=1)
     diffs = torch.stack((distances, torch.zeros_like(distances), torch.zeros_like(distances)), dim=1)
     inputs = {
@@ -83,16 +69,23 @@ def test_native_nano_cutoff_moments_and_edge_gradients():
         properties.image_idx: torch.zeros_like(atoms),
     }
     high = diffs.double().requires_grad_()
-    expected = reference({**inputs, properties.edge_diff: high})
+    expected = model({**inputs, properties.edge_diff: high})
     (edge_gradient,) = torch.autograd.grad(expected[properties.atomic_energy].sum(), high)
-    actual = model({**inputs, properties.edge_diff: diffs})
+    expected_moments = expected[properties.node_embedding][:, :8].detach()
+    del expected
+    model.float().cuda().set_inference_backend("native")
+    inputs[properties.edge_diff] = diffs
+    actual = model({k: v.cuda() for k, v in inputs.items()})
     # Degree-zero moments are linear in the envelope. The force reads its first derivative.
     torch.testing.assert_close(
-        actual[properties.node_embedding][:, :8].double(),
-        expected[properties.node_embedding][:, :8],
+        actual[properties.node_embedding][:, :8].detach().double().cpu(),
+        expected_moments,
         rtol=1e-3,
         atol=1e-20,
     )
     torch.testing.assert_close(
-        actual[properties.precomputed_edge_energy_gradient].double(), edge_gradient, rtol=1e-3, atol=1e-20
+        actual[properties.precomputed_edge_energy_gradient].detach().double().cpu(),
+        edge_gradient,
+        rtol=1e-3,
+        atol=1e-20,
     )
