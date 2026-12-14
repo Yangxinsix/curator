@@ -2,8 +2,19 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+if __name__ == "__main__" and not __package__:
+    # The parent launches this exact file. Pin its two lightweight
+    # packages, then let the runtime resolve all third-party dependencies.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        import curator  # noqa: F401
+        import curator_mcp  # noqa: F401
+    finally:
+        sys.path.pop(0)
 
 from curator_mcp.runners.artifacts import ensure_dir, error_result, read_json, utc_now, write_json
 

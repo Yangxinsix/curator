@@ -229,7 +229,7 @@ def _python_module_status(python: str, modules: list[str]) -> dict[str, bool]:
     )
     try:
         completed = subprocess.run(
-            [python, "-c", script, *modules],
+            [python, "-IB", "-c", script, *modules],
             capture_output=True,
             text=True,
             timeout=20,
@@ -261,7 +261,7 @@ def _python_package_versions(python: str, packages: list[str]) -> dict[str, Opti
     )
     try:
         completed = subprocess.run(
-            [python, "-c", script, *packages],
+            [python, "-IB", "-c", script, *packages],
             capture_output=True,
             text=True,
             timeout=20,
@@ -283,7 +283,7 @@ def _python_package_versions(python: str, packages: list[str]) -> dict[str, Opti
 def _python_can_import(python: str, statement: str) -> tuple[bool, str]:
     try:
         completed = subprocess.run(
-            [python, "-c", statement],
+            [python, "-IB", "-c", statement],
             capture_output=True,
             text=True,
             timeout=20,
@@ -298,7 +298,8 @@ def _python_can_import(python: str, statement: str) -> tuple[bool, str]:
 
 def _python_runtime_available(python: str, runtime: str) -> bool:
     modules = list(_RUNTIME_MODULES.get(runtime, []))
-    if not modules or not all(_python_module_status(python, modules).values()):
+    # The runner imports OmegaConf and all supported backends require Torch.
+    if not modules or not all(_python_module_status(python, [*modules, "torch", "omegaconf"]).values()):
         return False
     if runtime == "matgl":
         version = _python_package_versions(python, ["matgl"]).get("matgl")
@@ -357,8 +358,11 @@ def runtime_spec(
     normalized = str(runtime).strip().lower()
     project_dir = _runtime_root(runtime_root) / normalized
     execution_mode, python_executable = _runtime_python(project_dir, normalized)
+    # Host discovery supports user-site packages and an explicit PYTHONPATH.
+    # A managed virtual environment should resolve only its own dependencies.
+    flags = "-IB" if execution_mode == "venv" else "-B"
     command = (
-        [python_executable, "-m", "curator_mcp.backend_runner"]
+        [python_executable, flags, str(Path(__file__).resolve().parents[1] / "backend_runner.py")]
         if python_executable is not None
         else []
     )
@@ -394,6 +398,38 @@ def list_backend_runtimes(
         "uv_executable": uv_executable,
         "uv_available": shutil.which(uv_executable) is not None,
         "runtimes": [asdict(item) for item in runtimes],
+    }
+
+
+def _sync_status(spec: BackendRuntimeSpec, returncode: int, stderr_path: Path, *, isolated: bool) -> dict:
+    if returncode:
+        error_type = "UvSyncFailed" if isolated else "RuntimeInstallFailed"
+        action = "uv sync" if isolated else "Backend runtime install"
+        message = f"{action} failed with return code {returncode}."
+    else:
+        # An isolated sync may target a different interpreter even when
+        # host-first discovery reports a usable backend.
+        python = str(_venv_python(Path(spec.project_dir)))
+        if spec.execution_mode == "venv" or (
+            spec.execution_mode == "host" and spec.venv_exists
+            and _python_runtime_available(python, spec.runtime)
+        ):
+            return {"ok": True, "status": "completed"}
+        error_type = "RuntimeUnavailable"
+        message = f"uv succeeded but {spec.runtime!r} is unavailable in {python}."
+        if spec.venv_exists:
+            base = _python_module_status(python, ["torch", "omegaconf"])
+            missing = [name for name, present in base.items() if not present]
+            if missing:
+                message += f" Missing {', '.join(missing)}."
+                if not isolated:
+                    message += " Shared runtimes need these packages visible via --system-site-packages."
+    return {
+        "ok": False,
+        "status": "failed",
+        "error_info": {
+            "type": error_type, "message": message, "recoverable": True, "log_path": str(stderr_path),
+        },
     }
 
 
@@ -515,8 +551,7 @@ def sync_backend_runtime(
         write_text(stderr_path, completed.stderr)
         refreshed_spec = runtime_spec(normalized, runtime_root=runtime_root, uv_executable=uv_executable)
         result = {
-            "ok": completed.returncode == 0,
-            "status": "completed" if completed.returncode == 0 else "failed",
+            **_sync_status(refreshed_spec, completed.returncode, stderr_path, isolated=True),
             "created_at": utc_now(),
             "runtime": asdict(refreshed_spec),
             "execution_mode": refreshed_spec.execution_mode,
@@ -525,13 +560,6 @@ def sync_backend_runtime(
             "returncode": completed.returncode,
             "artifacts": {key: path_status(value) for key, value in artifacts.items()},
         }
-        if completed.returncode != 0:
-            result["error_info"] = {
-                "type": "UvSyncFailed",
-                "message": f"uv sync failed with return code {completed.returncode}.",
-                "recoverable": True,
-                "log_path": str(stderr_path),
-            }
         write_json(result_path, result)
         return result
 
@@ -638,8 +666,7 @@ def sync_backend_runtime(
     returncode = completed_commands[-1]["returncode"] if completed_commands else 1
     refreshed_spec = runtime_spec(normalized, runtime_root=runtime_root, uv_executable=uv_executable)
     result = {
-        "ok": returncode == 0,
-        "status": "completed" if returncode == 0 else "failed",
+        **_sync_status(refreshed_spec, returncode, stderr_path, isolated=False),
         "created_at": utc_now(),
         "runtime": asdict(refreshed_spec),
         "execution_mode": refreshed_spec.execution_mode,
@@ -649,13 +676,6 @@ def sync_backend_runtime(
         "returncode": returncode,
         "artifacts": {key: path_status(value) for key, value in artifacts.items()},
     }
-    if returncode != 0:
-        result["error_info"] = {
-            "type": "RuntimeInstallFailed",
-            "message": f"Backend runtime install failed with return code {returncode}.",
-            "recoverable": True,
-            "log_path": str(stderr_path),
-        }
     write_json(result_path, result)
     result["artifacts"] = {key: path_status(value) for key, value in artifacts.items()}
     write_json(result_path, result)
@@ -721,7 +741,7 @@ def run_backend_runtime(
     if spec.python is None:
         result = error_result(
             "RuntimeUnavailable",
-            f"Backend runtime {resolved_runtime!r} is not available in host Python and no runtime venv exists. Run sync_backend_runtime({resolved_runtime!r}) first.",
+            f"Backend runtime {resolved_runtime!r} is unavailable in both the host and runtime environments. Run sync_backend_runtime({resolved_runtime!r}) first.",
             artifacts={**artifacts, "result": str(result_path)},
             runtime=asdict(spec),
         )
@@ -729,11 +749,8 @@ def run_backend_runtime(
         return result
     command = [*spec.command, "--request", str(request_path), "--out", str(run_dir)]
     env = os.environ.copy()
-    env["PYTHONPATH"] = (
-        str(_repo_root())
-        if not env.get("PYTHONPATH")
-        else f"{_repo_root()}{os.pathsep}{env['PYTHONPATH']}"
-    )
+    if spec.execution_mode == "venv":
+        env.pop("PYTHONPATH", None)
     try:
         completed = subprocess.run(
             command,
