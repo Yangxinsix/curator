@@ -6,7 +6,7 @@ import numpy as np
 from typing import Dict, Tuple, Union, Literal, Optional
 from . import properties
 from ._batched_cell_list import CellListOverflow, Search, VerletList, directed_edges
-from ._transform import Transform
+from ._transform import Transform, _directed_edge_masks
 import sys, warnings
 from ase import Atoms
 from ase.cell import Cell
@@ -36,6 +36,7 @@ class NeighborListTransform(Transform):
         requires_grad: bool = False,
         return_distance: bool = False,
         max_neighbors: Optional[int] = None,
+        symmetrize_edges: bool = False,
     ) -> None:
         super().__init__()
         self.cutoff = cutoff
@@ -43,6 +44,7 @@ class NeighborListTransform(Transform):
         self.return_distance = return_distance
         self.return_cell_displacements = False
         self.max_neighbors = None if max_neighbors is None else int(max_neighbors)
+        self.symmetrize_edges = bool(symmetrize_edges)
         if self.max_neighbors is not None and self.max_neighbors <= 0:
             raise ValueError("max_neighbors must be positive when provided.")
 
@@ -50,6 +52,8 @@ class NeighborListTransform(Transform):
         super().__setstate__(state)
         if not hasattr(self, "max_neighbors"):
             self.max_neighbors = None
+        if not hasattr(self, "symmetrize_edges"):
+            self.symmetrize_edges = False
         if not hasattr(self, "return_cell_displacements"):
             self.return_cell_displacements = False
 
@@ -82,6 +86,40 @@ class NeighborListTransform(Transform):
             for key, value in edge_info.items()
         }
     
+    @staticmethod
+    def _symmetrize_edges(
+        edge_info: properties.Type, cell: Optional[torch.Tensor] = None,
+    ) -> properties.Type:
+        """Pair the union of selected neighbors, including periodic self images.
+
+        A neighbor cap applies *before* completion. Keep a lone selected edge
+        regardless of atom numbering and regenerate exact reverse geometry.
+        Integer shifts also work for singular, partially periodic cells.
+        """
+        pairs = edge_info[properties.edge_idx]
+        images = edge_info.get(properties.cell_shift)
+        if images is None:
+            images = edge_info.get(properties.cell_displacements, edge_info[properties.edge_diff])
+        unique, missing = _directed_edge_masks(pairs, images, torch.zeros_like(pairs[:, 0]))
+        x, y, z = images.unbind(1)
+        negative = (x < 0) | ((x == 0) & ((y < 0) | ((y == 0) & (z < 0))))
+        canonical = (pairs[:, 0] > pairs[:, 1]) | ((pairs[:, 0] == pairs[:, 1]) & negative)
+        keep = (unique & canonical) | missing
+        output: properties.Type = {}
+        for key, value in edge_info.items():
+            if not value.dim() or value.shape[0] != pairs.shape[0]:
+                output[key] = value
+                continue
+            half = value[keep]
+            if key == properties.edge_idx:
+                reverse = half.flip(1)
+            elif key in (properties.edge_diff, properties.cell_shift, properties.cell_displacements):
+                reverse = -half
+            else:
+                reverse = half
+            output[key] = torch.cat((half, reverse))
+        return output
+
     def forward(self, data: properties.Type) -> properties.Type:
         pbc = data.get(properties.pbc)
         if properties.cell in data and data[properties.positions].numel() and (pbc is None or bool(pbc.any())):
@@ -89,6 +127,8 @@ class NeighborListTransform(Transform):
         else:
             edge_info = self._simple_neighbor_list(data[properties.positions])
         edge_info = self._limit_neighbors(edge_info)
+        if self.symmetrize_edges:
+            edge_info = self._symmetrize_edges(edge_info)
         data.update(edge_info)
         edges = data[properties.edge_idx]
         data[properties.n_pairs] = edges.new_full((1,), edges.shape[0])
@@ -395,7 +435,8 @@ class NativeNeighborList(NeighborListTransform):
         return outputs
 
     def __repr__(self):
-        return f"{self.__class__.__name__}(cutoff={self.cutoff}, max_neighbors={self.max_neighbors}, return_distance={self.return_distance}, return_cell_displacements={self.return_cell_displacements}, num_threads={self.num_threads})"
+        symmetric = ", symmetrize_edges=True" if self.symmetrize_edges else ""
+        return f"{self.__class__.__name__}(cutoff={self.cutoff}, max_neighbors={self.max_neighbors}{symmetric}, return_distance={self.return_distance}, return_cell_displacements={self.return_cell_displacements}, num_threads={self.num_threads})"
         
 class Asap3NeighborList(NeighborListTransform):
     def __init__(
@@ -544,12 +585,13 @@ class BatchedCellList(NeighborListTransform):
         return_distance: bool = False,
         return_cell_displacements: bool = False,
         max_neighbors: Optional[int] = None,
+        symmetrize_edges: bool = False,
         max_candidates: int = 2_000_000,
         max_edges: Optional[int] = None,
         strict: bool = False,
         skin: float = 0.,
     ):
-        super().__init__(cutoff, requires_grad, return_distance, max_neighbors)
+        super().__init__(cutoff, requires_grad, return_distance, max_neighbors, symmetrize_edges)
         if not math.isfinite(cutoff) or cutoff <= 0:
             raise ValueError("cutoff must be a positive finite number")
         if max_candidates <= 0 or (max_edges is not None and max_edges < 0):
@@ -625,6 +667,10 @@ class BatchedCellList(NeighborListTransform):
             # Match Native's distance tie-break before returning live geometry.
             result[properties.edge_dist] = distance
         result = self._limit_neighbors(result)
+        if self.symmetrize_edges:
+            result = self._symmetrize_edges(result)
+            order = torch.argsort(result[properties.edge_idx][:, 0], stable=True)
+            result = {key: value[order] for key, value in result.items()}
         if self.requires_grad:
             result[properties.edge_diff].requires_grad_()
         if self.return_distance:
@@ -655,6 +701,7 @@ class BatchedCellList(NeighborListTransform):
             return_distance=self.return_distance,
             return_cell_displacements=self.return_cell_displacements,
             max_neighbors=self.max_neighbors,
+            symmetrize_edges=self.symmetrize_edges,
         )(data)
         if self.return_distance:
             graph[properties.edge_dist] = torch.linalg.vector_norm(graph[properties.edge_diff], dim=1)
@@ -675,6 +722,7 @@ class BatchNeighborList(nn.Module):
         return_cell_displacements: bool = False,
         *,
         max_neighbors: Optional[int] = None,
+        symmetrize_edges: bool = False,
         max_candidates: int = 2_000_000,
         max_edges: Optional[int] = None,
         strict: bool = False,
@@ -691,6 +739,7 @@ class BatchNeighborList(nn.Module):
                 "return_distance": return_distance,
                 "return_cell_displacements": return_cell_displacements,
                 "max_neighbors": max_neighbors,
+                "symmetrize_edges": symmetrize_edges,
             }
             if neighbor_list == 'Batched':
                 self.neighbor_list = BatchedCellList(
@@ -707,14 +756,14 @@ class BatchNeighborList(nn.Module):
             else:
                 raise ValueError(f"Unknown neighbor list method: {neighbor_list}")
         else:
-            if max_neighbors is not None:
-                raise ValueError("set max_neighbors on the provided transform")
+            if max_neighbors is not None or symmetrize_edges:
+                raise ValueError("set max_neighbors and symmetrize_edges on the provided transform")
             self.neighbor_list = neighbor_list
         self._configure_layout()
 
     def _configure_layout(self):
         self.is_batched = isinstance(self.neighbor_list, BatchedCellList)
-        self._sort_custom = type(self.neighbor_list) not in (
+        self._sort_custom = getattr(self.neighbor_list, "symmetrize_edges", False) or type(self.neighbor_list) not in (
             MatScipyNeighborList, TorchNeighborList, Asap3NeighborList, NativeNeighborList,
         )
 

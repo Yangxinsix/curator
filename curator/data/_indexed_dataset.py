@@ -53,7 +53,14 @@ def _edge_count(atoms, transform, writer):
     if writer is not None:
         pairs = _half_pairs(atoms, transform)
         n = 2 * pairs.count
-        if transform.max_neighbors is not None:
+        if transform.symmetrize_edges and transform.max_neighbors is not None:
+            # Completing a capped graph can add neighbors to full rows. Use
+            # exactly the replay policy when reserving static bucket capacity.
+            half = np.column_stack((pairs.i, pairs.j, pairs.offsets))
+            graph = dict(atoms)
+            _attach_edges(graph, half, transform)
+            n = len(graph[p.edge_idx])
+        elif transform.max_neighbors is not None:
             counts = np.bincount(np.concatenate((pairs.i, pairs.j)))
             n = int(np.minimum(counts, transform.max_neighbors).sum())
         return n, writer.append(pairs)
@@ -78,7 +85,10 @@ def _attach_edges(atoms, half, transform):
     graph = {p.edge_idx: edges, "_cell_shift": shifts,
              p.edge_diff: diff.to(pos.dtype), p.cell_displacements: offset.to(pos.dtype)}
     # Reuse exactly the ordering policy of the corresponding uncached transform.
-    atoms.update(transform._limit_neighbors(graph))
+    graph = transform._limit_neighbors(graph)
+    if transform.symmetrize_edges:
+        graph = transform._symmetrize_edges(graph)
+    atoms.update(graph)
     atoms[p.n_pairs] = torch.tensor([len(atoms[p.edge_idx])])
     if transform.requires_grad:
         atoms[p.edge_diff].requires_grad_()

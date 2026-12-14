@@ -327,3 +327,22 @@ def test_neighbor_cap_preserves_near_degenerate_shell_order(tmp_path, dtype, pos
     assert old.train_dataset.directory != cached.train_dataset.directory
     assert torch.equal(old.train_dataset[0][p.edge_idx],
                        legacy({p.positions: torch.from_numpy(pos)})[p.edge_idx])
+
+
+def test_cached_neighbor_completion_matches_replay_and_edge_budget(tmp_path):
+    from curator.data import NativeNeighborList
+
+    def setup(symmetric, **kwargs):
+        native = NativeNeighborList(cutoff=2.5, max_neighbors=1, symmetrize_edges=symmetric)
+        return make_dm(tmp_path, transforms=[native], **kwargs)
+
+    opts = dict(cache_dir=tmp_path / "cache", cache_topology=True)
+    full, cached, directed = setup(True), setup(True, **opts), setup(False, **opts)
+    assert cached.train_dataset.directory != directed.train_dataset.directory
+    assert cached.train_dataset.get_n_edges(0) > directed.train_dataset.get_n_edges(0)
+    for i in range(len(full.train_dataset)):
+        reference = full.train_dataset[i]
+        sample = cached.train_dataset[i]
+        assert cached.train_dataset.get_n_edges(i) == len(sample[p.edge_idx])
+        for key in (p.edge_idx, p.edge_diff, p.cell_shift, p.n_pairs):
+            torch.testing.assert_close(sample[key], reference[key])

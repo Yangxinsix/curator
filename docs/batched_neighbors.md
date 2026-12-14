@@ -45,6 +45,26 @@ Torch with `scatter_reduce_` for this optional path.
   distances depend on the current position and cell tensors, so gradients
   through continuous geometry are preserved.
 
+## Reverse edges
+
+To complete an external graph before padding, call
+`curator.data.EnsureBidirectionalEdges()(graph)`. The transform keeps the
+first copy of each directed edge, preserves values on existing reverses
+and appends missing reverses within the same structure. Supply integer
+`_cell_shift` for periodic inputs. Without shifts, matching uses exact
+Cartesian cell displacements or, if absent, exact edge vectors. The
+transform negates geometric vectors and edge forces, copies other
+registered edge fields, and accepts extra names in `antisymmetric_fields`.
+It updates `_n_pairs` and rebuilds `_edge_ptr` when present.
+
+When constructing a new Torch graph, pass `symmetrize_edges=True` to
+`NativeNeighborList`, `TorchNeighborList` or `BatchNeighborList` to use
+the union of both directions after nearest-neighbor selection. **Final
+degrees may exceed `max_neighbors`** because each endpoint receives the
+other endpoint's selected edges too. This option is off by default.
+When caching topology, pass the configured `NativeNeighborList` as the
+final dataset transform so the index records the completed edge counts.
+
 ## MD reuse
 
 For ASE, put the transform directly in the reader or the calculator's
