@@ -85,7 +85,7 @@ class _NativeCACEFunction(torch.autograd.Function):
 
 class _NativeCACEBackend(DescriptorBackend):
     family = "CACE"
-    version = 2
+    version = 3
 
     def support_reason(self, model: CACE, data: properties.Type, n_local: int | None) -> str:
         if not hasattr(torch, "func"):
@@ -273,6 +273,7 @@ class _NativeCACEBackend(DescriptorBackend):
         radial_mixing: torch.Tensor,
         atomic_bias: torch.Tensor,
         readout_parameters: tuple[torch.Tensor, ...],
+        *, edge_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         extension = self._load_extension()
         metadata = self._packed(model)
@@ -307,7 +308,8 @@ class _NativeCACEBackend(DescriptorBackend):
             atomic_bias,
             readout_parameters,
         )
-        edge_gradient, forces = extension.geometry_backward(
+        backward = extension.geometry_backward_edges if edge_only else extension.geometry_backward
+        edge_gradient, forces = backward(
             *arguments, density, descriptor_adjoint.contiguous()
         )
         return atomic, edge_gradient, forces, descriptor

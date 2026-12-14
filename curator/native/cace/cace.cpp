@@ -149,6 +149,7 @@ std::vector<torch::Tensor> descriptor(
       num_radial, l_max, num_angular_features, cosine_cutoff);
 }
 
+template <bool AtomicForces>
 std::vector<torch::Tensor> geometry_backward(
     const torch::Tensor& row_ptr,
     const torch::Tensor& centers,
@@ -205,13 +206,15 @@ std::vector<torch::Tensor> geometry_backward(
       term_indices, term_weights, term_outputs, term_orders, num_local, cutoff,
       radial_prefactor, cutoff_power, average_neighbors, num_raw_radial,
       num_radial, l_max, num_angular_features, cosine_cutoff, density,
-      descriptor_adjoint);
+      descriptor_adjoint, AtomicForces);
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("descriptor", &descriptor, "Native CACE descriptor evaluation");
-  module.def("geometry_backward", &geometry_backward,
+  module.def("geometry_backward_edges", &geometry_backward<false>,
+             "Evaluate CACE edge gradients without atomic scatter");
+  module.def("geometry_backward", &geometry_backward<true>,
              "Native CACE edge-gradient and force evaluation");
 }

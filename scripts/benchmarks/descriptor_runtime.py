@@ -1,4 +1,4 @@
-"""Single-GPU fixed-CSR replay for trusted Curator MTP and NEP Python exports.
+"""Single-GPU fixed-CSR replay for trusted Curator local descriptor exports.
 
 Example (from the repository root):
     python -m scripts.benchmarks.descriptor_runtime model.pth atoms.data \
@@ -31,8 +31,9 @@ from curator.core.artifacts import git_revision
 from curator.core.index import file_fingerprint
 from curator.core.topology import native_edges
 from curator.data import properties as p
-from curator.model import MTP
-from curator.model import mtp_backend, nep_backend
+from curator.model import ACE, CACE, MTP, NEP
+from curator.model import ace_backend, cace_backend, dpa4c_backend, mtp_backend, nep_backend
+from curator.model.dpa4c import DPA4C
 from curator.model.descriptor.cdesc import energy_transform
 from curator.model.descriptor.native import build_csr
 
@@ -133,7 +134,7 @@ def prepare(frames, rep, skin=None, *, neighbors="exact"):
     rows, centers, neighbor_idx, order = build_csr(torch.from_numpy(edge), n, n)
     if order is not None:
         raise RuntimeError("native_edges must return center-sorted rows")
-    if not isinstance(rep, MTP):
+    if isinstance(rep, NEP):
         if max(n, len(edge)) > torch.iinfo(torch.int32).max:
             raise ValueError("NEP explicit rows require int32 indices")
         rows, centers, neighbor_idx = rows.int(), centers.int(), neighbor_idx.int()
@@ -166,7 +167,7 @@ def bind_edge_kernel(rep, n, edge, diff, types):
 
         def run(frame, types):
             return kernel(frame.rows, frame.centers, frame.neighbors, frame.diff, types, *args)
-    else:
+    elif isinstance(rep, NEP):
         reason = nep_backend._support_reason(rep, data)
         if reason:
             raise ValueError(reason)
@@ -180,24 +181,50 @@ def bind_edge_kernel(rep, n, edge, diff, types):
         def run(frame, types):
             return kernel(frame.rows[:-1], rows, frame.centers, frame.neighbors,
                           frame.diff, types, *args)[:2]
+    else:
+        if isinstance(rep, ACE):
+            backend = ace_backend._NATIVE_BACKEND
+            args = (rep.linear_coefficients, rep.atomic_bias, n)
+        elif isinstance(rep, CACE):
+            backend = cace_backend._NATIVE_BACKEND
+            args = (n, rep.element_embedding.weight, rep.radial_mixing, rep.atomic_bias,
+                    tuple(rep.readout.parameters()))
+        elif isinstance(rep, DPA4C):
+            backend = dpa4c_backend._NATIVE_BACKEND
+            args = (n,)
+        else:
+            raise ValueError(f"Unsupported local descriptor {type(rep).__name__}")
+        reason = backend.support_reason(rep, data, n)
+        if reason:
+            raise ValueError(reason)
+
+        def run(frame, types):
+            return backend._extension_forward(
+                rep, frame.rows, frame.centers, frame.neighbors, frame.diff, types, *args, edge_only=True
+            )[:2]
 
     return run
 
 
 def bind_reference(rep, graph):
-    """Keep MTP's envelope and NEP's separate radial and angular cutoffs."""
-    if isinstance(rep, MTP):
+    """Use each model's own radial basis, cutoff and energy readout."""
+    if isinstance(rep, (ACE, MTP)):
         evaluate = rep._reference_from_geometry
         args = (rep.linear_coefficients, rep.atomic_bias)
-    else:
+    elif isinstance(rep, NEP):
         evaluate = rep._reference_atomic_outputs
         args = (*nep_backend._weights(rep), rep.avg_num_neighbors)
+    elif isinstance(rep, (CACE, DPA4C)):
+        evaluate = rep._reference_from_geometry
+        args = ()
+    else:
+        raise ValueError(f"Unsupported local descriptor {type(rep).__name__}")
 
     def run(frame):
         edge = torch.stack((frame.centers, frame.neighbors), 1).long() if graph.compact else graph.edge
         with torch.enable_grad():
             x = frame.diff.detach().requires_grad_()
-            energy, _ = evaluate(edge, x, graph.types, len(graph.types), *args)
+            energy = evaluate(edge, x, graph.types, len(graph.types), *args)[0]
             grad, = torch.autograd.grad(energy.sum(), x)
         return energy.detach(), grad
 
@@ -373,8 +400,9 @@ def benchmark(args):
         "timing_scope": [
             "Preloaded frames and fixed directed CSR. Excludes I/O, graph construction, compilation, "
             "parameter packing, transfers, integration, communication and LAMMPS write-back.",
-            "Native uses CDESC edge-only kernels (MTP int64 CSR, NEP int32 explicit rows). "
-            "Atom types are fixed and periodic images use local atom IDs.",
+            "Native uses edge kernels without atomic scatter (int64 CSR, NEP int32 explicit rows). "
+            "CACE uses Torch for its readout and descriptor derivative. Atom types are fixed "
+            "and periodic images use local atom IDs.",
             ("Geometry includes compaction and synchronization for the exact edge count."
              if graph.compact else
              "Geometry reuses the full CSR and updates only displacement vectors. "

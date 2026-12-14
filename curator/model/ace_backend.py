@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 class _NativeACEBackend(LinearDescriptorBackend):
     family = "ACE"
-    version = 2
+    version = 3
 
     def support_reason(self, model: ACE, data: properties.Type, n_local: int | None) -> str:
         reason = super().support_reason(model, data, n_local)
@@ -140,11 +140,13 @@ class _NativeACEBackend(LinearDescriptorBackend):
         linear_coefficients: torch.Tensor,
         atomic_bias: torch.Tensor,
         num_local: int,
-        *, need_edge: bool = True,
+        *, need_edge: bool = True, edge_only: bool = False,
     ):
         metadata = self._packed(model)
         basis = model.embeddings["radial"].basis
-        return self._load_extension().forward(
+        extension = self._load_extension()
+        invoke = extension.evaluate_edges if edge_only else extension.forward
+        return invoke(
             row_ptr,
             centers,
             neighbors,
