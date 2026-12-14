@@ -11,6 +11,8 @@ from .painn import Painn
 from .mtp import MTP
 from .nep import NEP
 from .dpa4c import DPA4C
+from .ace import ACE
+from .cace import CACE
 from .nequip import Nequip
 from .mace import MACE
 

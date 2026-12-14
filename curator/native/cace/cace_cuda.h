@@ -1,0 +1,60 @@
+#pragma once
+#include <ATen/core/Tensor.h>
+#include <vector>
+
+// Rows may refer to fewer valid edges than the allocated buffer capacity.
+// LAMMPS consumes dE/d(edge_diff) and scatters forces and virials itself.
+std::vector<at::Tensor> cace_descriptor_cuda(
+    const at::Tensor& row_ptr,
+    const at::Tensor& centers,
+    const at::Tensor& neighbors,
+    const at::Tensor& edge_diff,
+    const at::Tensor& atom_types,
+    const at::Tensor& radial_weights,
+    const at::Tensor& element_embedding,
+    const at::Tensor& radial_mixing,
+    const at::Tensor& cartesian_exponents,
+    const at::Tensor& angular_degrees,
+    const at::Tensor& term_indices,
+    const at::Tensor& term_weights,
+    const at::Tensor& term_outputs,
+    const at::Tensor& term_orders,
+    int64_t num_local,
+    double cutoff,
+    double radial_prefactor,
+    double cutoff_power,
+    double average_neighbors,
+    int64_t num_raw_radial,
+    int64_t num_radial,
+    int64_t l_max,
+    int64_t num_angular_features,
+    bool cosine_cutoff);
+
+std::vector<at::Tensor> cace_geometry_backward_cuda(
+    const at::Tensor& row_ptr,
+    const at::Tensor& centers,
+    const at::Tensor& neighbors,
+    const at::Tensor& edge_diff,
+    const at::Tensor& atom_types,
+    const at::Tensor& radial_weights,
+    const at::Tensor& element_embedding,
+    const at::Tensor& radial_mixing,
+    const at::Tensor& cartesian_exponents,
+    const at::Tensor& angular_degrees,
+    const at::Tensor& term_indices,
+    const at::Tensor& term_weights,
+    const at::Tensor& term_outputs,
+    const at::Tensor& term_orders,
+    int64_t num_local,
+    double cutoff,
+    double radial_prefactor,
+    double cutoff_power,
+    double average_neighbors,
+    int64_t num_raw_radial,
+    int64_t num_radial,
+    int64_t l_max,
+    int64_t num_angular_features,
+    bool cosine_cutoff,
+    const at::Tensor& density,
+    const at::Tensor& descriptor_adjoint,
+    bool compute_atomic_forces = true);
