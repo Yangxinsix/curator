@@ -39,6 +39,10 @@ def trees(tmp_path, monkeypatch):
         _write(target / name, "original\n")
         patch += f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-original\n+modified\n"
     _write(root / MANIFEST["patches"][0], patch)
+    name = "src/KOKKOS/fix_nh_kokkos.cpp"
+    _write(target / name, "upstream\n")
+    _write(root / MANIFEST["optional_patches"]["kokkos_lightweight"],
+           f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-upstream\n+hinted\n")
     return root, target
 
 
@@ -96,20 +100,35 @@ def test_preflight_rejects_inconsistent_tree_before_writes(trees, conflict):
     assert (target / "src/KOKKOS/mliap_data_kokkos.cpp").read_text() == "original\n"
 
 
-def test_spack_patch_matches_manual_install(trees, tmp_path):
+def test_lightweight_patch_is_optional_idempotent_and_preflighted(trees):
+    root, target = trees
+    source = target / "src/KOKKOS/fix_nh_kokkos.cpp"
+    source.write_text("incompatible\n")
+    assert _install(root, target, "--kokkos-lightweight", check=False).returncode
+    assert (target / "src/comm_brick.cpp").read_text() == "original\n"
+    _install(root, target)
+    assert source.read_text() == "incompatible\n"
+    source.write_text("upstream\n")
+    for _ in range(2):
+        _install(root, target, "--kokkos-lightweight")
+        assert source.read_text() == "hinted\n"
+
+
+@pytest.mark.parametrize("options", [[], ["--kokkos-lightweight"]])
+def test_spack_patch_matches_manual_install(trees, tmp_path, options):
     root, target = trees
     archive, spack = tmp_path / "source.tar", tmp_path / "spack"
     with tarfile.open(archive, "w") as tar:
         tar.add(target, arcname="lammps")
     expected = tmp_path / "expected"
     shutil.copytree(target, expected)
-    _install(root, expected)
+    _install(root, expected, *options)
     recipe = spack / "package.py"
     _write(recipe, 'patch("test.patch", sha256="' + "0" * 64 + '")\n')
     build = [
         "bash", INTERFACE / "spack/rebuild_curator_pytorch_patch.sh",
         "--python-exe", sys.executable, "--lammps-tarball", archive, "--spack-package-dir", spack,
-        "--curator-root", root, "--patch-name", "test.patch",
+        "--curator-root", root, "--patch-name", "test.patch", *options,
     ]
     subprocess.run(build, check=True)
     patch = spack / "test.patch"
@@ -148,7 +167,13 @@ def test_sdist_installs_the_same_sources_as_a_checkout(tmp_path):
     source = tmp_path / "source"
     required = {entry["source"] for entry in MANIFEST["files"]}
     required.update(MANIFEST["patches"])
+    required.update(MANIFEST["optional_patches"].values())
+    required.update(f"interface/cmake/profiles/{name}.cmake" for name in ("common", "cpu", "cuda-sm80", "cuda-sm86"))
+    required.update(f"interface/modulefiles/lammps/curator-unified-{name}" for name in ("cpu", "sm80", "sm86"))
     required.update({
+        "interface/modulefiles/lammps/.curator-native.tcl", "docs/lammps/hhu-build.md",
+        "scripts/build_lammps_hhu.sh", "scripts/lammps_hhu.sh", "scripts/lammps_hhu_common.sh",
+        "scripts/lammps_hhu_native.sh",
         "interface/sources.json", "interface/build_patch.py", "interface/install_lammps.py",
         "interface/patch_lammps.sh", "interface/spack/rebuild_curator_pytorch_patch.sh",
     })

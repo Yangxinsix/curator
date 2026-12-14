@@ -1,6 +1,7 @@
 {
   "version": 1,
   "patches": ["interface/patches/lammps-kokkos.patch"],
+  "optional_patches": {"kokkos_lightweight": "interface/patches/lammps-kokkos-lightweight.patch"},
   "files": [
     {"source": "interface/curator_cuda.h", "destination": "src/CURATOR/curator_cuda.h", "module": "core"},
     {"source": "interface/pair_curator.cpp", "destination": "src/CURATOR/pair_curator.cpp", "module": "core"},

@@ -225,6 +225,10 @@ a valid owner mapping when ghost endpoints occur.
 
 ## Build LAMMPS
 
+The [cluster build guide](../docs/lammps/hhu-build.md) provides reusable
+CPU, SM80 and SM86 CMake configurations, optional Kokkos launch hints,
+container and native launchers, and Environment Modules for these builds.
+
 The tested source is LAMMPS `stable_22Jul2025_update3`. Use a clean, writable
 copy and a new build directory. The installer updates the LAMMPS source tree
 in place from [the source inventory](sources.json). Use the same Python
