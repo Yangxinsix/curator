@@ -89,8 +89,11 @@ def install(root: Path, target: Path, symlink: bool = False, *, kokkos_lightweig
             dest.unlink()
         if symlink:
             dest.symlink_to(source)
-        else:
-            shutil.copy2(source, dest)
+        elif not dest.is_file() or source.read_bytes() != dest.read_bytes():
+            # A source archive can predate the compiled objects. Give changed
+            # files a fresh mtime so Ninja sees upgrades, and leave unchanged
+            # files alone to preserve incremental builds.
+            shutil.copy(source, dest)
         installed.append(entry["destination"])
     if configured != cmake.read_text():
         cmake.write_text(configured)

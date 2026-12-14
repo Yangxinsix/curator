@@ -85,6 +85,24 @@ def test_install_is_repeatable_and_supports_symlinks(trees):
         assert cmake.index("include(Packages/Curator)") < cmake.index("GenerateStyleHeaders")
 
 
+def test_incremental_install_refreshes_only_changed_files(trees):
+    root, target = trees
+    _install(root, target)
+    entry = next(e for e in MANIFEST["files"] if e["source"].endswith("/curator_cdesc.cpp"))
+    source, installed = root / entry["source"], target / entry["destination"]
+    # Simulate a checkout older than the compiled objects, even with equal
+    # source and installed file sizes and timestamps.
+    source.write_bytes(b"x" * installed.stat().st_size)
+    for path in (source, installed):
+        os.utime(path, (10, 10))
+    _install(root, target)
+    assert installed.read_bytes() == source.read_bytes()
+    assert installed.stat().st_mtime > 10
+    os.utime(installed, (20, 20))
+    _install(root, target)
+    assert installed.stat().st_mtime == 20
+
+
 def test_upgrade_installs_only_new_kokkos_bridge(trees):
     root, target = trees
     _install(root, target)
