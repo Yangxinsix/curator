@@ -1,46 +1,37 @@
-# Spack Patch Helpers
+# Rebuild the Curator patch for Spack
 
-This directory exists so users can manage the CURATOR LAMMPS patch without digging into editor-specific or agent-specific tooling.
+Use a Curator checkout or unpacked source distribution and a **clean**
+LAMMPS `stable_22Jul2025_update3` tarball matching your recipe. The Python
+wheel omits this installer. The helper uses Bash, GNU `diff`, `patch` and
+Python with the `tarfile` data extraction filter. We tested Python 3.12.
 
-## Files
-
-- `rebuild_curator_pytorch_patch.sh`: rebuilds `curator_pytorch.patch` from the files under `interface/`
-
-## What This Script Assumes
-
-You already have:
-
-- a local Spack repo that contains `packages/lammps/package.py`
-- a LAMMPS source tarball
-- a CURATOR checkout
-
-## Typical Usage
+Set `CURATOR_ROOT` to the directory containing `interface/` and `curator/`,
+`LAMMPS_TARBALL` to the archive, and `SPACK_PACKAGE_DIR` to the directory
+containing the local LAMMPS `package.py`.
 
 ```bash
-bash "${CURATOR_ROOT}/interface/spack/rebuild_curator_pytorch_patch.sh" \
-  --lammps-tarball "${LAMMPS_TARBALL}" \
-  --spack-package-dir "${SPACK_REPO}/packages/lammps" \
-  --python-exe "${PYTHON_EXE}"
+bash "$CURATOR_ROOT/interface/spack/rebuild_curator_pytorch_patch.sh" \
+  --python-exe "${PYTHON_EXE:-python3}" \
+  --lammps-tarball "$LAMMPS_TARBALL" \
+  --spack-package-dir "$SPACK_PACKAGE_DIR"
 ```
 
-The script will:
+The [builder](../build_patch.py) runs the [manual installer](../install_lammps.py)
+on a temporary copy, generates a `-p1` patch, applies it to a clean copy and
+compares every managed file byte for byte. Both single-directory and
+rootless archives work. An already patched archive fails before publication.
 
-1. unpack the LAMMPS tarball
-2. copy the CURATOR interface files into the unpacked source tree
-3. regenerate `curator_pytorch.patch`
-4. run `patch --dry-run`
-5. update the patch `sha256` in `package.py` if it finds the expected patch entry
+The default output is `curator_pytorch.patch`. The helper updates the first
+matching `patch(..., sha256=...)` declaration with a literal 64-digit lowercase
+hex digest. Check the printed SHA256 against your recipe. Add the declaration
+yourself if missing. Rebuild whenever [the manifest](../sources.json) or
+its inputs change. `--patch-name` selects a different filename.
+`--override-root` accepts only paths managed by the installer, relative to
+the LAMMPS source root.
 
-## Canonical CURATOR Sources
+Pass `--kokkos-lightweight` to include the optional [Kokkos NPT launch
+hints](../../docs/lammps/hhu-build.md#direct-cmake-build). The manual
+installer accepts the same switch.
 
-These are the files the script treats as the source of truth:
-
-- `interface/pair_curator.cpp`
-- `interface/pair_curator.h`
-- `interface/compute_uncertainty.cpp`
-- `interface/compute_uncertainty.h`
-- `interface/ML-IAP/mliap_data.cpp`
-- `interface/ML-IAP/mliap_data.h`
-- `interface/ML-IAP/mliap_unified_couple.pyx`
-
-Optional extra overrides can still live outside `interface/`, but the default user-facing workflow should start here.
+See the [recipe guide](../SPACK_INSTALL_LAMMPS_CURATOR.md) and
+[command sequence](../SPACK_INSTALL_LAMMPS_CURATOR_COMMANDS.md).

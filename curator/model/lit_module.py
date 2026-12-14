@@ -3,13 +3,15 @@ import os
 from torch import nn
 from typing import List, Optional, Dict, Type, Any, Union, Tuple
 from curator.data import properties
+from curator.core.training import validate_scheduler_interval
+from curator.core.validation import summarize
 from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
+from curator.train.reduction import EpochSummary, combine_losses, loss_fn, normalized_labels
 import warnings
 import pytorch_lightning as pl
 from omegaconf import DictConfig
 import logging
-from collections import OrderedDict
 from ase.data import atomic_numbers, chemical_symbols
 
 logger = logging.getLogger(__name__)    # console output
@@ -23,7 +25,7 @@ from curator.model.base import (
     ParameterGroup,
     collect_unique_parameters,
 )
-from curator.layer._painn_update import PainnUpdate
+from curator.layer import DirectForceOutput, PainnUpdate
 from curator.layer.wrappers import collect_adapter_parameter_groups, get_model_wrapper_config
 
 class LitNNP(pl.LightningModule):
@@ -42,6 +44,7 @@ class LitNNP(pl.LightningModule):
         debug_rescale: bool = False,
         debug_rescale_path: Optional[str] = None,
         *args,
+        scheduler_interval: str = "auto",
         **kwargs,
     ) -> None:
         """ Base class for neural network potentials using PyTorch Lightning.
@@ -52,6 +55,7 @@ class LitNNP(pl.LightningModule):
             optimizer (Type[torch.optim.Optimizer]): Optimizer
             scheduler (Optional[Type], optional): Scheduler. Defaults to None.
             scheduler_monitor (Optional[str], optional): Scheduler monitor. Defaults to None.
+            scheduler_interval: Use engine defaults or advance at step, epoch or validation.
             warmup_steps (int, optional): Warmup steps. Defaults to 0.
         """
         super().__init__()
@@ -61,6 +65,8 @@ class LitNNP(pl.LightningModule):
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.scheduler_monitor = scheduler_monitor
+        validate_scheduler_interval(scheduler_interval)
+        self.scheduler_interval = scheduler_interval
         self._validation_scheduler = None
         self.warmup_steps = warmup_steps
         self.save_entire_model = save_entire_model
@@ -71,6 +77,9 @@ class LitNNP(pl.LightningModule):
         self._rescale_debug_logger = self._init_rescale_debug_logger()
         logger.debug(" ".join([f'{output.name.capitalize()} loss weight: {output.loss_weight}'for output in self.outputs]))
         self._domain_loss_scales = {}
+        self._summaries = {}
+        self._pending_batches = []
+        self._optimizer_updated = True
 
         # metrics related things
         self.metric_names_initialized = False          # for first batch
@@ -89,6 +98,10 @@ class LitNNP(pl.LightningModule):
         if stage == "fit":
             if not self.model._initialized:
                 self.model.initialize_modules(self.trainer.datamodule)
+            # A fine-tuning checkpoint can arrive in eval mode. Its forward
+            # must produce normalized outputs before comparison with labels.
+            self.train()
+        if stage in ("fit", "validate", "test"):
             self.rescale_layers = []
             for layer in self.model.output_modules:
                 if hasattr(layer, "unscale"):
@@ -102,19 +115,12 @@ class LitNNP(pl.LightningModule):
         logger.debug(f"Model parameters: {sum(p.numel() for p in self.model.parameters() if p.requires_grad):,d}")
     
     def loss_fn(self, pred: Dict, batch: Dict, subset: str):
-        loss_dict = OrderedDict()
-        loss_dict[subset + '_total_loss'] = 0.0
-        num_obs_dict = OrderedDict()
-        num_obs_dict[subset + '_total_loss'] = 1
-        for output in self.outputs:
-            key = subset + '_' + output.name + '_loss'
-            loss_dict[key], num_obs_dict[key] = output.calculate_loss(pred, batch, True)
-            loss_scale = self._loss_scale_factor(output, batch)
-            if loss_scale != 1.0:
-                loss_dict[key] = loss_dict[key] * loss_scale
-            loss_dict[subset + '_total_loss'] += loss_dict[key]
-            
-        return loss_dict, num_obs_dict
+        return loss_fn(self.outputs, pred, batch, subset, scale_factor=self._loss_scale_factor)
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        mark_consumed = getattr(getattr(self.trainer, "datamodule", None), "mark_consumed", None)
+        if callable(mark_consumed):
+            mark_consumed()
 
     def _is_combined_batch(self, batch: Dict) -> bool:
         if not isinstance(batch, dict):
@@ -122,22 +128,6 @@ class LitNNP(pl.LightningModule):
         if properties.n_atoms in batch:
             return False
         return all(isinstance(v, dict) for v in batch.values())
-
-    def _apply_batch_weight(self, loss_dict: Dict, num_obs_dict: Dict, batch: Dict) -> None:
-        weight = self._get_batch_weight(batch)
-        if weight == 1.0:
-            return
-        for k in list(loss_dict.keys()):
-            loss_dict[k] = loss_dict[k] * weight
-
-    def _get_batch_weight(self, batch: Dict) -> float:
-        weight = batch.get("weight", 1.0)
-        if torch.is_tensor(weight):
-            return float(weight.mean().item())
-        try:
-            return float(weight)
-        except Exception:
-            return 1.0
 
     def _build_domain_loss_scales(self) -> Dict[str, Dict[str, float]]:
         scales_by_domain: Dict[str, Dict[str, float]] = {}
@@ -161,6 +151,10 @@ class LitNNP(pl.LightningModule):
             else:
                 val = float(val) if val is not None else 1.0
             scale_map[str(key)] = val
+        for key in getattr(module, "energy_derivatives", []):
+            scale_map[key] = scale_map.get(properties.energy, 1.0)
+        for key in getattr(module, "force_derivatives", []):
+            scale_map[key] = scale_map.get(properties.forces, 1.0)
         return scale_map
 
     def _get_domain_id(self, batch: Dict) -> str:
@@ -186,6 +180,8 @@ class LitNNP(pl.LightningModule):
         dom = self._get_domain_id(batch)
         scale_map = self._domain_loss_scales.get(dom) or self._domain_loss_scales.get("0") or {}
         key = output.target_property or output.name
+        if output.prediction_property == properties.energy_gradient_forces:
+            key = output.prediction_property
         scale = scale_map.get(key, None)
         if scale is None or scale == 0:
             return 1.0
@@ -241,219 +237,186 @@ class LitNNP(pl.LightningModule):
         self._debug_rescale_logged["test"] = False
         self._write_log_only(self._format_header(include_loader=True))
     
-    def training_step(self, batch: Dict, batch_idx: List[int]) -> torch.Tensor:
-        if self._is_combined_batch(batch):
-            total_loss = torch.tensor(0.0, device=self.device)
-            total_num = 0
-            for idx, sub_batch in enumerate(batch.values()):
-                if sub_batch is None:
+    def _summary(self, stage, loader_idx):
+        bucket = self._summaries.setdefault(stage, {})
+        if loader_idx not in bucket:
+            bucket[loader_idx] = EpochSummary(self.outputs, stage, device=self.device)
+        return bucket[loader_idx]
+
+    def _log_step(self, stage, loader_idx, batch_idx, losses, counts, metrics):
+        self._summary(stage, loader_idx).update(losses, counts)
+        self.log_head(losses, metrics, stage)
+        if batch_idx % self.trainer.log_every_n_steps:
+            return
+        suffix = "" if loader_idx is None else f"/dataloader_idx_{loader_idx}"
+        for key, value in {**losses, **metrics}.items():
+            self.log(
+                f"{key}_step{suffix}", value, batch_size=1,
+                on_step=True, on_epoch=False, add_dataloader_idx=False,
+                prog_bar=(key == "train_total_loss"),
+            )
+        values = self._format_metric_values(stage, losses, metrics)
+        self._write_log_only(self._format_row(
+            self.current_epoch, batch_idx, self._loader_label(loader_idx or 0), values,
+        ))
+
+    def _log_epoch(self, stage):
+        summaries = self._summaries.pop(stage, {})
+        totals = []
+        physical = {}
+        logged = {}
+        if stage == "val" and summaries and None not in summaries:
+            modules = self.trainer.datamodule.domain_modules
+            domains = [(str(name), len(dm.val_dataset)) for name, dm in modules.items()
+                       if dm.val_dataset is not None]
+        for idx, state in summaries.items():
+            suffix = "" if idx is None else f"/dataloader_idx_{idx}"
+            values = state.compute()
+            if stage == "val":
+                domain = "default" if idx is None else domains[idx][0]
+                physical[domain] = state.physical_totals()
+            for name, value in values.items():
+                if stage == "val":
+                    logged[name + suffix] = value
+                self.log(
+                    f"{name}{suffix}", value, on_step=False, on_epoch=True,
+                    add_dataloader_idx=False, batch_size=1,
+                )
+            totals.append(values[f"{stage}_total_loss"])
+        if stage == "train" and summaries and None not in summaries:
+            # max_size_cycle contributes one weighted objective per domain.
+            self.log("train_total_loss", sum(totals), on_epoch=True, batch_size=1)
+        if physical and None not in summaries:
+            # Keep the historical structure-weighted objective for old monitors.
+            sizes = [domains[idx][1] for idx in summaries]
+            if sum(sizes):
+                logged["val_total_loss"] = sum(v * n for v, n in zip(totals, sizes)) / sum(sizes)
+                logged["val_total_count"] = sum(logged[f"val_total_count/dataloader_idx_{idx}"] for idx in summaries)
+                self.log("val_total_loss", logged["val_total_loss"], on_epoch=True, batch_size=1)
+        if stage == "val":
+            # Keep only this validation. Lightning's callback_metrics can still
+            # contain a score from a previous pass if a label disappeared.
+            self.validation_metrics = {}
+            if logged:
+                values = torch.stack([v.detach().double().reshape(()) for v in logged.values()]).tolist()
+                self.validation_metrics.update(zip(logged, values))
+            scores = summarize(physical)
+            self.validation_metrics.update(scores)
+            for name, value in scores.items():
+                self.log(name, totals[0].new_tensor(value, dtype=torch.float64),
+                         on_step=False, on_epoch=True, add_dataloader_idx=False, batch_size=1)
+
+    def training_step(self, batch: Dict, batch_idx: int) -> torch.Tensor:
+        # Each loader/domain contributes a separate objective. Within a domain
+        # normalize the full optimizer step, including short accumulation tails.
+        accumulation = self.trainer.accumulate_grad_batches
+        self._pending_batches.append((batch_idx, batch))
+        self._optimizer_updated = False
+        if (batch_idx + 1) % accumulation and not self.trainer.is_last_batch:
+            # Validation can swap EMA weights before this logical step ends.
+            # Buffer inputs, never an autograd graph tied to the old weights.
+            # DDP expects a scalar even on a no-sync microbatch.
+            return torch.zeros((), device=self.device, requires_grad=True)
+
+        by_domain = {}
+        for index, microbatch in self._pending_batches:
+            combined = self._is_combined_batch(microbatch)
+            parts = enumerate(microbatch.values()) if combined else [(None, microbatch)]
+            for idx, part in parts:
+                if part is None:
                     continue
-                loss_dict, num_abs_dict, batch_metrics = self._train_step_single(sub_batch)
-                total_loss = total_loss + loss_dict["train_total_loss"]
-                total_num += num_abs_dict.get("train_total_loss", 0)
+                losses, counts, metrics = self._train_step_single(
+                    part, loader_idx=idx, checkpoint=accumulation > 1,
+                )
+                self._log_step("train", idx, index, losses, counts, metrics)
+                by_domain.setdefault(idx, []).append((losses, counts))
+        self._pending_batches.clear()
+        if accumulation == 1 and self.trainer.world_size == 1:
+            domain_losses = [parts[0] for parts in by_domain.values()]
+        else:
+            domain_losses = [combine_losses(parts, "train", sync=True)
+                             for parts in by_domain.values()]
+        count = sum(counts["train_total_loss"] for _, counts in domain_losses)
+        self._optimizer_updated = bool(count > 0)
+        total = sum(loss["train_total_loss"] for loss, _ in domain_losses)
+        # Lightning divides by the configured factor, including a short tail.
+        return total * accumulation
 
-                for k in loss_dict.keys():
-                    key = f"{k}/dataloader_idx_{idx}"
-                    self.log(
-                        key,
-                        loss_dict[k].detach().cpu().item(),
-                        batch_size=max(1, num_abs_dict.get(k, 1)),
-                        on_step=True,
-                        on_epoch=True,
-                        prog_bar=False,
-                        sync_dist=True,
-                        add_dataloader_idx=False,
-                    )
-                log_metrics = {f"{k}/dataloader_idx_{idx}": v for k, v in batch_metrics.items()}
-                self.log_dict(log_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True, add_dataloader_idx=False)
+    def on_before_optimizer_step(self, optimizer):
+        if not self._optimizer_updated:
+            # A zero gradient still changes momentum and AdamW decay. A globally
+            # empty objective must leave the optimizer and EMA state untouched.
+            optimizer.zero_grad(set_to_none=True)
 
-                display_loss = dict(loss_dict)
-                display_metrics = dict(batch_metrics)
-                self.log_head(display_loss, display_metrics, "train")
-                if batch_idx % self.trainer.log_every_n_steps == 0:
-                    values = self._format_metric_values("train", display_loss, display_metrics)
-                    self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(idx), values))
+    def lr_scheduler_step(self, scheduler, metric):
+        # Lightning advances global_step even when a window has no labels.
+        if self.scheduler_interval == "step" and not self._optimizer_updated:
+            return
+        super().lr_scheduler_step(scheduler, metric)
 
-            self.log(
-                "train_total_loss",
-                total_loss.detach().cpu().item(),
-                batch_size=max(1, total_num),
-                on_step=True,
-                on_epoch=True,
-                prog_bar=True,
-                sync_dist=True,
-            )
-            return total_loss
+    def _train_step_single(self, batch: Dict, *, loader_idx=None, checkpoint=False):
+        if checkpoint:
+            # Retain inputs and replay activations, not an entire set of
+            # higher-order force graphs, during gradient accumulation.
+            from torch.utils.checkpoint import checkpoint as recompute
+            pred = recompute(self.model, batch, use_reentrant=False)
+        else:
+            pred = self.model(batch)
+        return self._step(pred, batch, "train", loader_idx)
 
-        loss_dict, num_abs_dict, batch_metrics = self._train_step_single(batch)
-
-        for k in loss_dict.keys():
-            self.log(
-                k,
-                loss_dict[k].detach().cpu().item(),
-                batch_size=max(1, num_abs_dict[k]),
-                on_step=True,
-                on_epoch=True,
-                prog_bar=(k == "train_total_loss"),
-                sync_dist=True,
-            )
-        self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
-
-        self.log_head(loss_dict, batch_metrics, 'train')
-
-        if batch_idx % self.trainer.log_every_n_steps == 0:
-            values = self._format_metric_values("train", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(0), values))
-
-        return loss_dict['train_total_loss']
-
-    def _train_step_single(self, batch: Dict) -> Tuple[Dict, Dict, Dict]:
-        pred = self.model(batch)
-        pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
-
-        debug = self._should_debug_rescale("train")
+    def _step(self, pred, batch, stage, loader_idx):
+        pred.update({k: v for k, v in batch.items() if k not in pred})
+        debug = self._should_debug_rescale(stage)
         if debug:
-            self._log_rescale_debug("train", batch=batch, pred=pred, note="pre-unscale")
+            self._log_rescale_debug(stage, batch=batch, pred=pred, note="pre-unscale")
 
-        unscaled_batch = batch
-        for layer in self.rescale_layers:
-            unscaled_batch = layer.unscale(unscaled_batch, force_process=True)
+        # The training model emits normalized predictions. Evaluation and
+        # physical metrics use calibrated values. Always normalize labels once.
+        normalized_batch = normalized_labels(batch, self.outputs, self.rescale_layers)
+        normalized_pred = pred
+        if stage != "train":
+            for layer in self.rescale_layers:
+                normalized_pred = layer.unscale(normalized_pred, force_process=True)
         if debug:
-            self._log_rescale_debug("train", batch=unscaled_batch, pred=pred, note="post-unscale")
-        loss_dict, num_abs_dict = self.loss_fn(pred, unscaled_batch, 'train')
-        self._apply_batch_weight(loss_dict, num_abs_dict, batch)
-
-        scaled_pred = pred
-        for layer in self.rescale_layers[::-1]:
-            scaled_pred = layer.scale(scaled_pred, force_process=True)
-        if debug:
-            self._log_rescale_debug("train", batch=unscaled_batch, pred=scaled_pred, note="post-scale")
-
-        batch_metrics = {}
+            self._log_rescale_debug(stage, batch=normalized_batch, pred=normalized_pred, note="post-unscale")
+        losses, counts = loss_fn(self.outputs, normalized_pred, normalized_batch, stage,
+                                 scale_factor=self._loss_scale_factor, sync=False)
+        if stage == "train":
+            for layer in reversed(self.rescale_layers):
+                pred = layer.scale(pred, force_process=True)
+            if debug:
+                self._log_rescale_debug(stage, batch=normalized_batch, pred=pred, note="post-scale")
+        summary = self._summary(stage, loader_idx)
+        metrics = {}
         for output in self.outputs:
-            batch_metrics.update(output.calculate_metrics(scaled_pred, batch, 'train'))
+            # Lightning tracks epochs per stage/domain, independently of train().
+            output.reset_loss()
+            metrics.update(output.calculate_metrics(
+                pred, batch, stage, metrics=summary.metrics.get(output.name), physical=summary.physical,
+            ))
+        return losses, counts, metrics
 
-        return loss_dict, num_abs_dict, batch_metrics
+    def _evaluation_step(self, batch, batch_idx, stage, dataloader_idx):
+        multi = hasattr(getattr(self.trainer, "datamodule", None), "domain_modules")
+        idx = dataloader_idx if multi else None
+        losses, counts, metrics = self._step(self.model(batch), batch, stage, idx)
+        self._log_step(stage, idx, batch_idx, losses, counts, metrics)
+        return losses[f"{stage}_total_loss"]
 
-    # no combined helper; keep training_step logic inline for clarity
+    def validation_step(self, batch: Dict, batch_idx: int, dataloader_idx: int = 0):
+        return self._evaluation_step(batch, batch_idx, "val", dataloader_idx)
 
-    def validation_step(self, batch: Dict, batch_idx: List[int], dataloader_idx: int = 0) -> torch.Tensor:
-        pred = self.model(batch)
-        pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
+    def test_step(self, batch: Dict, batch_idx: int, dataloader_idx: int = 0):
+        return self._evaluation_step(batch, batch_idx, "test", dataloader_idx)
 
-        debug = self._should_debug_rescale("val")
-        if debug:
-            self._log_rescale_debug("val", batch=batch, pred=pred, note="pre-unscale")
-        
-        # calculate loss, metrics
-        # both batch and pred need to be normalized for calculating loss in validation mode
-        unscaled_batch, unscaled_pred = batch, pred
-        for layer in self.rescale_layers:
-            unscaled_batch = layer.unscale(unscaled_batch, force_process=True)
-            unscaled_pred = layer.unscale(unscaled_pred, force_process=True)
-        if debug:
-            self._log_rescale_debug("val", batch=unscaled_batch, pred=unscaled_pred, note="post-unscale")
-        loss_dict, num_abs_dict = self.loss_fn(unscaled_pred, unscaled_batch, 'val')
-        self._apply_batch_weight(loss_dict, num_abs_dict, batch)
-        for k in loss_dict.keys():
-            self.log(
-                k,
-                loss_dict[k].detach().cpu().item(),
-                batch_size=num_abs_dict[k],
-                on_step=True,
-                on_epoch=True,
-                prog_bar=False,
-                sync_dist=True,
-            )
-        
-        # nothing need to be scaled for calculating metrics        
-        batch_metrics = {}
-        for output in self.outputs:
-            batch_metrics.update(output.calculate_metrics(pred, batch, 'val'))
-        self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
-        
-        # get metric names for first epoch
-        self.log_head(loss_dict, batch_metrics, 'val')
-        
-        # logging metrics to console
-        if batch_idx % self.trainer.log_every_n_steps == 0:
-            values = self._format_metric_values("val", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(dataloader_idx), values))
-        
-        return loss_dict['val_total_loss']
-    
-    def test_step(self, batch: Dict, batch_idx: List[int], dataloader_idx: int = 0) -> torch.Tensor:
-        pred = self.model(batch)
-        pred.update({k: v for k, v in batch.items() if k not in pred.keys()})
-
-        debug = self._should_debug_rescale("test")
-        if debug:
-            self._log_rescale_debug("test", batch=batch, pred=pred, note="pre-unscale")
-        
-        # calculate loss, metrics
-        # both targets and pred need to be normalized for calculating loss in validation mode
-        unscaled_batch, unscaled_pred = batch, pred
-        for layer in self.rescale_layers:
-            unscaled_targets = layer.unscale(unscaled_batch, force_process=True)
-            unscaled_pred = layer.unscale(unscaled_pred, force_process=True)
-        if debug:
-            self._log_rescale_debug("test", batch=unscaled_targets, pred=unscaled_pred, note="post-unscale")
-        loss_dict, num_abs_dict = self.loss_fn(unscaled_pred, unscaled_targets, 'test')
-        self._apply_batch_weight(loss_dict, num_abs_dict, batch)
-        for k in loss_dict.keys():
-            self.log(
-                k,
-                loss_dict[k].detach().cpu().item(),
-                batch_size=num_abs_dict[k],
-                on_step=True,
-                on_epoch=True,
-                prog_bar=False,
-                sync_dist=True,
-            )
-               
-        batch_metrics = {}
-        for output in self.outputs:
-            batch_metrics.update(output.calculate_metrics(pred, batch, 'test'))
-        self.log_dict(batch_metrics, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
-        
-        # logging metrics to console
-        if batch_idx % self.trainer.log_every_n_steps == 0:
-            values = self._format_metric_values("test", loss_dict, batch_metrics)
-            self._write_log_only(self._format_row(self.current_epoch, batch_idx, self._loader_label(dataloader_idx), values))
-        
-        return loss_dict['test_loss']
-    
     def on_train_epoch_end(self):
-        pass
-    
+        self._log_epoch("train")
+
     def on_validation_epoch_end(self):
+        self._log_epoch("val")
         if self.trainer.sanity_checking:
             return
-        
-        # used for monitoring total loss in multi-domain training
-        dm = getattr(self.trainer, "datamodule", None)
-        if dm is not None and hasattr(dm, "domain_modules"):
-            metrics = self.trainer.callback_metrics
-            total = 0.0
-            weight_sum = 0.0
-            domain_to_id = getattr(dm, "domain_to_id", {})
-            for name, module in dm.domain_modules.items():
-                dom_id = domain_to_id.get(name)
-                if dom_id is None or module.val_dataset is None:
-                    continue
-                key = f"val_total_loss_epoch/dataloader_idx_{dom_id}"
-                if key not in metrics:
-                    continue
-                val = metrics[key]
-                if torch.is_tensor(val):
-                    val = val.detach().cpu()
-                    val = val.mean().item() if val.numel() > 1 else val.item()
-                weight = len(module.val_dataset)
-                total += float(val) * weight
-                weight_sum += weight
-            if weight_sum > 0:
-                self.log("val_total_loss", total / weight_sum, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
-        
+
         self._write_log_only("\n")
         self._write_log_and_console("Epoch summary", level=logging.DEBUG, progress=False)
         header = self._format_epoch_header()
@@ -493,6 +456,7 @@ class LitNNP(pl.LightningModule):
         self._write_console("")
 
     def on_test_epoch_end(self):
+        self._log_epoch("test")
         if self.trainer.sanity_checking:
             return
         self._write_log_only("\n")
@@ -522,6 +486,11 @@ class LitNNP(pl.LightningModule):
     def on_load_checkpoint(self, checkpoint):
         if self._trainer is None or self.trainer.state.fn != "fit":
             return
+        if checkpoint.get("pending_microbatches", 0):
+            raise ValueError(
+                "This checkpoint was written inside an unfinished accumulation window. "
+                "Resume from an optimizer-step boundary or load just the model weights."
+            )
         state_dict = checkpoint.get("state_dict", {})
         for name, module in self.model.named_modules():
             if isinstance(module, PainnUpdate) and (
@@ -536,8 +505,18 @@ class LitNNP(pl.LightningModule):
                 )
         
     def on_save_checkpoint(self, checkpoint):
+        # Never put raw data in model artifacts. A checkpoint taken between
+        # updates remains valid for inference, but cannot replay partial inputs.
+        if getattr(self, "_pending_batches", None):
+            checkpoint["pending_microbatches"] = len(self._pending_batches)
         checkpoint['data_params'] = self.config.data
         checkpoint['model_params'] = self.config.model
+        if any(isinstance(m, DirectForceOutput) for m in getattr(self.model, "output_modules", ())):
+            # A runtime transform can replace GradientOutput after Hydra built
+            # the source config. Reconstruct that replacement before loading.
+            checkpoint["force_output_strategy"] = "direct"
+        if hasattr(self.model, "energy_derivative_scaling_version"):
+            checkpoint["energy_derivative_scaling_version"] = self.model.energy_derivative_scaling_version
         checkpoint['wrapper_config'] = get_model_wrapper_config(self.model).to_dict()
         checkpoint['outputs'] = self.outputs
         checkpoint['optimizer'] = self.optimizer
@@ -555,9 +534,28 @@ class LitNNP(pl.LightningModule):
         adapter_groups = collect_adapter_parameter_groups(self.model)
         adapter_param_ids = {id(param) for group in adapter_groups for param in group.params}
 
+        # Direct-force and projection readouts live outside the representation.
+        # Split them from trainable calibration only for the head-only policy.
+        prediction_ids = set()
+        if getattr(self, "config", {}).get("finetune") == "head_only":
+            prediction_ids = {
+                id(param) for module in self.model.output_modules
+                if getattr(module, "is_prediction_head", False)
+                for param in module.parameters()
+            }
         groups: List[ParameterGroup] = []
         for group in self.model.parameter_groups():
             params = [param for param in group.params if id(param) not in adapter_param_ids]
+            if prediction_ids and group.name in ("output_modules", "output_shared"):
+                heads = [param for param in params if id(param) in prediction_ids]
+                if heads:
+                    defaults = dict(group.defaults or {})
+                    defaults.update(self.optimizer_groups.get("readout", {}))
+                    defaults.update(self.optimizer_groups.get("output_modules", {}))
+                    defaults.update(self.optimizer_groups.get(group.name, {}))
+                    name = group.name if len(heads) == len(params) else "prediction_heads"
+                    groups.append(ParameterGroup(name=name, params=heads, defaults=defaults))
+                    params = [param for param in params if id(param) not in prediction_ids]
             if params:
                 groups.append(
                     ParameterGroup(
@@ -619,8 +617,15 @@ class LitNNP(pl.LightningModule):
             and isinstance(self.trainer.val_check_interval, int)
         )
 
+    def _schedule_at_validation(self):
+        # The CLI schedules plateau reductions before saving, at each
+        # completed validation. Direct Lightning users keep their ordering.
+        if self.scheduler_interval != "auto":
+            return self.scheduler_interval == "validation"
+        return self._uses_cross_epoch_validation() or getattr(self, "schedule_before_checkpoint", False)
+
     def configure_callbacks(self):
-        if self.scheduler is not None and self._uses_cross_epoch_validation():
+        if self.scheduler is not None and self._schedule_at_validation():
             return [ValidationScheduler(self.scheduler_monitor)]
         return []
 
@@ -649,9 +654,9 @@ class LitNNP(pl.LightningModule):
         self._validation_scheduler = None
         if self.scheduler is not None:
             scheduler = self.scheduler(optimizer=optimizer)
-            if self._uses_cross_epoch_validation() and isinstance(
-                scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
-            ):
+            plateau = isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau)
+            validate_scheduler_interval(self.scheduler_interval, plateau=plateau)
+            if self._schedule_at_validation() and plateau:
                 if not self.scheduler_monitor:
                     raise ValueError("ReduceLROnPlateau requires scheduler_monitor")
                 self._validation_scheduler = scheduler
@@ -659,7 +664,9 @@ class LitNNP(pl.LightningModule):
             lr_scheduler = {"scheduler": scheduler}
             if self.scheduler_monitor:
                 lr_scheduler["monitor"] = self.scheduler_monitor
-            if self._trainer is not None:
+            if self.scheduler_interval != "auto":
+                lr_scheduler["interval"] = self.scheduler_interval
+            elif self._trainer is not None:
                 if self.trainer.val_check_interval < 1.0:
                     warnings.warn(
                         "Learning rate is scheduled after epoch end. To enable scheduling before epoch end, "
@@ -951,6 +958,13 @@ class LitNNP(pl.LightningModule):
     def _format_epoch_metric_values(self, stage: str, loader_idx: Optional[int]) -> List[float]:
         values: List[float] = []
         metrics = self.trainer.callback_metrics
+        # The validation summary is printed before on_train_epoch_end. Use
+        # current training accumulators, not the last step or previous epoch.
+        current = self._summaries.get(stage, {})
+        state = current.get(loader_idx, current.get(None))
+        if state is not None and state.sums:
+            values_by_key = state.compute()
+            return self._format_metric_values(stage, values_by_key, {})
         for name in self.metric_names or []:
             base = f"{stage}_{name}"
             key_epoch = f"{base}_epoch"
@@ -970,7 +984,9 @@ class LitNNP(pl.LightningModule):
             elif key_step in metrics:
                 val = metrics[key_step]
             else:
-                val = 0.0
+                # Validation runs before Lightning closes the training epoch.
+                suffix = "" if loader_idx is None else f"/dataloader_idx_{loader_idx}"
+                val = metrics.get(f"{base}_step{suffix}", metrics.get(f"{base}_step", 0.0))
             if torch.is_tensor(val):
                 val = val.detach().cpu()
                 val = val.mean().item() if val.numel() > 1 else val.item()

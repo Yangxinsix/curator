@@ -69,6 +69,7 @@ class AtomwiseNN(nn.Module):
         activation: Union[Callable, nn.Module, str, List[Callable], List[nn.Module], List[str]] = 'silu',
         heads: Optional[List[Union[HeadConfig, Dict, str]]] = None,
         separate_heads: bool = False,
+        linear_initializer: Optional[Callable[[nn.Module], None]] = None,
         *args,
         **kwargs,
     ):
@@ -122,6 +123,11 @@ class AtomwiseNN(nn.Module):
         else:
             self.readout_mlp = self._make_readout()
 
+        if linear_initializer is not None:
+            for module in self.modules():
+                if isinstance(module, Dense):
+                    linear_initializer(module.linear)
+
         self._n_out = sum(int(h.dim) for h in self.heads)
 
         self.model_outputs = [h.key for h in self.heads]
@@ -142,7 +148,7 @@ class AtomwiseNN(nn.Module):
             return torch.cat(outputs, dim=-1)
         return self.readout_mlp(input)
 
-    def _parse_outputs(self, out: torch.Tensor, index: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+    def _parse_outputs(self, out: torch.Tensor, index: Optional[torch.Tensor] = None, num_graphs: Optional[int] = None) -> Dict[str, torch.Tensor]:
         out = out.split(self.split_size, dim=1)
         output_dict: Dict[str, torch.Tensor] = {}
 
@@ -158,14 +164,19 @@ class AtomwiseNN(nn.Module):
             if per_atom:
                 output_dict[per_atom_key] = prop
 
+            buffer: Optional[torch.Tensor] = None
+            if num_graphs is not None and aggregation_mode != "none":
+                shape = list(prop.shape)
+                shape[0] = num_graphs
+                buffer = prop.new_zeros(shape)
             if aggregation_mode == 'sum':
                 if index is not None and index.numel() > 0 and index.numel() == prop.shape[0]:
-                    output_dict[key] = scatter_add(prop, index, dim=0)
+                    output_dict[key] = scatter_add(prop, index, dim=0, out=buffer)
                 else:
                     output_dict[key] = torch.sum(prop, dim=0)
             elif aggregation_mode == 'mean':
                 if index is not None and index.numel() > 0 and index.numel() == prop.shape[0]:
-                    output_dict[key] = scatter_mean(prop, index, dim=0)
+                    output_dict[key] = scatter_mean(prop, index, dim=0, out=buffer)
                 else:
                     output_dict[key] = torch.mean(prop, dim=0) if prop.numel() > 0 else torch.sum(prop, dim=0)
             elif aggregation_mode == 'none':
@@ -181,7 +192,10 @@ class AtomwiseNN(nn.Module):
         index = data[properties.image_idx]
         
         out = self._compute(input)
-        output_dict = self._parse_outputs(out, index)
+        if "node_mask" in data:
+            out = torch.where(data["node_mask"][:, None], out, 0.0)
+        n_graphs = data[properties.n_atoms].numel() if properties.n_atoms in data else None
+        output_dict = self._parse_outputs(out, index, n_graphs)
         data.update(output_dict)
 
         return data
@@ -476,11 +490,15 @@ class MultiDomainAtomwiseNN(nn.Module):
         node_feat: torch.Tensor,
         index: torch.Tensor,
         atom_idx: torch.Tensor,
+        node_mask: Optional[torch.Tensor] = None,
+        num_graphs: Optional[int] = None,
     ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
         node_feat_sub = node_feat.index_select(0, atom_idx)
         index_sub = index.index_select(0, atom_idx)
         out = module._compute(node_feat_sub)
-        return module._parse_outputs(out, index_sub), index_sub
+        if node_mask is not None:
+            out = torch.where(node_mask.index_select(0, atom_idx)[:, None], out, 0.0)
+        return module._parse_outputs(out, index_sub, num_graphs), index_sub
 
     def _init_combined(
         self,
@@ -531,13 +549,14 @@ class MultiDomainAtomwiseNN(nn.Module):
         node_feat = data[properties.node_feat]
         index = data[properties.image_idx]
         n_atoms = node_feat.shape[0]
-        n_graphs = int(index.max().item()) + 1 if index.numel() > 0 else 0
-
         atom_domain = self._split_domain_labels(data, n_atoms)
         if atom_domain is None:
             dom = self._get_domain(data)
             return self._call_domain_module(dom, data)
 
+        node_mask = data.get("node_mask")
+        capacity = data["graph_mask"].numel() if "graph_mask" in data else None
+        n_graphs = capacity if capacity is not None else (int(index.max().item()) + 1 if index.numel() else 0)
         atom_domain = atom_domain.to(torch.long)
         combined = None
         matched = torch.zeros((n_atoms,), dtype=torch.bool, device=node_feat.device)
@@ -550,7 +569,7 @@ class MultiDomainAtomwiseNN(nn.Module):
             if not torch.any(mask):
                 continue
             atom_idx = mask.nonzero(as_tuple=False).view(-1)
-            output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx)
+            output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx, node_mask, capacity)
             if combined is None:
                 combined = self._init_combined(output, module, n_atoms, n_graphs)
             self._scatter_outputs(combined, output, module, atom_idx)
@@ -566,7 +585,7 @@ class MultiDomainAtomwiseNN(nn.Module):
             fallback_dom = self.domains[0]
             for key, module in self.domain_modules.items():
                 if key == fallback_dom:
-                    output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx)
+                    output, _ = self._compute_outputs_subset(module, node_feat, index, atom_idx, node_mask, capacity)
                     self._scatter_outputs(combined, output, module, atom_idx)
                     break
 

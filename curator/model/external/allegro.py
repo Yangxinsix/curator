@@ -108,6 +108,8 @@ class AllegroRepresentation(ExternalBackboneRepresentation):
             "atom_types": map_atomic_numbers_to_types(numbers, self.z_to_type),
             "batch": image_idx.view(-1).to(torch.long),
             "ptr": build_ptr(data[properties.n_atoms], positions.device),
+            # NequIP uses this vector to size its per-frame reductions.
+            "num_atoms": data[properties.n_atoms].reshape(-1).to(device=positions.device, dtype=torch.long),
             "num_nodes": torch.tensor([positions.shape[0]], dtype=torch.long, device=positions.device),
         }
         if cells is not None:

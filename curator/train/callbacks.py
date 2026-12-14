@@ -2,9 +2,33 @@ import pytorch_lightning as pl
 from pytorch_lightning.callbacks import Callback
 from torch_ema import ExponentialMovingAverage as EMA
 import logging
+from math import isfinite
 from weakref import ref
 
 logger = logging.getLogger(__name__)
+
+
+class ModelCheckpoint(pl.callbacks.ModelCheckpoint):
+    """Keep the latest restart independent of the ranked validation result."""
+
+    def _save_unranked_last(self, trainer):
+        # Lightning 2.6 can omit last.ckpt when no score entered the top k.
+        # The guard also covers sanity checks and an already completed save.
+        if (self.save_last is True and self._every_n_epochs >= 1
+                and (trainer.current_epoch + 1) % self._every_n_epochs == 0
+                and not self._should_skip_saving_checkpoint(trainer)):
+            self._save_last_checkpoint(trainer, self._monitor_candidates(trainer))
+
+    def on_validation_end(self, trainer, pl_module):
+        super().on_validation_end(trainer, pl_module)
+        if not self._should_save_on_train_epoch_end(trainer):
+            self._save_unranked_last(trainer)
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        super().on_train_epoch_end(trainer, pl_module)
+        if self._should_save_on_train_epoch_end(trainer):
+            self._save_unranked_last(trainer)
+
 
 class ValidationScheduler(Callback):
     """Advance a metric scheduler once per completed fitting validation loop."""
@@ -27,6 +51,15 @@ class ValidationScheduler(Callback):
 
     def on_validation_end(self, trainer, pl_module):
         if self.scheduler is None or trainer.sanity_checking or trainer.state.fn != "fit":
+            return
+        if getattr(pl_module, "schedule_before_checkpoint", False):
+            if trainer.fast_dev_run or pl_module._pending_batches:
+                return
+            from curator.core.training import Monitor
+
+            value = Monitor(self.monitor).value(pl_module.validation_metrics)
+            self.scheduler.step(value)
+            self.last_validation_step = trainer.global_step
             return
         metrics = trainer.callback_metrics
         if self.monitor not in metrics:
@@ -51,6 +84,95 @@ class ValidationScheduler(Callback):
         # Curator previously registered its single plateau scheduler with Lightning.
         if self.state_key not in checkpoint.get("callbacks", {}) and checkpoint.get("lr_schedulers"):
             self.load_state_dict({"scheduler": checkpoint["lr_schedulers"][0]})
+
+
+class DistillLossWeightSchedule(Callback):
+    """Reduce an auxiliary loss once after an eligible fit validation."""
+
+    def __init__(self, output_name: str, monitor: str, reference_value: float,
+                 relative_tolerance: float = 0.05, factor: float = 0.5) -> None:
+        super().__init__()
+        self.output_name = str(output_name)
+        self.monitor = str(monitor)
+        self.reference_value = float(reference_value)
+        self.relative_tolerance = float(relative_tolerance)
+        self.factor = float(factor)
+        if not isfinite(self.reference_value) or self.reference_value < 0:
+            raise ValueError("reference_value must be finite and nonnegative.")
+        if not isfinite(self.relative_tolerance) or self.relative_tolerance < 0:
+            raise ValueError("relative_tolerance must be finite and nonnegative.")
+        if not 0 < self.factor <= 1:
+            raise ValueError("factor must be in (0, 1].")
+        self.reduced = False
+        self.original_weight = None
+        self.reduced_epoch = None
+        self.reduced_step = None
+
+    @property
+    def state_key(self) -> str:
+        return f"{type(self).__qualname__}:{self.output_name}:{self.monitor}"
+
+    def _output(self, pl_module):
+        matches = [out for out in pl_module.outputs if out.name == self.output_name]
+        if len(matches) != 1:
+            names = [out.name for out in pl_module.outputs]
+            raise ValueError(f"Expected one task output named {self.output_name!r}, got {names}.")
+        return matches[0]
+
+    def on_fit_start(self, trainer, pl_module):
+        output = self._output(pl_module)
+        if self.original_weight is None:
+            self.original_weight = float(output.loss_weight)
+        output.loss_weight = self.original_weight * (self.factor if self.reduced else 1.)
+
+    def on_train_start(self, trainer, pl_module):
+        # Some Lightning strategies restore callback state after on_fit_start.
+        self.on_fit_start(trainer, pl_module)
+
+    def on_validation_end(self, trainer, pl_module):
+        from curator.core.training import Monitor
+
+        if (self.reduced or trainer.sanity_checking or trainer.state.fn != "fit"
+                or trainer.fast_dev_run or getattr(pl_module, "_pending_batches", None)):
+            return
+        # LitNNP finalizes its current validation metrics after callback
+        # on_validation_epoch_end. Lightning's cache can still have stale labels.
+        metrics = getattr(pl_module, "validation_metrics", None)
+        if metrics is None:
+            metrics = trainer.callback_metrics
+        key = self.monitor
+        if key not in metrics and f"{key}_epoch" in metrics:
+            key += "_epoch"
+        try:
+            value = Monitor(key).value(metrics)
+        except ValueError as exc:
+            logger.warning("Skipping %s weight update. %s", self.output_name, exc)
+            return
+        threshold = self.reference_value * (1. + self.relative_tolerance)
+        if value >= threshold:
+            return
+        output = self._output(pl_module)
+        output.loss_weight = self.original_weight * self.factor
+        self.reduced = True
+        self.reduced_epoch = int(trainer.current_epoch)
+        self.reduced_step = int(trainer.global_step)
+        logger.info("Reduced %s weight from %.8g to %.8g at step %d (%s %.8g < %.8g).",
+                    self.output_name, self.original_weight, output.loss_weight,
+                    self.reduced_step, key, value, threshold)
+        if trainer.is_global_zero:
+            for sink in trainer.loggers:
+                sink.log_metrics({f"{self.output_name}_loss_weight": output.loss_weight},
+                                 step=self.reduced_step)
+
+    def state_dict(self):
+        return dict(reduced=self.reduced, original_weight=self.original_weight,
+                    reduced_epoch=self.reduced_epoch, reduced_step=self.reduced_step)
+
+    def load_state_dict(self, state_dict):
+        self.reduced = bool(state_dict.get("reduced", False))
+        self.original_weight = state_dict.get("original_weight")
+        self.reduced_epoch = state_dict.get("reduced_epoch")
+        self.reduced_step = state_dict.get("reduced_step")
 
 
 class ExponentialMovingAverage(Callback):
@@ -105,7 +227,8 @@ class ExponentialMovingAverage(Callback):
         self._restore_weights()
 
     def on_train_batch_end(self, trainer, pl_module, *args, **kwargs):
-        self.ema.update()
+        if getattr(pl_module, '_optimizer_updated', True):
+            self.ema.update()
 
     def on_validation_epoch_start(self, trainer, pl_module):
         if trainer.state.fn == "fit":

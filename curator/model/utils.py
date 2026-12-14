@@ -102,6 +102,13 @@ def build_ptr(n_atoms: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 
 def split_batch_structures(data: properties.Type) -> list[BatchStructure]:
+    # Standalone external adapters cannot restore padded output shapes. A
+    # graph_mask alone also occurs on ordinary unpadded DDP replicas.
+    if any(key in data and not data[key].all() for key in ("node_mask", "edge_mask")):
+        raise ValueError(
+            "Standalone external adapters cannot consume padded nodes or edges. "
+            "Disable micro_padding and automatic bucketing, or pass physical_batch(data) for unpadded predictions."
+        )
     require_batch_fields(
         data,
         (properties.n_atoms, properties.atomic_numbers, properties.positions),

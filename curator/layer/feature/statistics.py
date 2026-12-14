@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import asdict
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
@@ -17,7 +18,7 @@ except ImportError:
     logging_redirect_tqdm = None
 
 from .calculator import FeatureCalculator
-from .common import _DEFAULT_KERNEL, FeatureSpec, KernelName, feature_spec_from_object, normalize_kernel
+from .common import FeatureSpec, KernelName, feature_spec_from_object, normalize_kernel
 from .extractor import FeatureExtractor
 from .store import H5Feature
 
@@ -60,19 +61,41 @@ class FeatureStatistics:
     def get_features(
         self,
         dataset: Optional[torch.utils.data.Dataset] = None,
-        normalize: bool = True,
+        normalize: bool = False,
         save: bool = False,
     ) -> Dict[str, torch.Tensor]:
+        """Return raw coordinates by default, preserving their kernel geometry.
+
+        ``normalize=True`` explicitly reproduces the historical coordinate
+        transform ``(features - mean) / variance``; it is not standard scaling
+        by the standard deviation and changes the represented kernel.
+        """
         if dataset is not None:
             self.dataset = dataset
         calculators, kernel_names = self._resolve_calculators()
+        if normalize and any(kc.spec.mapping == "nystrom" for calc in calculators for kc in calc.kernels):
+            raise ValueError(
+                "Nyström features must retain their kernel geometry: use normalize=False "
+                "(selection config: export_normalized_features: false). "
+                "Coordinate standardization changes the approximated Gaussian KME kernel."
+            )
         cache = self._compute(calculators, kernel_names)
         features = self._load_features(cache, kernel_names)
         if normalize:
+            logger.warning(
+                "Applying legacy variance normalization (Z - mean) / variance; "
+                "this changes feature distances and the represented kernel."
+            )
             features = {k: self._normalize_features(v) for k, v in features.items()}
         if save and self.save_path is not None:
             torch.save(features, self.save_path)
         return features
+
+    def compute_to_store(self) -> None:
+        """Append raw features without loading the completed HDF5 arrays."""
+        if self.store is None:
+            raise RuntimeError("compute_to_store requires an H5Feature store.")
+        self._compute_store(*self._resolve_calculators())
 
     def get_ens_stats(self, dataset: Optional[torch.utils.data.Dataset] = None) -> Dict[str, torch.Tensor]:
         if dataset is not None:
@@ -105,6 +128,12 @@ class FeatureStatistics:
             return self.calculators, kernel_names
 
         kernel_specs = self._resolve_kernel_specs()
+        if len(self.models) > 1 and any(spec.mapping == "nystrom" for spec in kernel_specs):
+            raise ValueError(
+                "A shared Nyström state cannot be applied automatically to an ensemble. "
+                "Supply one FeatureCalculator with a separately prepared state per model; "
+                "use the same output width and kernel names across calculators."
+            )
         calculators = []
         for model in self.models:
             extractor = FeatureExtractor(
@@ -122,6 +151,14 @@ class FeatureStatistics:
         norm_kernel = normalize_kernel(str(kernel))
         if norm_kernel not in kernel_names:
             raise ValueError(f"Kernel '{norm_kernel}' is not available in FeatureStatistics.")
+        if len(calculators) > 1 and any(
+            kc.kernel == norm_kernel and kc.spec.mapping == "nystrom"
+            for calc in calculators for kc in calc.kernels
+        ):
+            raise ValueError(
+                "Streaming cannot average Nyström coordinates from independent model-specific bases. "
+                "Use get_features(normalize=False), which keeps the model axis for kernel averaging."
+            )
         size = len(self.dataset) if hasattr(self.dataset, "__len__") else None
         model_dtype = next(self.models[0].parameters()).dtype
         desc = f"stream-kernel={norm_kernel} size={size if size is not None else '?'} bs={self.batch_size}"
@@ -139,15 +176,8 @@ class FeatureStatistics:
     def _resolve_kernel_specs(self) -> List[FeatureSpec]:
         kernels = list(self.kernels) if self.kernels is not None else [
             {
-                "name": _DEFAULT_KERNEL,
-                "raw_feature": normalize_kernel(_DEFAULT_KERNEL),
-                "mapping": "gaussian_sketch",
+                "preset": "fg-sketch",
                 "num_features": 500,
-                "layer_combine": "concat",
-                "layer_norm": "none",
-                "pooling": "sum",
-                "sigma": 1.0,
-                "seed": 0,
             }
         ]
         specs: List[FeatureSpec] = []
@@ -220,18 +250,36 @@ class FeatureStatistics:
 
     def _compute_store(self, calculators: List[FeatureCalculator], kernel_names: List[str]) -> None:
         size = len(self.dataset) if hasattr(self.dataset, "__len__") else None
-        self.store.ensure(kernel_names, dataset_size=size)
-        offsets: List[int] = [0] * len(self.models)
-        image_idx = self.store.load_image_idx(kernel_names[0])
-        if image_idx is not None:
-            for i in range(len(self.models)):
-                count = self.store.count(kernel_names[0], i)
-                if count > 0:
-                    offsets[i] = int(image_idx[i, count - 1].item()) + 1
+        # RFF/sketch seeds, pooling and widths also define the feature space.
+        identities = []
+        for calculator in calculators:
+            model_identities = []
+            for kernel in calculator.kernels:
+                extractor = calculator.extractor
+                identity = {
+                    "spec": asdict(kernel.spec),
+                    "target_layer": extractor.target_layer,
+                    "edge_readout": extractor.edge_readout,
+                    "target_domain": extractor.target_domain,
+                    "num_layers": extractor.num_layers,
+                    "invariants_only": extractor.invariants_only,
+                }
+                if kernel.spec.mapping == "nystrom":
+                    identity.update(
+                        nystrom_fingerprint=kernel.kme.state.fingerprint,
+                        nystrom_file_sha256=kernel.kme.state_file_sha256,
+                    )
+                model_identities.append(identity)
+            identities.append(model_identities)
+        self.store.ensure(kernel_names, dataset_size=size, feature_identities=identities)
 
         for model_idx, (model, calculator) in enumerate(zip(self.models, calculators)):
             model_dtype = next(model.parameters()).dtype
-            offset = offsets[model_idx]
+            # Each kernel may have a different last complete batch after interruption.
+            offsets = {name: self.store.next_image_index(name, model_idx) for name in kernel_names}
+            offset = min(offsets.values())
+            if size is not None and offset == size:
+                continue
             global_index = 0
             desc = f"model={model.__class__.__name__} kernels={len(kernel_names)} size={size if size is not None else '?'} bs={self.batch_size}"
             log_ctx = logging_redirect_tqdm() if logging_redirect_tqdm is not None else contextlib.nullcontext()
@@ -248,23 +296,17 @@ class FeatureStatistics:
                         continue
                     computed = calculator.compute(batch, predict=True)
                     results = self._as_dict(computed, kernel_names)
-                    local_idx = batch[properties.image_idx] + batch_start
-                    global_idx = torch.arange(n_structures, device=local_idx.device) + batch_start
-                    if batch_start < offset:
-                        local_mask = local_idx >= offset
-                        global_cut = offset - batch_start
                     for kernel in kernel_names:
+                        if batch_end <= offsets[kernel]:
+                            continue
                         feats = results[kernel]
                         if kernel.startswith("local_"):
-                            idx = local_idx
-                            if batch_start < offset:
-                                feats = feats[local_mask]
-                                idx = idx[local_mask]
+                            idx = calculator.image_indices(batch, len(feats)) + batch_start
                         else:
-                            idx = global_idx
-                            if batch_start < offset:
-                                feats = feats[global_cut:]
-                                idx = idx[global_cut:]
+                            idx = torch.arange(batch_start, batch_end, device=feats.device)
+                        if batch_start < offsets[kernel]:
+                            keep = idx >= offsets[kernel]
+                            feats, idx = feats[keep], idx[keep]
                         self.store.append(kernel, model_idx, feats, idx)
                     global_index = batch_end
 
@@ -296,6 +338,7 @@ class FeatureStatistics:
 
     @staticmethod
     def _normalize_features(features: torch.Tensor) -> torch.Tensor:
+        """Historical variance scaling, retained only for explicit reproduction."""
         if features.numel() == 0:
             return features
         if features.dim() == 2:

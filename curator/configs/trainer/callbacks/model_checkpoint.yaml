@@ -1,5 +1,7 @@
 _target_: pytorch_lightning.callbacks.ModelCheckpoint   # saves checkpoints during training
 dirpath: ${run_path}/model_path                        # directory to store checkpoints
 save_top_k: 1                                          # keep best K checkpoints
-monitor: val_total_loss                                # metric to monitor for ranking
+save_last: true                                        # retain a restart point independent of ranking
+monitor: ${oc.select:monitor,val_total_loss}
+mode: min                                              # lower validation loss is better
 filename: best_model_{epoch}_{step}_{val_total_loss:.2f}  # checkpoint filename template

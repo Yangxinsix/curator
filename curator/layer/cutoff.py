@@ -1,3 +1,9 @@
+"""Cutoff functions for eager training and recursive TorchScript export.
+
+Scripting these helpers before training can corrupt parameter gradients of
+vectorized Hessian losses after JIT warmup. Export scripts them recursively.
+"""
+
 import torch
 import abc
 
@@ -6,7 +12,7 @@ class CutoffFunction(torch.nn.Module, metaclass=abc.ABCMeta):
     def forward(self):
         pass
 
-@torch.jit.script
+
 def _cosine_cutoff(edge_dist: torch.Tensor, cutoff: float) -> torch.Tensor:
     """
     Calculate cutoff value based on distance.
@@ -29,7 +35,7 @@ class CosineCutoff(CutoffFunction):
     def forward(self, edge_dist: torch.Tensor) -> torch.Tensor:
         return _cosine_cutoff(edge_dist, self.cutoff)
 
-@torch.jit.script
+
 def _poly_cutoff(x: torch.Tensor, factor: float, p: float = 6.0) -> torch.Tensor:
     x = x * factor
 

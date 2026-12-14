@@ -12,12 +12,17 @@ sequences that Lightning expects.
 | --- | --- | --- |
 | Trainer callbacks | `curator/configs/trainer/callbacks/` | `model_checkpoint.yaml` |
 | Model input modules | `curator/configs/model/input_modules/` | `pairwise_distance.yaml` |
-| Model output modules | `curator/configs/model/output_modules/` | `gradient_output.yaml` |
+| Force strategy | `curator/configs/model/force_output/` | `gradient.yaml`, `direct.yaml` |
+| Model output modules | `curator/configs/model/output_modules/` | `global_rescale_shift.yaml` |
 | Task outputs | `curator/configs/task/outputs/components/` | `energy.yaml` |
 
 The default presets include these components via their `defaults` lists, so existing
 invocations keep working. For example, `curator/configs/trainer/default_trainer.yaml`
 now imports individual callback files instead of embedding a single monolithic list.
+
+The energy gradient is the default force producer. See
+[Direct force training and PaiNN options](direct-force.md) for the Torch
+vector head, checkpoint conversion and force calibration.
 
 ## Building custom combinations
 

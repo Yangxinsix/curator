@@ -293,6 +293,7 @@ class Nequip(Representation):
         edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         for module in self.embeddings.values():
             data = module(data)
+        self._mask_edge_embeddings(data, self.cutoff)
 
         data[properties.node_embedding] = data[properties.node_feat]
 

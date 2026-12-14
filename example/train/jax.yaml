@@ -1,0 +1,18 @@
+# From example/train with the jax extra installed, run curator-train cfg=jax.yaml
+training_backend: jax
+run_path: ../../runs/jax-painn
+device: cpu
+trainer:
+  accelerator: cpu
+  max_epochs: 1
+data:
+  datapath: ../LiFePO4.traj
+  # These 16 training and 4 validation IDs belong to LiFePO4.traj only.
+  split_file: ../../benchmarks/lifepo4_split.json
+  batch_size: 2
+jax:
+  dtype: float32
+  resume: null
+  # Capacity includes one spare graph and atom. Use [] to infer it for new data.
+  buckets:
+    - {graphs: 3, atoms: 64, edges: 2560}

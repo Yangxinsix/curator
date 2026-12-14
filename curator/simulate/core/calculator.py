@@ -3,6 +3,7 @@ from curator.data import AseDataReader, Transform
 from curator.utils import load_models
 from curator.layer import find_layer_by_name_recursive
 from curator.model import EnsembleModel
+from curator.model.adapter import ASECalculatorAdapter
 import ase
 import numpy as np
 import torch
@@ -36,12 +37,23 @@ class MLCalculator(Calculator):
         model_like = load_models(model, device=device)
         self.model = EnsembleModel(model_like) if len(model_like) > 1 else model_like[0]
         self.model.eval()
-        self.model_device = next(self.model.parameters()).device
+        parameter = next(self.model.parameters(), None)
+        self.model_device = parameter.device if parameter is not None else torch.device(device or "cpu")
+        # ASE-backed providers build their own graphs directly from the atoms.
+        if isinstance(self.model, ASECalculatorAdapter):
+            compute_neighbor_list = False
+            if cutoff is None:
+                cutoff = self.model.representation.cutoff
         if cutoff is None:
-            cutoff = find_layer_by_name_recursive(self.model, 'cutoff')
-        
-        assert cutoff is not None, "Valid cutoff value should be given or inferred from model!"
-        self.ase_data_reader = AseDataReader(cutoff, compute_neighbor_list=compute_neighbor_list, transforms=transforms)
+            cutoff = find_layer_by_name_recursive(self.model, "cutoff")
+        if cutoff is None:
+            cutoff = find_layer_by_name_recursive(self.model, "r_max")
+        if compute_neighbor_list and cutoff is None:
+            raise ValueError("Set cutoff explicitly for a model without cutoff or r_max.")
+        self.ase_data_reader = AseDataReader(
+            float(cutoff) if cutoff is not None else None,
+            compute_neighbor_list=compute_neighbor_list, transforms=transforms,
+        )
         self.energy_scale = energy_scale
         self.forces_scale = forces_scale
         self.stress_scale = stress_scale
@@ -101,7 +113,7 @@ class MLCalculator(Calculator):
         if "energy" in self.results:
             self.results["energy"] *= self.energy_scale
         if "forces" in self.results:
-            self.results["forces"] *= self.forces_scale
+            self.results["forces"] = self.results["forces"].reshape(-1, 3) * self.forces_scale
         if "stress" in self.results:
             self.results["stress"] *= self.stress_scale
 

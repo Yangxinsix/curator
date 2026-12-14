@@ -112,6 +112,25 @@ def apply_wrappers(
         _attach_wrapper_config(model, wrapper_cfg)
         return model
 
+    # Provider-owned modules can have native layers shared with aliases on
+    # the outer potential. Rebuild those together so all aliases stay bound.
+    clone = getattr(model.representation, "clone_with_wrappers", None)
+    if callable(clone):
+        patched_model = clone(model, wrapper_cfg)
+    else:
+        patched_model = _rebuild_representation(model, wrapper_cfg, build_dtype)
+    patched_model.to(device=device)
+    if build_dtype is not None:
+        patched_model.to(dtype=build_dtype)
+    patched_model.train(model.training)
+    patched_model._initialized = getattr(model, "_initialized", False)
+    _attach_wrapper_config(patched_model, wrapper_cfg)
+    return patched_model
+
+
+def _rebuild_representation(
+    model: nn.Module, wrapper_cfg: WrapperConfig, build_dtype: torch.dtype | None
+) -> nn.Module:
     export_fn = getattr(model.representation, "export_init_kwargs", None)
     if not callable(export_fn):
         raise TypeError(
@@ -165,15 +184,7 @@ def apply_wrappers(
     else:
         with temporary_wrapper_config(wrapper_cfg), temporary_default_dtype(build_dtype):
             patched_rep = model.representation.__class__(**rep_kwargs)
-    patched_model = model.clone_with_representation(patched_rep)
-
-    patched_model.to(device=device)
-    if build_dtype is not None:
-        patched_model.to(dtype=build_dtype)
-    patched_model.train(model.training)
-    patched_model._initialized = getattr(model, "_initialized", False)
-    _attach_wrapper_config(patched_model, wrapper_cfg)
-    return patched_model
+    return model.clone_with_representation(patched_rep)
 
 
 def collect_adapter_parameter_groups(

@@ -4,11 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-import hydra
 from omegaconf import DictConfig, OmegaConf
 
 from .common import (
-    CONFIGS_PATH,
     configure_cli_logger,
     ensure_resolvers,
     log,
@@ -18,6 +16,10 @@ from .common import (
     torch_load_compat,
 )
 from .deploy import deploy
+from .training_artifacts import resume_identity, save_training_manifest, training_inputs
+from .hydra_entrypoints import train, tmp_train, tmptrain
+from .._torch_compat import trusted_checkpoint_kwargs
+from ..config_utils import command_config
 
 _ALLOWED_FINETUNE = {None, "full", "head_only", "lora"}
 _CURATOR_MODEL_METADATA = (
@@ -33,6 +35,7 @@ class LoadedModel:
     resume_from: Optional[Path] = None
     wrapper_from_checkpoint: Any = None
     wrapper_transform_applied: bool = False
+    initialize_from_datamodule: bool = True
 
 
 def _copy_curator_model_metadata(source: Any, target: Any) -> Any:
@@ -62,6 +65,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         apply_model_transforms,
         convert_model_wrapper,
         load_pretrained_weights_from_model,
+        restore_checkpoint_force_output,
     )
     from ..model.external import (
         format_external_model_spec,
@@ -69,7 +73,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         load_external_model,
         parse_external_model_spec,
     )
-    from ..utils import find_best_model
+    from ..utils import find_best_model, model_state_dict
 
     def instantiate_model(model_config: Any) -> Any:
         with temporary_default_dtype(build_dtype):
@@ -84,16 +88,17 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             if state_dict is None and isinstance(saved_model, torch.nn.Module):
                 state_dict = saved_model.state_dict()
             if state_dict is not None:
-                return {
-                    name.replace("model.", "", 1): value
-                    for name, value in state_dict.items()
-                }
+                return model_state_dict(state_dict)
         raise ValueError(f"Checkpoint is missing a state_dict for {context}.")
 
     def apply_transforms(model: Any) -> Any:
-        if not transforms:
-            return model
-        return apply_model_transforms(model, transforms, target_dtype=build_dtype)
+        from ..train.distill import configure_distillation_outputs
+
+        model = apply_model_transforms(model, transforms, target_dtype=build_dtype)
+        if source_mode == "model" or transforms:
+            with temporary_default_dtype(build_dtype):
+                configure_distillation_outputs(model, config.get("model") or {})
+        return model
 
     def mark_external_checkpoint_metadata(model: Any, raw_spec: str) -> Any:
         parsed = parse_external_model_spec(raw_spec)
@@ -101,7 +106,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             return model
         spec = format_external_model_spec(parsed)
         setattr(model, "_curator_external_model_spec", spec)
-        if parsed.scheme in {"matgl", "nequip"}:
+        if parsed.scheme in {"matgl", "nequip", "nequip_hf", "nequip_net"}:
             setattr(model, "_curator_checkpoint_save_mode", "state_dict")
         return model
 
@@ -117,6 +122,8 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         log.debug("Reconstructing external checkpoint model from spec %s", raw_spec)
         with temporary_default_dtype(build_dtype):
             model = load_external_model(raw_spec, device=torch.device("cpu"))
+        if build_dtype is not None:
+            model = model.to(dtype=build_dtype)
         if not isinstance(model, NeuralNetworkPotential):
             raise TypeError(f"Expected NeuralNetworkPotential, got {type(model)}")
         return mark_external_checkpoint_metadata(model, raw_spec)
@@ -163,10 +170,10 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         parsed = parse_external_model_spec(source_path)
         if parsed is None:
             raise ValueError(f"Invalid external model spec: {source_path}")
-        if parsed.scheme not in {"mace", "nequip", "matgl"}:
+        if parsed.scheme not in {"mace", "nequip", "nequip_hf", "nequip_net", "matgl"}:
             raise ValueError(
                 "Fine-tuning only supports external pretrained specs for "
-                f"'mace', 'nequip', and 'matgl', got {parsed.scheme!r}."
+                f"'mace', 'nequip', 'nequip_hf', 'nequip_net', and 'matgl', got {parsed.scheme!r}."
             )
         if source_mode == "resume":
             raise ValueError(
@@ -176,6 +183,8 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         log.debug("Loading external pretrained model from spec %s", source_path)
         with temporary_default_dtype(build_dtype):
             source_model = load_external_model(source_path, device=torch.device("cpu"))
+        if build_dtype is not None:
+            source_model = source_model.to(dtype=build_dtype)
         if not isinstance(source_model, NeuralNetworkPotential):
             raise TypeError(f"Expected NeuralNetworkPotential, got {type(source_model)}")
         source_model = mark_external_checkpoint_metadata(source_model, source_path)
@@ -186,6 +195,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         )
         loaded = LoadedModel(
             model=transformed_model,
+            initialize_from_datamodule=False,
             wrapper_from_checkpoint=None,
             wrapper_transform_applied=wrapper_transform_applied,
         )
@@ -204,7 +214,10 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             wrapper_transform_applied=loaded.wrapper_transform_applied,
         )
 
-    model_path = find_best_model(source_path)[0]
+    selected = find_best_model(source_path, resume=source_mode == "resume")
+    if selected is None:
+        raise FileNotFoundError(f"No checkpoint found at {source_path}.")
+    model_path = selected[0]
     log.debug("Loading trained model from %s", model_path)
     log.debug("Checkpoint loading mode: %s", source_mode)
     checkpoint_data = torch_load_compat(torch, model_path, weights_only=False)
@@ -233,7 +246,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         else:
             model = instantiate_model(config.model)
         return LoadedModel(
-            model=model,
+            model=restore_checkpoint_force_output(model, checkpoint_data),
             resume_from=model_path,
             wrapper_from_checkpoint=wrapper_from_checkpoint,
         )
@@ -254,6 +267,9 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         )
 
     outputs = checkpoint_data.get("outputs") if isinstance(checkpoint_data, dict) else None
+    if (config.get("task") or {}).get("distill") is not None:
+        # The new teacher and its labels are selected by the current task.
+        outputs = None
     if isinstance(checkpoint_data, torch.nn.Module):
         model = checkpoint_data
     elif isinstance(saved_model, torch.nn.Module):
@@ -265,13 +281,15 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             if wrapper_from_checkpoint is not None:
                 model = convert_model_wrapper(model, wrapper_from_checkpoint, target_dtype=build_dtype)
                 model = mark_external_checkpoint_metadata(model, external_spec)
+            model = restore_checkpoint_force_output(model, checkpoint_data)
             model.load_state_dict(
                 checkpoint_state_dict(checkpoint_data, context="external model reconstruction"),
-                strict=False,
+                strict=True,
             )
             model = apply_transforms(model)
             return LoadedModel(
                 model=model,
+                initialize_from_datamodule=False,
                 outputs=None if transforms else outputs,
                 wrapper_from_checkpoint=get_model_wrapper_config(model),
                 wrapper_transform_applied=wrapper_transform_applied,
@@ -293,6 +311,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         model = instantiate_model(config_context.model)
         if wrapper_from_checkpoint is not None:
             model = convert_model_wrapper(model, wrapper_from_checkpoint, target_dtype=build_dtype)
+        model = restore_checkpoint_force_output(model, checkpoint_data)
         model.load_state_dict(
             checkpoint_state_dict(checkpoint_data, context="native model reconstruction"),
             strict=False,
@@ -303,6 +322,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
     model = apply_transforms(model)
     return LoadedModel(
         model=model,
+        initialize_from_datamodule=False,
         outputs=None if transforms else outputs,
         wrapper_from_checkpoint=get_model_wrapper_config(model),
         wrapper_transform_applied=wrapper_transform_applied,
@@ -345,8 +365,14 @@ def _prepare_model(
         model = convert_model_wrapper(model, wrapper_to_apply, target_dtype=data_dtype)
         model = _copy_curator_model_metadata(source_model, model)
 
-    model.initialize_modules(datamodule)
-    log.debug("Initialized model modules from datamodule before task setup.")
+    if loaded.initialize_from_datamodule:
+        model.initialize_modules(datamodule)
+        log.debug("Initialized model modules from datamodule before task setup.")
+    else:
+        # Rebuilding rescale heads here discards the loaded scales and offsets.
+        model.bind_energy_derivatives()
+        model._initialized = True
+        log.debug("Preserved checkpoint calibration for fine-tuning.")
 
     if data_dtype is not None:
         model = model.to(dtype=data_dtype)
@@ -357,10 +383,26 @@ def _prepare_model(
     return model
 
 
-@hydra.main(config_path=CONFIGS_PATH, config_name="train", version_base=None)
-def train(config: DictConfig) -> None:
+def run_train_config(config: DictConfig):
+    return _run(config, temporary=False)
+
+
+def run_tmp_train_config(config: DictConfig):
+    return _run(config, temporary=True)
+
+
+def _run(config: DictConfig, *, temporary: bool):
     prepare_cli_environment()
     ensure_resolvers()
+    config = command_config(config, "train")
+    if config.get("training_backend") == "jax":
+        from ..backends.jax import runner
+
+        return runner.train(config)
+    return _torch_train(config, temporary=temporary)
+
+
+def _torch_train(config: DictConfig, *, temporary: bool) -> None:
     import torch
     from hydra.utils import instantiate
     from pytorch_lightning import seed_everything
@@ -368,30 +410,16 @@ def train(config: DictConfig) -> None:
 
     from ..model import LitNNP
     from ..train.distill import prepare_distillation
+    from ..train.management import make_trainer
     from ..utils import (
         CustomFormatter,
-        find_best_model,
-        normalize_config_sequences,
-        prune_config_targets,
-        read_user_config,
         update_config_from_datamodule,
     )
 
-    if config.cfg is not None:
-        config = read_user_config(config.cfg, config_path="configs", config_name="train")
-
-    normalize_config_sequences(config)
-    prune_config_targets(config, logger=log)
     prepare_run_path(config.run_path)
     configure_cli_logger(log, os.path.join(config.run_path, "training.log"), CustomFormatter(), stream=True)
     log_logo(log)
 
-    if hasattr(config, "trainer") and getattr(config.trainer, "accelerator", None) == "cpu":
-        try:
-            torch.cuda.is_available = lambda: False
-            torch.cuda.device_count = lambda: 0
-        except Exception:
-            pass
     if "seed" in config:
         log.debug(f"Seed with <{config.seed}>")
         seed_everything(config.seed, workers=True)
@@ -413,6 +441,10 @@ def train(config: DictConfig) -> None:
     if hasattr(datamodule, "domain_modules") and OmegaConf.select(config, "task.normalize_domain_loss", default=None) is None:
         config.task.normalize_domain_loss = True
         log.info("Enabled task.normalize_domain_loss=True by default for multi-domain training.")
+    if getattr(datamodule, "uses_bucket_sampler", False):
+        config.trainer.use_distributed_sampler = False
+        # Dynamic budgets can change the number of batches after each shuffle.
+        config.trainer.reload_dataloaders_every_n_epochs = 1
     OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
     data_dtype = _resolve_data_dtype(datamodule)
 
@@ -432,9 +464,14 @@ def train(config: DictConfig) -> None:
         data_dtype=data_dtype,
     )
 
+    if temporary:
+        if loaded.resume_from is not None:
+            raise ValueError("Use curator-train for Lightning checkpoint resume.")
+        return _temporary_loop(config, model, datamodule)
+
     log.debug(f"Instantiating task <{config.task._target_}>")
     task: LitNNP = instantiate(config.task, model=model)
-    if loaded.outputs is not None:
+    if loaded.outputs is not None and not any(getattr(out, "only_train", False) for out in task.outputs):
         if not isinstance(loaded.outputs, torch.nn.ModuleList):
             loaded.outputs = torch.nn.ModuleList(loaded.outputs)
         task.outputs = loaded.outputs
@@ -443,82 +480,64 @@ def train(config: DictConfig) -> None:
     task.save_configuration(config)
 
     log.debug(f"Instantiating trainer <{config.trainer._target_}>")
-    trainer = instantiate(config.trainer)
+    trainer, management = make_trainer(config.trainer)
+    inputs = training_inputs(datamodule)
+    management.identity = resume_identity(config, datamodule, inputs)
+    task.schedule_before_checkpoint = True
     if isinstance(trainer.logger, WandbLogger):
         os.makedirs(trainer.logger.save_dir + "/wandb", exist_ok=True)
 
-    trainer.fit(model=task, datamodule=datamodule, ckpt_path=loaded.resume_from)
+    trainer.fit(model=task, datamodule=datamodule, **trusted_checkpoint_kwargs(trainer.fit, loaded.resume_from))
 
-    if config.deploy_model:
-        best_model = find_best_model(run_path=config.run_path + "/model_path")
-        if best_model is None:
+    save_training_manifest(config, datamodule, task.model, trainer=trainer, management=management, inputs=inputs)
+    if config.deploy_model and trainer.is_global_zero:
+        callback = trainer.checkpoint_callback
+        best_path = callback.best_model_path if callback is not None else None
+        if not best_path:
             if getattr(trainer, "fast_dev_run", False):
                 log.warning("Skipping deploy because fast_dev_run does not write checkpoints.")
             else:
                 log.warning("Skipping deploy because no checkpoint was written to <%s/model_path>.", config.run_path)
         else:
-            model_path, val_loss = best_model
-            if val_loss is None:
-                log.debug("Deploy trained model from %s", model_path)
-            else:
-                log.debug("Deploy trained model from %s with validation loss of %.3f", model_path, val_loss)
+            log.debug("Deploy trained model from %s", best_path)
             deploy(
-                model_path,
+                best_path,
                 f"{config.run_path}/compiled_model.pt",
+                device="cpu",
                 uncertainty_spec=OmegaConf.select(config, "deploy.uncertainty", default=None),
             )
             log.debug("Deploying compiled model at <%s/compiled_model.pt>", config.run_path)
 
 
-@hydra.main(config_path=CONFIGS_PATH, config_name="train", version_base=None)
-def tmp_train(config: DictConfig):
-    prepare_cli_environment()
-    ensure_resolvers()
-    import torch
+def _temporary_loop(config, model, datamodule):
     from hydra.utils import instantiate
-    from pytorch_lightning import seed_everything
-
-    from ..layer.wrappers.utils import temporary_default_dtype
+    from ..core.artifacts import training_paths
+    from ..core.training import Policy, TrainingState, Validation, decide, training_record
     from ..train import train as train_loop
-    from ..utils import CustomFormatter, normalize_config_sequences, prune_config_targets, read_user_config
+    import torch
 
-    if config.cfg is not None:
-        config = read_user_config(config.cfg, config_path="configs", config_name="train")
-
-    normalize_config_sequences(config)
-    prune_config_targets(config, logger=log)
-    prepare_run_path(config.run_path)
-    OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
-    log.debug("Running on host: " + str(socket.gethostname()))
-    if "seed" in config:
-        log.debug(f"Seed with <{config.seed}>")
-        seed_everything(config.seed, workers=True)
-    else:
-        log.debug("Seed randomly...")
-
-    configure_cli_logger(log, os.path.join(config.run_path, "training.log"), CustomFormatter(), stream=True)
-    log.debug(f"Instantiating datamodule <{config.data._target_}> from dataset {config.data.datapath or config.data.train_path}")
-    datamodule = hydra.utils.instantiate(config.data)
-    datamodule.setup()
-    if hasattr(datamodule, "domain_modules") and OmegaConf.select(config, "task.normalize_domain_loss", default=None) is None:
-        config.task.normalize_domain_loss = True
-        log.info("Enabled task.normalize_domain_loss=True by default for multi-domain training.")
-    OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
+    if config.get("monitor", "val_total_loss") != "val_total_loss":
+        raise ValueError("curator-tmptrain only monitors val_total_loss. Use curator-train for other monitors.")
     train_loader = datamodule.train_dataloader()
     val_loader = datamodule.val_dataloader()
     test_loader = datamodule.test_dataloader()
-
-    with temporary_default_dtype(_resolve_data_dtype(datamodule)):
-        model = instantiate(config.model, _convert_="all")
-    model = _prepare_model(
-        LoadedModel(model=model),
-        config=config,
-        datamodule=datamodule,
-        data_dtype=_resolve_data_dtype(datamodule),
-    )
     outputs = instantiate(config.task.outputs)
     optimizer = instantiate(config.task.optimizer)(model.parameters())
-    scheduler = instantiate(config.task.scheduler)(optimizer=optimizer)
+    scheduler = instantiate(config.task.scheduler)(optimizer=optimizer) if config.task.scheduler else None
+    policy, state = Policy(), TrainingState()
+    event = Validation(0, 0, None, None, None, {}, eligible=False)
+    best_path = Path(config.run_path) / "best_model.pth"
+
+    def save_best(current, epoch, losses):
+        nonlocal state, event
+        metrics = {"val_" + name: float(value) for name, value in losses.items() if name != "Total_loss"}
+        metrics["val_total_loss"] = float(losses["Total_loss"])
+        event = Validation(epoch + 1, epoch + 1, None, None, None, metrics)
+        state, decision = decide(policy, state, event)
+        if decision.save_best:
+            torch.save({"model": current, "epoch": epoch, "val_total_loss": state.best,
+                        "energy_derivative_scaling_version": current.energy_derivative_scaling_version},
+                       best_path)
 
     model = train_loop(
         model=model,
@@ -531,22 +550,23 @@ def tmp_train(config: DictConfig):
         device=config.device,
         num_epochs=config.trainer.max_epochs,
         log_frequency=config.trainer.log_every_n_steps,
+        on_validation_end=save_best,
     )
 
+    best = best_path if state.best is not None else None
+    record = training_record(
+        "temporary", policy, state, event, properties={}, domains={"default": 1.},
+        artifacts=training_paths(config.run_path, training_log="training.log", best=best),
+    )
+    save_training_manifest(config, datamodule, model, best_path=best, training=record)
     if config.deploy_model:
-        model_path = [str(f) for f in Path(f"{config.run_path}").rglob("best_model.pth*")]
-        if not model_path:
-            log.warning("Skipping deploy because no best_model.pth checkpoint was written to <%s>.", config.run_path)
+        if best is None:
+            log.warning("Skipping deployment because validation produced no finite score.")
             return
-        if len(model_path) > 1:
-            log.warning("Multiple best models found, using the last one.")
-        model_path = model_path[-1]
         deploy(
-            model_path,
+            str(best_path),
             f"{config.run_path}/compiled_model.pt",
+            device="cpu",
             uncertainty_spec=OmegaConf.select(config, "deploy.uncertainty", default=None),
         )
         log.debug(f"Deploying compiled model at <{config.run_path}/compiled_model.pt>")
-
-
-tmptrain = tmp_train

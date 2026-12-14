@@ -1,0 +1,14 @@
+# Run from example/simulate/lammps with the package exported in interface/README.md.
+# Override model_path and simulator.engine.command on the command line as needed.
+defaults:
+  - simulator: lammps
+model_path: ../../../runs/lammps-painn
+run_path: ../../../runs/lammps-smoke
+device: cpu
+simulator:
+  init_traj: ../../LiFePO4.traj
+  start_index: 448
+  engine:
+    command: lmp
+  run_kwargs:
+    steps: 3

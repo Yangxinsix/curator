@@ -1,9 +1,13 @@
-# curator/model/compat.py
+"""Resolve historical class paths while loading pickled Torch models."""
+
 from __future__ import annotations
 
 import importlib
 import sys
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
+
+from .nequip import Nequip
+from .painn import Painn
 
 _ALIAS_TABLE: Dict[Tuple[str, str], Any] = {}
 
@@ -17,20 +21,32 @@ def register_class_alias(module_path: str, old_name: str, new_obj: Any) -> None:
     setattr(module, old_name, new_obj)
 
 
-# PainnModel -> Painn
-from .painn import Painn
+class OutputSpec:
+    """Keep historical readout metadata loadable and serializable during upgrades."""
 
-register_class_alias(
-    module_path="curator.model.painn",
-    old_name="PainnModel",
-    new_obj=Painn,
-)
+    def __init__(
+        self,
+        key: str,
+        dim: int = 1,
+        is_atomwise: bool = False,
+        reduction: Optional[str] = "sum",
+        atomwise_key: Optional[str] = None,
+        write_atomwise: bool = False,
+    ) -> None:
+        self.key = key
+        self.dim = dim
+        self.is_atomwise = is_atomwise
+        self.reduction = reduction
+        self.atomwise_key = atomwise_key
+        self.write_atomwise = write_atomwise
 
-# NequipModel -> Nequip
-from .nequip import Nequip
 
-register_class_alias(
-    module_path="curator.model.nequip",
-    old_name="NequipModel",
-    new_obj=Nequip,
-)
+def _register_legacy_outputspec() -> None:
+    import curator.layer._atomwise_nn as atomwise
+
+    if not hasattr(atomwise, "OutputSpec"):
+        register_class_alias(atomwise.__name__, "OutputSpec", OutputSpec)
+
+
+register_class_alias("curator.model.painn", "PainnModel", Painn)
+register_class_alias("curator.model.nequip", "NequipModel", Nequip)

@@ -9,6 +9,7 @@ from torch import nn
 
 from curator.data import properties
 from ..utils import find_layer_by_name_recursive
+from .readout import readout_parameter_layout
 
 logger = logging.getLogger(__name__)
 
@@ -26,12 +27,19 @@ class FeatureExtractor(nn.Module):
         invariants_only: bool = True,
     ) -> None:
         super().__init__()
-        self.repr_callback = repr_callback
+        # A parent model callback must not register the parent as a submodule.
+        object.__setattr__(self, "repr_callback", repr_callback)
         self._features: List[torch.Tensor] = []
         self._grads: List[torch.Tensor] = []
+        self._execution_grads: List[Optional[torch.Tensor]] = []
+        self._readout_layouts = []
+        self._module_execution_indices = {}
+        self._captured_parameter_ids = set()
+        self._module_names = {}
         self.hooks = []
         self.model_outputs = model_outputs if model_outputs is not None else ["feature", "gradient"]
         self.target_layer = target_layer
+        self.edge_readout = target_layer == "edge_readout"
         self.target_domain = target_domain
         self.num_layers = num_layers
         self.invariants_only = invariants_only
@@ -39,12 +47,33 @@ class FeatureExtractor(nn.Module):
         if self.repr_callback is not None:
             self.add_hooks()
 
-    def save_feats_hook(self, _, in_feat) -> None:
+    def save_feats_hook(self, module, in_feat) -> None:
         new_feat = torch.cat(
             (in_feat[0].detach().clone(), torch.ones_like(in_feat[0][:, 0:1])),
             dim=-1,
         )
         self._features.append(new_feat)
+        layout = readout_parameter_layout(module)
+        layout["module_name"] = self._module_names.get(id(module), type(module).__name__)
+        parameter_ids = {id(p) for p in module.parameters(recurse=False)}
+        if parameter_ids & self._captured_parameter_ids:
+            layout.update(supported=False, reason="Repeated/shared readout parameters need their gradient contributions combined before projection.")
+        self._captured_parameter_ids.update(parameter_ids)
+        self._readout_layouts.append(layout)
+        self._execution_grads.append(None)
+        self._module_execution_indices.setdefault(id(module), []).append(len(self._features) - 1)
+
+    def save_output_hook(self, module, _, output) -> None:
+        # Autograd may visit independent branches in a different order from
+        # their forward execution. Bind each adjoint to its own captured input.
+        index = self._module_execution_indices[id(module)].pop()
+        if torch.is_tensor(output) and output.requires_grad:
+            gradients = self._execution_grads
+
+            def save_gradient(gradient):
+                gradients[index] = gradient.detach().clone()
+
+            output.register_hook(save_gradient)
 
     def save_segmented_feats_hook(self, module, in_feat) -> None:
         feat = in_feat[0]
@@ -64,12 +93,13 @@ class FeatureExtractor(nn.Module):
     def attach(self, repr_callback: nn.Module) -> None:
         if self.hooks:
             self.unhook()
-        self.repr_callback = repr_callback
+        # A parent model callback must not register the parent as a submodule.
+        object.__setattr__(self, "repr_callback", repr_callback)
         self.add_hooks()
 
     def detach(self) -> None:
         self.unhook()
-        self.repr_callback = None
+        object.__setattr__(self, "repr_callback", None)
 
     def register_repr_callback(self, repr_callback: nn.Module) -> None:
         self.attach(repr_callback)
@@ -92,28 +122,44 @@ class FeatureExtractor(nn.Module):
                 "Multiple domains detected in readout; FeatureExtractor defaults to the first discovered domain. "
                 "Set target_domain to select explicitly."
             )
+            search_root = next(iter(domain_modules.values()))
 
         layer = self._resolve_target_layer(search_root)
-        assert layer is not None, f"Target layer {self.target_layer} is not found!"
+        if layer is None and self.target_layer == "readout" and search_root is not self.repr_callback:
+            layer = search_root
+        if layer is None:
+            raise ValueError(f"Target layer {self.target_layer} is not found.")
+        self.edge_readout = self.target_layer == "edge_readout" or layer is getattr(search_root, "edge_readout", None)
         if self.num_layers is not None:
             if not self._has_segmented_input(layer):
                 raise ValueError("num_layers requires a target layer with segmented inputs.")
             self.hooks.append(layer.register_forward_pre_hook(self.save_segmented_feats_hook))
             return
 
-        layer = self._default_target(layer)
-        linear_modules = [m for m in layer.modules() if isinstance(m, self._linear_types)]
+        self.attach_linear_hooks(self._default_target(layer))
+
+    def attach_linear_hooks(self, layer: nn.Module) -> None:
+        """Capture a resolved tensor head, including Curator scalar layers."""
+        self._module_names = {id(module): name for name, module in layer.named_modules()}
+        # torch.package restores NequIP classes in a separate namespace.
+        # This enables input hooks only. Joint gradients still need a known layout.
+        linear_modules = [
+            m for m in layer.modules()
+            if isinstance(m, self._linear_types) or type(m).__name__ == "ScalarLinearLayer"
+        ]
         if not linear_modules:
             logger.warning("No linear-like submodules found under target layer %s", self.target_layer)
         for child in linear_modules:
             self.hooks.append(child.register_forward_pre_hook(self.save_feats_hook))
-            self.hooks.append(child.register_backward_hook(self.save_grads_hook))
+            self.hooks.append(child.register_forward_hook(self.save_output_hook))
 
     def forward(self, data: properties.Type, predict: bool = False) -> properties.Type:
         if predict:
             data = self.repr_callback(data.copy())
         data[properties.feature] = self._features
-        data[properties.gradient] = self._grads[::-1]
+        captured_grads = [gradient for gradient in self._execution_grads if gradient is not None]
+        data[properties.gradient] = captured_grads if captured_grads else self._grads[::-1]
+        data["readout_layouts"] = self._readout_layouts
         self._reset()
         return data
 
@@ -127,6 +173,10 @@ class FeatureExtractor(nn.Module):
     def _reset(self) -> None:
         self._features = []
         self._grads = []
+        self._execution_grads = []
+        self._readout_layouts = []
+        self._module_execution_indices = {}
+        self._captured_parameter_ids = set()
 
     def _select_segmented_feat(self, module: nn.Module, feat: torch.Tensor) -> torch.Tensor:
         widths = [int(width) for width in getattr(module, "in_features_list")]
@@ -189,7 +239,8 @@ class FeatureExtractor(nn.Module):
 
     @staticmethod
     def _resolve_linear_types() -> Sequence[type]:
-        types: List[type] = [nn.Linear]
+        from ..wrappers.scalar import ScalarLinearLayer as CuratorScalarLinear
+        types: List[type] = [nn.Linear, CuratorScalarLinear]
         if util.find_spec("e3nn.o3"):
             from e3nn import o3
 

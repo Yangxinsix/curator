@@ -1,3 +1,5 @@
+:orphan:
+
 Using models for simulations
 ============================
 
@@ -5,7 +7,7 @@ When model training is finished, you can use the models for simulations.
 
 Similar to the training part, you can run a minimal example after simply providing the trained model path and the initial structure for the simulation:
 
-.. colde-block:: bash
+.. code-block:: bash
     :linenos:
 
     curator-simulate model_path=best_model.ckpt simulator.init_traj=initial_structure.traj
@@ -15,7 +17,7 @@ CURATOR currently supports ASE and LAMMPS simulators for different simulation ta
 Considering the massive number of simulations that machine learning potentials can be used for, it is also possible for the users to define a class that is capable of running simulations they would like to perform.
 
 ASE calculator
--------------
+--------------
 
 It is possible to directly use the model by passing it into a ASE calculator. 
 

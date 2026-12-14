@@ -1,95 +1,144 @@
-.. _LAMMPS: https://github.com/lammps/lammps
-.. _CUDA: https://developer.nvidia.com/cuda-11-7-0-download-archive
-.. _cuDNN: https://docs.nvidia.com/deeplearning/cudnn/install-guide/index.html
-.. _KOKKOS: https://github.com/kokkos/kokkos
+Run a Curator model in LAMMPS
+=============================
 
-LAMMPS interface
-=================
-ASE MD engine is aimed for convenience but not for performance, so we need a new engine to make molecular dynamics faster.
-Now Curator has an interface to LAMMPS_, which is a popular MD code and supports GPU computing.
+Export a directory containing ``model.json`` and the associated model files.
+The manifest records the ordered elements, units, cutoff, calibration,
+available outputs, checksums and runtime requirements. Keep the directory
+together and use only models from trusted sources.
 
-Requirements
--------------
-CUDA_ (11.8)
+Export and run a single point
+-----------------------------
 
-cuDNN_
-
-Standalone CUDA and cuDNN are required for building LAMMPS. If you want to use different version of CUDA, make sure that ``PyTorch`` version is compatible with CUDA.
-The installation guide can be referred to:
-
-`CUDA installation <https://developer.nvidia.com/cuda-11-7-0-download-archive>`_
-
-`cuDNN installation <https://docs.nvidia.com/deeplearning/cudnn/install-guide/index.html>`_
-
-
-Build LAMMPS on Gbar
----------------------
-DTU Gbar has quite useful interactive GPUs and pre-installed packages for building LAMMPS. 
-Before building LAMMPS, the following packages are needed to be loaded.
+Start at the root of a source checkout after training the LiFePO4 example.
 
 .. code-block:: bash
 
-    module purge
-    module load cmake/3.24.0
-    module load intel/2020u1
-    module load cuda/11.8 gcc/10.2.0 openmpi/4.0.5-intel
+   curator-deploy runs/train/model_path --target lammps \
+     --element-types Li O P Fe --target-path runs/lammps-painn
 
+For standard single-domain JAX PaiNN, substitute ``runs/jax-painn`` for
+``runs/train/model_path``. Export converts the EMA parameters and physical
+calibration on CPU. Inference uses the selected Torch executor.
 
-Download LAMMPS
----------------------
-The installation is only tested with the following version of LAMMPS:
+Use a Curator-enabled LAMMPS and a data file with types Li, O, P, Fe in
+that order. Run the following input from the checkout root.
+
+.. code-block:: text
+
+   units metal
+   atom_style atomic
+   boundary p p p
+   newton on
+   read_data system.data
+   pair_style curator
+   pair_coeff * * runs/lammps-painn/model.json Li O P Fe
+   neighbor 0.3 bin
+   neigh_modify every 1 delay 0 check yes
+   compute q all pressure NULL pair
+   thermo_style custom step pe c_q[1] c_q[2] c_q[3] c_q[4] c_q[5] c_q[6] vol
+   thermo_modify format float %.16g
+   run 0
+
+Alternatively, Curator can create the data file and input from an ASE
+trajectory. This example uses frame 448 and writes the initial frame and
+three NVE steps to ``runs/lammps-smoke/trajectory.traj``.
 
 .. code-block:: bash
 
-    git clone -b stable_23Jun2022_update3 --depth 1 git@github.com:lammps/lammps
+   cd example/simulate/lammps
+   CUDA_VISIBLE_DEVICES="" curator-simulate cfg=simulate.yaml
 
+Set ``simulator.run_kwargs.steps=0`` for a single point. Pass
+``++simulator.engine.command=/path/to/lmp`` to change the executable.
+Use ``simulator.engine.input`` for your own LAMMPS template. It controls
+the integrator and the dumps. The default input uses a 1 fs time step and
+preserves any initial velocities.
 
-Patch curator into LAMMPS
+Select a backend
+----------------
+
+* ``--backend auto`` selects :doc:`ML-IAP <lammps_mliap>`. It supports
+  Python models, selected domain heads and uncertainty.
+* ``--backend torchscript`` runs a single scriptable potential on one
+  rank with LibTorch. It requires the CURATOR package and atom IDs.
+* ``--backend native_cuda`` selects the native FP32 executor for supported
+  MTP, NEP, ACE, CACE and DPA4C Nano models.
+  It reuses Curator's descriptor CUDA kernels and the Kokkos neighbor
+  list. The package includes an ML-IAP fallback by default. Pass
+  ``--no-reference-fallback`` to require the native executor.
+
+Check the line containing ``Curator selected backend`` in the log.
+For all versioned packages use ``newton on``, ``units metal``, a full
+neighbor list without exclusions and the exact manifest species order.
+Apply the pair style and coefficients again after ``read_restart``.
+The bridge rejects QEq, incomplete energy derivatives and known training
+graphs with a neighbor cap.
+
+For pair pressure use ``compute pressure NULL pair`` to exclude kinetic
+contributions. The component order in LAMMPS is xx, yy, zz, xy, xz, yz.
+Pressure in bar times volume in cubic angstroms divided by 1,602,176.5
+gives the corresponding pair virial in eV. Packages with
+``atomic_virial`` support ``stress/atom NULL pair`` with equal sharing
+between edge endpoints. No backend provides centroid stress.
+
+Optional native pressure
 ------------------------
 
-.. code-block:: bash
+For a three-dimensional atomic system using the native CUDA Curator pair
+alone, defer the virial transfer until pressure is requested. Use a
+temperature compute for total pressure or ``NULL pair`` for pair pressure.
 
-    cd <path_to_Curator/interface>
-    ./patch_lammps.sh <path_to_lammps>
+.. code-block:: text
 
+   compute t all temp
+   compute p all curator/pressure/kk t
+   compute q all curator/pressure/kk NULL pair
+   thermo_style custom step c_t c_p c_q c_q[1] c_q[2] c_q[3] vol
 
-Configure LAMMPS
------------------
-We need to provide the path of Torch library to CMake for installation. This can be achieved by adding `-DCMAKE_PREFIX_PATH=`python -c 'import torch;print(torch.utils.cmake_prefix_path)'`` tag to CMake.
-CMake will then use the Torch library from PyTorch python pacakge to configure LAMMPS.
+To pass the same pressure to a barostat with fix ID ``barostat``, use
+``fix_modify barostat temp t press p``. Use standard LAMMPS pressure for
+hybrid pair styles, other executors and systems with additional virial
+contributions.
 
-.. code-block:: bash
-
-    cd <path_to_lammps>
-    mkdir build
-    cd build
-    cmake ../cmake -DCMAKE_PREFIX_PATH=`python -c 'import torch;print(torch.utils.cmake_prefix_path)'` -DMKL_INCLUDE_DIR="$CONDA_PREFIX/include"
-    cmake -C ../cmake/presets/basic.cmake -C ../cmake/presets/kokkos-cuda.cmake
-
-Note that the default Torch library may use pre-C++11 ABI, which is not compatible with the C++17 ABI required by KOKKOS_. In this case, the users should download LibTorch with C++11 ABI and set the path to the CMake configuration.
-
-.. code-block:: bash
-
-    # change cuda and pytorch to your version
-    wget https://download.pytorch.org/libtorch/cu118/libtorch-cxx11-abi-shared-with-deps-2.3.1%2Bcu118.zip
-    unzip libtorch-cxx11-abi-shared-with-deps-2.3.1+cu118.zip
-    cd <path_to_lammps>
-    mkdir build
-    cd build
-    cmake ../cmake -DCMAKE_PREFIX_PATH=/path/to/libtorch -DMKL_INCLUDE_DIR="$CONDA_PREFIX/include" -C ../cmake/presets/basic.cmake -C ../cmake/presets/kokkos-cuda.cmake
-
-Another potential problem is that LibTorch usually requires quite new version of GLIBC library. This often requires the users to upgrade their GLIBC, but this can be quite cumbersome and the users are referred to elsewhere for this issue.
-
-Build LAMMPS
----------------
-.. code-block:: bash
-
-    make -j$(nproc)
-
-Deploy trained model
----------------------
-No documentation yet.
-
-Deploy trained model ensemble
+Native MTP and NEP on one node
 ------------------------------
-No documentation yet.
+
+Use a native CUDA build and MPI 3 or newer. The experimental multi-GPU
+path requires a fresh export whose manifest declares both ``runtime.mpi``
+and ``runtime.mpi_single_node``. An older export that declares no MPI
+support remains usable on one GPU. For example, export a trained model
+with the element order of your data file.
+
+.. code-block:: bash
+
+   curator-deploy runs/mtp/model_path --target lammps --backend native_cuda \
+     --element-types Li O P Fe --no-reference-fallback --target-path runs/mtp-mpi
+
+Point ``pair_coeff`` to the new ``runs/mtp-mpi/model.json``. On a cluster
+node with two GPUs visible to both ranks, run
+
+.. code-block:: bash
+
+   mpirun -n 2 lmp -k on g 2 -sf kk \
+     -pk kokkos neigh half newton on gpu/aware off -in in.lammps
+
+Check the per-rank PCI identifiers in the log. Each rank needs a distinct
+physical GPU. If the launcher masks each rank to its own device, use
+``-k on g 1``. Keep classic host-staged communication and Newton pair
+communication enabled. The ML-IAP CUDA path still requires one rank.
+
+Build and compatibility
+-----------------------
+
+The checkout's ``interface/README.md`` contains the CMake and Spack
+commands for LAMMPS ``stable_22Jul2025_update3``. Apply
+``python interface/install_lammps.py /path/to/lammps`` to a clean source
+copy before enabling ``PKG_CURATOR``. A TorchScript-only build needs
+LibTorch, OpenSSL and C++17. Enable ML-IAP and Python for the default
+executor. Add Kokkos CUDA, CUDA LibTorch and ``CURATOR_NATIVE_CUDA``
+for the native GPU executor.
+
+A raw TorchScript file from a legacy export still uses ``newton off``,
+``pair_style curator`` and a numeric mapping such as
+``pair_coeff * * raw.pt 3 8 15 26``. Re-export historical models if a
+requested virial is missing.

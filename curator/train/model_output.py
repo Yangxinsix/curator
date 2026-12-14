@@ -7,8 +7,10 @@ import torch
 from collections import OrderedDict
 from omegaconf import OmegaConf
 from curator.data import properties
+from curator.data.atoms_data import is_atomwise_target
 from .metrics import AtomsMetric
 from .sampling import OutputSampler
+from .reduction import observation_layout, weighted_sum
 
 class ModelOutput(nn.Module):
     """ Base class for model outputs."""
@@ -26,6 +28,7 @@ class ModelOutput(nn.Module):
         sample_fn: Optional[Callable] = None,
         is_penalty: bool = False,
         per_atom_loss: bool = False,
+        only_train: bool = False,
         # per_species_loss: bool=False,
         # per_species_metrics: bool=False,
     ) -> None:
@@ -46,6 +49,7 @@ class ModelOutput(nn.Module):
         self.target_property = target_property or name
         self.is_penalty = is_penalty
         self.per_atom_loss = per_atom_loss
+        self.only_train = bool(only_train)
         self.loss_fn = loss_fn
         self.loss_weight = loss_weight
         self.sampler = OutputSampler(
@@ -56,10 +60,9 @@ class ModelOutput(nn.Module):
         )
         if metrics is not None:
             self.train_metrics = nn.ModuleDict(metrics)
-            self.val_metrics = nn.ModuleDict({k: copy.copy(v) for k, v in metrics.items()})
-            self.test_metrics = nn.ModuleDict({k: copy.copy(v) for k, v in metrics.items()})
+            self.val_metrics = nn.ModuleDict({k: v.clone() for k, v in metrics.items()})
+            self.test_metrics = nn.ModuleDict({k: v.clone() for k, v in metrics.items()})
             
-            # here we found a serious bug that deepcopy is not working in hydra instantiate!!!
             self.metrics = {
                 "train": self.train_metrics,
                 "val": self.val_metrics,
@@ -77,6 +80,10 @@ class ModelOutput(nn.Module):
             target = dict(target)
         if not apply_sampling:
             return pred, target
+        if (self.prediction_property == properties.energy_gradient_forces
+                and self.target_property == properties.forces and target is not None
+                and self.prediction_property in target):
+            target[self.target_property] = target[self.prediction_property]
         return self.sampler.resolve_inputs(
             pred,
             target,
@@ -115,94 +122,143 @@ class ModelOutput(nn.Module):
         target_value = self._flatten_value(target[self.target_property])
         return pred_value, target_value
 
-    def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True) -> torch.Tensor:
-        if self.loss_weight == 0:
-            return 0.0
+    def _label_key(self):
+        return None if self.is_penalty else self.target_property
 
-        pred_value, target_value = self._resolve_value_pair(pred, target, apply_sampling=True)
-        if self.is_penalty:
-            loss = self.loss_weight * pred_value.square().mean()
-            num_obs = 1
-        elif self.loss_fn is not None:
-            if self.per_atom_loss and target is not None and properties.n_atoms in target:
-                n_atoms = self._flatten_value(target[properties.n_atoms])
-                if torch.is_tensor(n_atoms) and pred_value.shape[:1] == n_atoms.shape[:1]:
-                    scale = n_atoms.to(dtype=pred_value.dtype, device=pred_value.device)
-                    if pred_value.dim() > 1:
-                        scale = scale.reshape(scale.shape + (1,) * (pred_value.dim() - 1))
-                    pred_value = pred_value / scale
-                    target_value = target_value / scale
-            if getattr(self.loss_fn, "requires_batch", False):
-                loss = self.loss_weight * self.loss_fn(pred_value, target_value, target)
-            else:
-                loss = self.loss_weight * self.loss_fn(pred_value, target_value)
-            num_obs = target_value.view(-1).shape[0]
-        else:
-            return 0.0
+    def _layout_key(self):
+        # A custom reference field can still correspond to a standard atomwise head.
+        for key in (self.target_property, self.prediction_property, self.name):
+            if is_atomwise_target(key) or key in (
+                properties.stress, properties.energy_hessian, properties.energy_hessian_projected,
+            ):
+                return key
+        return self.target_property
 
-        self.loss += loss.item() * num_obs
-        self.num_obs += num_obs
+    def _skip_loss(self, target):
+        missing = self.loss_fn is None or target is None or self.target_property not in target
+        return self.loss_weight == 0 or (not self.is_penalty and missing)
 
-        if return_num_obs:
-            return loss, num_obs
-        return loss
+    def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True):
+        if getattr(self, "only_train", False) and not self.training:
+            # Training-only derivatives are absent from evaluation predictions.
+            sample = next((v for v in pred.values() if torch.is_tensor(v) and v.is_floating_point()), None)
+            zero = sample.new_zeros(()) if sample is not None else torch.zeros(())
+            return (zero, zero.long()) if return_num_obs else zero
+        if self._skip_loss(target):
+            # Keep a zero path to the model on a rank with no local labels.
+            value = self._flatten_value(pred[self.prediction_property])
+            loss = value.reshape(-1)[:0].sum()
+            return (loss, loss.new_zeros((), dtype=torch.long)) if return_num_obs else loss
+
+        predictions, batch = self._resolve_inputs(pred, target, apply_sampling=True)
+        batch = batch or {}
+        raw = predictions[self.prediction_property]
+        prediction = self._flatten_value(raw)
+        reference = (torch.zeros_like(prediction) if self.is_penalty
+                     else self._flatten_value(batch[self.target_property]))
+        if prediction.shape != reference.shape:
+            if prediction.numel() != reference.numel():
+                raise ValueError(f"Incompatible {self.name} prediction and target shapes: "
+                                 f"{prediction.shape}, {reference.shape}")
+            reference = reference.reshape_as(prediction)
+        if prediction.ndim == 0:
+            prediction, reference = prediction.reshape(1), reference.reshape(1)
+        indices = None
+        if self.sampler.enabled():
+            indices = predictions.get(self.sampler.sample_indices_key(self.prediction_property))
+        reference = reference.to(prediction)
+        valid, weight, graph = observation_layout(
+            batch, self._layout_key(), reference, label=self._label_key(),
+            sample_indices=indices, blocks=raw if isinstance(raw, list) else None,
+        )
+        if self.per_atom_loss and properties.n_atoms in batch:
+            n = batch[properties.n_atoms].reshape(-1)[graph].to(prediction).clamp_min(1)
+            scale = n.reshape((-1,) + (1,) * (prediction.ndim - 1))
+            prediction, reference = prediction / scale, reference / scale
+
+        loss_fn = None if self.is_penalty else self.loss_fn
+        if getattr(loss_fn, "reduction", None) in ("mean", "sum"):
+            # Keep the caller's loss module and its configured reduction intact.
+            loss_fn = copy.copy(loss_fn)
+            loss_fn.reduction = "none"
+        numerator, count = weighted_sum(
+            loss_fn, prediction, reference, batch, valid, weight, graph,
+        )
+        numerator = numerator * self.loss_weight
+        if getattr(self.loss_fn, "reduction", None) == "sum":
+            count = (count > 0).long()
+        loss = numerator / count.clamp_min(1)
+        self.loss = self.loss + numerator.detach()
+        self.num_obs = self.num_obs + count
+        return (loss, count) if return_num_obs else loss
 
     def update_metrics(self, pred: Dict, target: Dict, subset: str) -> None:
-        # If metrics is None, do nothing
-        if self.metrics is None:
-            return
-        
-        # If the subset does not exist (e.g. "train", "val", "test"), skip
-        if subset not in self.metrics:
-            return
+        self.calculate_metrics(pred, target, subset)
 
-        pred, target = self._resolve_inputs(pred, target, apply_sampling=False)
-        pred_value = self._flatten_value(pred[self.prediction_property])
-        target_value = self._flatten_value(target[self.target_property])
-        
-        for metric in self.metrics[subset].values():
-            if isinstance(metric, AtomsMetric):
-                metric(pred, target)
-            else:
-                metric(
-                    pred_value,
-                    target_value,
-                )
-
-    def calculate_metrics(self, pred: Dict, target: Dict, subset: str) -> None:
-        if self.metrics is None:
+    def calculate_metrics(self, pred: Dict, target: Dict, subset: str, *, metrics=None, physical=None):
+        if metrics is None and self.metrics:
+            metrics = self.metrics.get(subset)
+        if not metrics and physical is None:
             return {}
-
+        if subset != "train" and getattr(self, "only_train", False):
+            return {}
+        label = self._label_key()
+        if label is not None and label not in target:
+            return {}
         pred, target = self._resolve_inputs(pred, target, apply_sampling=False)
-        pred_value = self._flatten_value(pred[self.prediction_property]).detach()
-        target_value = self._flatten_value(target[self.target_property]).detach()
-        
+        raw = pred[self.prediction_property]
+        p = self._flatten_value(raw).detach()
+        y = (torch.zeros_like(p) if self.is_penalty else
+             self._flatten_value(target[self.target_property]).detach().reshape_as(p))
+        if p.ndim == 0:
+            p, y = p.reshape(1), y.reshape(1)
+        # Metrics cover all labeled rows, even for sampled or disabled losses.
+        valid, weight, graph = observation_layout(
+            target, self._layout_key(), y, label=label, blocks=raw if isinstance(raw, list) else None,
+        )
+        if label is None and not self.is_penalty:
+            valid = valid & torch.isfinite(y)
+        if physical is not None:
+            physical.add(self.name, p, y, valid, target, graph.reshape(weight.shape))
+        if not metrics:
+            return {}
+        filtered = p[valid], y[valid]
+        if not filtered[0].numel():
+            return {}
         batch_val = OrderedDict()
-        for k in self.metrics[subset]:
-            if isinstance(self.metrics[subset][k], AtomsMetric):
-                metric = self.metrics[subset][k](pred, target)
-                for k2, v in metric.items():
-                    batch_val[f"{subset}_{self.name}_{k2}"] = v
+        for name, metric in metrics.items():
+            if isinstance(metric, AtomsMetric):
+                metadata = getattr(metric, "size_key", getattr(metric, "label_key", None))
+                inputs = {metric.value_key: filtered[0]}
+                labels = {metric.value_key: filtered[1]}
+                if metadata is not None:
+                    rows = target[metadata].reshape((-1,) + (1,) * (y.ndim - 1))
+                    inputs[metadata] = labels[metadata] = rows.expand_as(y)[valid]
+                values = metric(inputs, labels)
             else:
-                metric = self.metrics[subset][k](
-                    pred_value,
-                    target_value,
-                )
-                batch_val[f"{subset}_{self.name}_{k}"] = metric
-        
+                values = {name: metric(*filtered)}
+            for key, result in values.items():
+                batch_val[f"{subset}_{self.name}_{key}"] = result
         return batch_val
-    
+
     def accumulate_loss(self):
-        loss = self.loss / self.num_obs
-        return loss
-    
+        if torch.is_tensor(self.num_obs):
+            return self.loss / self.num_obs.clamp_min(1)
+        return 0.0
+
     def accumulate_metrics(self, subset):
         if self.metrics is None or subset not in self.metrics:
             return {}
         
         all_metrics = {}
         for k, v in self.metrics[subset].items():
-            all_metrics[k] = v.compute()
+            if not v.update_called:
+                continue
+            result = v.compute()
+            if isinstance(result, dict):
+                all_metrics.update(result)
+            else:
+                all_metrics[k] = result
         return all_metrics
     
     def reset_loss(self) -> None:
@@ -221,22 +277,6 @@ class ModelOutput(nn.Module):
             for k in self.metrics[subset]:
                 self.metrics[subset][k].reset()
     
-    # # def register_key(self,)
-    
-    # def add_metrics(self, name: str, metric: Metric, subset: Optional[str]=None) -> None:
-    #     if subset is None:
-    #         for k1 in self.metrics:
-    #             self.metrics[k1][name] = metric
-    #     else:
-    #         self.metrics[subset][name] = metric
-    
-    # def update_metrics(self, metric_dict: Dict[str, Metric], subset: Optional[str]=None) -> None:
-    #     if subset is None:
-    #         for k1 in self.metrics:
-    #             self.metrics[k1].update(metric_dict)
-    #     else:
-    #         self.metrics[subset].update(metric_dict)
-
 
 class DistillOutput(ModelOutput):
     """Minimal teacher-student distillation loss for a single property."""
@@ -259,6 +299,7 @@ class DistillOutput(ModelOutput):
         only_train: bool = True,
         cache_key: Optional[str] = None,
         teacher_projection_probe_key: Optional[str] = None,
+        online_teacher_columns: Optional[Dict[str, str]] = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -272,6 +313,7 @@ class DistillOutput(ModelOutput):
             sample_index_key=sample_index_key,
             sample_fn=sample_fn,
             is_penalty=False,
+            only_train=only_train,
         )
         self.teacher_model_path = str(teacher_model_path) if teacher_model_path is not None else None
         self.student_property = student_property or name
@@ -282,11 +324,18 @@ class DistillOutput(ModelOutput):
             if isinstance(teacher_cfg, dict)
             else teacher_cfg
         )
-        self.only_train = bool(only_train)
         self.cache_key = cache_key or self.teacher_model_path or self.name
         self.teacher_projection_probe_key = teacher_projection_probe_key
+        self.online_teacher_columns = dict(online_teacher_columns or {})
         self._teacher_state: Dict[str, Any] = {}
         self._student_rescale_layers = []
+
+    def __getstate__(self):
+        # Lightning serializes outputs for fine-tuning. The online teacher
+        # belongs to the process-local cache and can be reconstructed lazily.
+        state = super().__getstate__()
+        state["_teacher_state"] = {}
+        return state
 
     def bind_rescale_layers(self, layers) -> None:
         self._student_rescale_layers = list(layers)
@@ -297,19 +346,31 @@ class DistillOutput(ModelOutput):
                 f"Offline distillation batch is missing '{self.teacher_property}'. "
                 f"Available keys: {sorted(target.keys())}"
             )
-        value = target[self.teacher_property]
-        if self.student_property in {
-            properties.energy_hessian,
-            properties.energy_hessian_sampled,
-            properties.energy_hessian_projected,
-        }:
+        return self._normalize_teacher_value(target[self.teacher_property], target)
+
+    def _normalize_teacher_value(self, value, target: Dict):
+        """Express a physical teacher prediction in the student's loss units."""
+        if self.student_property == properties.node_feature_distill:
+            # Hidden features live in representation space, not physical units.
+            return value
+        key = self.student_property
+        if key in {properties.energy_hessian, properties.energy_hessian_sampled,
+                   properties.energy_hessian_projected}:
             for layer in self._student_rescale_layers:
-                rescale = layer
-                if hasattr(layer, "domain_modules"):
-                    rescale = layer.domain_modules[layer._get_domain(target)]
-                for scale in getattr(rescale, "scales", []):
-                    if scale.key == properties.energy:
-                        value = value / scale.scale
+                rescale = (layer.domain_modules[layer._get_domain(target)]
+                           if hasattr(layer, "domain_modules") else layer)
+                if (hasattr(rescale, "energy_derivatives") and key not in rescale.energy_derivatives
+                        and key not in getattr(rescale, "force_derivatives", ())):
+                    # Old standalone rescale layers assumed a conservative
+                    # Hessian when the force producer had not been bound.
+                    for scale in rescale.scales:
+                        if scale.key == properties.energy:
+                            value = ([v / scale.scale for v in value] if isinstance(value, list)
+                                     else value / scale.scale)
+                else:
+                    # Bound layers know whether the differentiated force was
+                    # direct or conservative. Use their actual calibration.
+                    value = layer.unscale({**target, key: value}, force_process=True)[key]
             return value
 
         normalized = target.copy()
@@ -325,8 +386,12 @@ class DistillOutput(ModelOutput):
 
             if not self.teacher_model_path:
                 raise ValueError(f"{self.__class__.__name__} requires `teacher_model_path`.")
-            teacher_path = Path(self.teacher_model_path)
-            if teacher_path.is_dir():
+            from curator.model.adapter import is_external_model_spec
+
+            teacher_path = self.teacher_model_path
+            if not is_external_model_spec(teacher_path):
+                teacher_path = Path(teacher_path)
+            if isinstance(teacher_path, Path) and teacher_path.is_dir():
                 resolved = find_best_model(teacher_path)
                 if resolved is None:
                     raise FileNotFoundError(
@@ -341,13 +406,17 @@ class DistillOutput(ModelOutput):
                 load_weights_only=False,
                 cfg=self.teacher_cfg,
             )
+            columns = getattr(self, "online_teacher_columns", None)
+            if not columns and self.teacher_output_property == properties.node_final_feature:
+                columns = {self.teacher_output_property: self.teacher_property}
+            if columns:
+                from .distill import prepare_teacher_model_for_offline_distillation
+
+                prepare_teacher_model_for_offline_distillation(teacher, columns)
             teacher.eval()
             for parameter in teacher.parameters():
                 parameter.requires_grad_(False)
             self._teacher_state["model"] = teacher
-            self._teacher_state["rescale_layers"] = [
-                layer for layer in getattr(teacher, "output_modules", []) if hasattr(layer, "unscale")
-            ]
 
         teacher.to(device=reference.device)
         if reference.is_floating_point():
@@ -361,15 +430,20 @@ class DistillOutput(ModelOutput):
             return cached
 
         student_value = pred[self.student_property]
-        teacher = self._resolve_teacher_model(student_value)
+        reference = student_value[0] if isinstance(student_value, list) else student_value
+        teacher = self._resolve_teacher_model(reference)
         teacher_input = {
             key: value
             for key, value in target.items()
             if not (isinstance(key, str) and key.startswith("__distill_teacher_cache__"))
         }
-        teacher_pred = teacher(teacher_input)
-        for layer in self._teacher_state.get("rescale_layers", []):
-            teacher_pred = layer.unscale(teacher_pred, force_process=True)
+        if properties.energy_hessian_projected in getattr(self, "online_teacher_columns", {}):
+            probes = properties.energy_hessian_probe_vectors
+            teacher_input[probes] = pred[probes]
+        # Differentiate the teacher to obtain derivatives, then keep only physical labels.
+        with torch.enable_grad():
+            teacher_pred = teacher(teacher_input)
+        teacher_pred = {k: v.detach() if torch.is_tensor(v) else v for k, v in teacher_pred.items()}
 
         cache[self.cache_key] = teacher_pred
         return teacher_pred
@@ -390,9 +464,20 @@ class DistillOutput(ModelOutput):
                     f"Available keys: {sorted(teacher_pred.keys())}"
                 )
             teacher_value = teacher_pred[self.teacher_output_property]
-        else:
+            if apply_sampling:
+                teacher_value = self._normalize_teacher_value(teacher_value, target)
+        elif apply_sampling:
             teacher_value = self._teacher_target_from_batch(target)
+        else:
+            # Metrics compare physical predictions with physical targets.
+            teacher_value = target[self.teacher_property]
 
+        if (self.student_property == properties.node_feature_distill
+                and teacher_value.shape != pred[self.student_property].shape):
+            raise ValueError(
+                f"Expected teacher node features shaped {tuple(pred[self.student_property].shape)}, "
+                f"got {tuple(teacher_value.shape)}. Set task.teacher_node_features to the teacher width."
+            )
         if self.teacher_projection_probe_key is not None:
             if self.teacher_projection_probe_key not in pred:
                 raise KeyError(
@@ -408,6 +493,17 @@ class DistillOutput(ModelOutput):
 
         target[self.target_property] = teacher_value
         if not apply_sampling:
+            # The sampled Hessian head only emits the selected physical rows.
+            # Gather the matching teacher entries without drawing new indices
+            # or applying the student's loss normalization.
+            if (self.student_property == properties.energy_hessian_sampled
+                    and torch.is_tensor(teacher_value) and teacher_value.ndim == 4):
+                indices = self.sampler.resolve_sample_indices(pred, self.student_property, peer=target)
+                if indices is None:
+                    raise ValueError("Sampled Hessian metrics require the student's row indices.")
+                target[self.target_property], _ = self.sampler.sample(
+                    target, self.target_property, indices=indices,
+                )
             return pred, target
         return self.sampler.resolve_inputs(
             pred,
@@ -416,23 +512,9 @@ class DistillOutput(ModelOutput):
             target_property=self.target_property,
         )
 
-    def calculate_loss(self, pred: Dict, target: Optional[Dict] = None, return_num_obs=True) -> torch.Tensor:
-        student_value, target_value = self._resolve_value_pair(pred, target, apply_sampling=True)
-        num_obs = student_value.view(-1).shape[0]
-        zero = student_value.new_zeros(())
+    def _label_key(self):
+        # A missing experimental target does not mask a teacher prediction.
+        return None if self.teacher_model_path else self.teacher_property
 
-        if self.loss_weight == 0 or (self.only_train and not self.training):
-            if return_num_obs:
-                return zero, num_obs
-            return zero
-
-        if getattr(self.loss_fn, "requires_batch", False):
-            loss = self.loss_weight * self.loss_fn(student_value, target_value, target)
-        else:
-            loss = self.loss_weight * self.loss_fn(student_value, target_value)
-        self.loss += loss.item() * num_obs
-        self.num_obs += num_obs
-
-        if return_num_obs:
-            return loss, num_obs
-        return loss
+    def _skip_loss(self, target):
+        return self.loss_weight == 0

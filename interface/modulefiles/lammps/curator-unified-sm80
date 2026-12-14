@@ -1,0 +1,3 @@
+#%Module5.1
+set profile cuda-sm80
+source [file join [file dirname $ModulesCurrentModulefile] .curator-native.tcl]

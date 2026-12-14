@@ -1,19 +1,29 @@
-import argparse
-from pathlib import Path
 from typing import List, Optional
 
+from ..api.export import _CONVERSION_SUFFIXES, convert_checkpoint
 from .common import argcomplete, prepare_cli_environment
+from .tool_io import ArgumentParser, run_cli
 
 
 def _convert_parse_args(argv: Optional[List[str]] = None):
-    parser = argparse.ArgumentParser(
+    parser = ArgumentParser(
         description="Convert model checkpoints between Curator and external formats, or change Curator model structure.",
         fromfile_prefix_chars="+",
     )
     parser.add_argument("ckpt_path", metavar="INPUT_FILE", type=str, help="Path to a MACE or Curator checkpoint to convert")
-    parser.add_argument("-o", "--output", type=str, help="Output path for the converted checkpoint (default: alongside input with _converted suffix)")
+    parser.add_argument("--json", action="store_true", help="Emit a single JSON result on stdout.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview conversion without loading weights or writing files.")
+    parser.add_argument("--mode", help="Conversion mode, equivalent to one flag. Legacy default is mace-to-curator.")
+    parser.add_argument("-o", "--output", "--out", type=str, help="Output path for the converted checkpoint (default: alongside input with _converted suffix)")
     parser.add_argument("--device", type=str, default="cpu", help="Device for loading the checkpoint; defaults to CPU so conversion works without GPUs")
     parser.add_argument("-u", "--update", action="store_true", help="Update an old CURATOR checkpoint by rebuilding the stored model.")
+    parser.add_argument(
+        "--upgrade-energy-scaling", action="store_true",
+        help="Save a v1 potential. Explicitly compare historical main v0 inference with v1 on the same input.",
+    )
+    parser.add_argument("--comparison-data", help="ASE trajectory for --upgrade-energy-scaling, e.g. example/LiFePO4.traj@0:4")
+    parser.add_argument("--comparison-report", help="Output JSON for the v0/v1 comparison.")
+    parser.add_argument("--comparison-cutoff", type=float, help="Neighbor radius if unavailable in the potential.")
     parser.add_argument("--e3nn-to-cueq", action="store_true", help="Convert a Curator e3nn model checkpoint to cuequivariance backend.")
     parser.add_argument("--cueq-to-e3nn", action="store_true", help="Convert a Curator cuequivariance model checkpoint back to e3nn backend.")
     parser.add_argument("--mace-to-curator", action="store_true", help="Convert an original MACE checkpoint to a Curator MACE checkpoint.")
@@ -35,140 +45,49 @@ def _convert_parse_args(argv: Optional[List[str]] = None):
     return parser.parse_args(argv)
 
 
-def _parse_domain_selectors(values: Optional[List[str]]):
-    if not values:
-        return None
+def _parse_domain_selectors(domains):
     selectors = []
-    for value in values:
-        for token in str(value).split(","):
-            token = token.strip()
-            if token == "":
-                continue
-            try:
-                selectors.append(int(token))
-            except ValueError:
-                selectors.append(token)
+    for value in domains or ():
+        for part in str(value).split(","):
+            token = part.strip()
+            if token:
+                try:
+                    selectors.append(int(token))
+                except ValueError:
+                    selectors.append(token)
     return selectors or None
 
 
-def convert_main(argv: Optional[List[str]] = None):
-    prepare_cli_environment()
+def convert_main(argv: Optional[List[str]] = None) -> int:
     args = _convert_parse_args(argv)
-    from ..model.checkpoint_upgrade import upgrade_checkpoint
-    from ..model.conversion import (
-        convert_cueq_to_e3nn,
-        convert_e3nn_to_cueq,
-        convert_multi_to_selected_domains,
-        convert_single_to_multi_domain,
-        build_mace_from_curator,
-        load_official_mace_as_curator,
-    )
-    from ..utils import load_model, load_models
 
-    device = args.device
-    target = None
-    selected_modes = [
-        args.update,
-        args.e3nn_to_cueq,
-        args.cueq_to_e3nn,
-        args.mace_to_curator,
-        args.curator_to_mace,
-        args.single_to_multi,
-        args.multi_to_single,
-    ]
-    if sum(bool(mode) for mode in selected_modes) > 1:
-        raise ValueError("Choose only one conversion mode at a time.")
-    domain_selectors = _parse_domain_selectors(args.domains)
+    def convert():
+        modes = [name for name in _CONVERSION_SUFFIXES if getattr(args, name.replace("-", "_"))]
+        if args.mode is not None:
+            modes.append(args.mode)
+        if len(modes) > 1:
+            raise ValueError("Choose only one conversion mode at a time.")
+        if not args.dry_run and not args.json:
+            prepare_cli_environment()
+        return convert_checkpoint(
+            args.ckpt_path,
+            # Keep the original command's implicit MACE conversion for existing scripts.
+            mode=modes[0] if modes else "mace-to-curator",
+            out=args.output,
+            device=args.device,
+            domains=_parse_domain_selectors(args.domains),
+            comparison_data=args.comparison_data,
+            comparison_report=args.comparison_report,
+            comparison_cutoff=args.comparison_cutoff,
+            dry_run=args.dry_run,
+        )
 
-    if args.update:
-        target = upgrade_checkpoint(ckpt_path=args.ckpt_path, output_path=args.output, device=device)
-    elif args.single_to_multi or args.multi_to_single:
-        import torch
-
-        ckpt_path = Path(args.ckpt_path)
-        if args.output is None:
-            if args.single_to_multi:
-                suffix = "_multi"
-            else:
-                suffix = "_domains" if domain_selectors and len(domain_selectors) > 1 else "_single"
-            output_path = ckpt_path.with_name(f"{ckpt_path.stem}{suffix}{ckpt_path.suffix}")
-        else:
-            output_path = args.output
-
-        if args.single_to_multi:
-            if domain_selectors:
-                raise ValueError("--domains is only valid with --multi-to-single.")
-            model = load_model(ckpt_path, device=torch.device(device), load_compiled=False, load_weights_only=False)
-            torch.save(convert_single_to_multi_domain(model), output_path)
-            target = output_path
-        else:
-            model = load_model(ckpt_path, device=torch.device(device), load_compiled=False, load_weights_only=False)
-            torch.save(convert_multi_to_selected_domains(model, domains=domain_selectors), output_path)
-            target = output_path
-    elif args.e3nn_to_cueq or args.cueq_to_e3nn:
-        import torch
-
-        from ..layer._cuequivariance_wrapper import IS_CUET_AVAILABLE
-
-        if args.cueq_to_e3nn and (not torch.cuda.is_available() or not IS_CUET_AVAILABLE):
-            raise RuntimeError(
-                "Converting from cueq to e3nn requires cuequivariance with CUDA. "
-                "Please run on a CUDA-enabled environment with cuequivariance installed."
-            )
-
-        try:
-            models = load_models(args.ckpt_path, device=torch.device(device), load_compiled=False)
-        except PermissionError as exc:
-            raise RuntimeError(
-                "Failed to load cueq checkpoint due to permission/CUDA issues. "
-                "cuequivariance typically requires CUDA; please run on a CUDA-enabled setup "
-                "with cuequivariance installed."
-            ) from exc
-        except Exception as exc:
-            if args.cueq_to_e3nn:
-                raise RuntimeError(
-                    "Failed to load cueq checkpoint. Ensure cuequivariance is installed and CUDA is available."
-                ) from exc
-            raise
-        if len(models) != 1:
-            raise ValueError("Cueq/e3nn conversion supports single-model checkpoints only.")
-        model = models[0]
-
-        if args.e3nn_to_cueq and args.cueq_to_e3nn:
-            raise ValueError("Choose only one of --e3nn-to-cueq or --cueq-to-e3nn.")
-        if args.e3nn_to_cueq:
-            converted = convert_e3nn_to_cueq(model)
-            suffix = "_cueq"
-        else:
-            converted = convert_cueq_to_e3nn(model)
-            suffix = "_e3nn"
-
-        ckpt_path = Path(args.ckpt_path)
-        output_path = args.output or ckpt_path.with_name(f"{ckpt_path.stem}{suffix}{ckpt_path.suffix}")
-        torch.save(converted, output_path)
-        target = output_path
-    elif args.mace_to_curator or args.curator_to_mace:
-        import torch
-
-        ckpt_path = Path(args.ckpt_path)
-        output_path = args.output
-        if output_path is None:
-            suffix = "_mace" if args.curator_to_mace else "_converted"
-            output_path = ckpt_path.with_name(f"{ckpt_path.stem}{suffix}{ckpt_path.suffix}")
-        if args.curator_to_mace:
-            model = load_model(ckpt_path, device=torch.device(device), load_compiled=False, load_weights_only=False)
-            torch.save(build_mace_from_curator(model), output_path)
-            target = output_path
-        else:
-            torch.save(load_official_mace_as_curator(ckpt_path, device=torch.device(device)), output_path)
-            target = output_path
-    else:
-        import torch
-
-        ckpt_path = Path(args.ckpt_path)
-        output_path = args.output or ckpt_path.with_name(f"{ckpt_path.stem}_converted{ckpt_path.suffix}")
-        torch.save(load_official_mace_as_curator(ckpt_path, device=torch.device(device)), output_path)
-        target = output_path
-
-    print(f"Converted checkpoint saved to {target}")
+    if args.json or args.dry_run:
+        return run_cli(convert, json_output=args.json)
+    result = convert()
+    artifacts = result["artifacts"]
+    if "comparison_report" in artifacts:
+        print(f"Scaling v0/v1 comparison saved to {artifacts['comparison_report']}")
+        print(result["warning"])
+    print(f"Converted checkpoint saved to {artifacts['model']}")
     return 0

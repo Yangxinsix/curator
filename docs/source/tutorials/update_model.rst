@@ -1,3 +1,5 @@
+:orphan:
+
 How to convert old model to new model
 =====================================
 

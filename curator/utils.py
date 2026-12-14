@@ -1,30 +1,32 @@
 import torch
-import json
 from ._torch_compat import ensure_torch_safe_globals
 
 ensure_torch_safe_globals()
 
 from e3nn.util.jit import script
 from omegaconf import open_dict, OmegaConf, DictConfig, ListConfig
-from hydra import compose, initialize, initialize_config_dir
-import hydra
-from hydra.utils import instantiate, get_class
-import inspect
-from collections import abc
+from hydra.utils import instantiate
+from collections import ChainMap, abc
 import logging
 import re
-from ase import units
-from pathlib import Path, PosixPath
+from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union, Dict, Literal
 import numpy as np
 
-from curator.data import properties
-def write_json(path: Union[str, Path], payload: Any, indent: int = 2) -> Path:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as handle:
-        json.dump(payload, handle, indent=indent)
-    return path
+from curator.data import NeighborListTransform, properties
+from .commands.common import log_logo
+from .config_utils import (
+    _camel_to_snake, _dictify_field, _dictify_sequence_nodes, _infer_sequence_key,
+    _listify_config_field, ensure_dict, escape_all, escape_special_characters,
+    get_all_pairs, normalize_config_sequences, prune_config_targets, read_user_config,
+    register_resolvers,
+)
+from .core.artifacts import (
+    as_dict, as_list, ensure_dir, error_result, module_available, normalize_model_paths,
+    normalize_string_list, path_status, read_json, safe_label, single_or_list, to_jsonable,
+    training_section, utc_now, write_json, write_text,
+)
+from .core.splits import split_list
 
 
 def save_npz(path: Union[str, Path], **payload: Any) -> Path:
@@ -33,27 +35,12 @@ def save_npz(path: Union[str, Path], **payload: Any) -> Path:
     np.savez_compressed(path, **payload)
     return path
 
-def register_resolvers():
-    OmegaConf.register_new_resolver("multiply", lambda x, y: x * y, replace=True)
-    OmegaConf.register_new_resolver("divide", lambda x, y: x / y, replace=True)
-    OmegaConf.register_new_resolver("multiply_fs", lambda x: x * units.fs, replace=True)
-    OmegaConf.register_new_resolver("divide_by_fs", lambda x: x / units.fs, replace=True)
 
-def split_list(lst, chunk_or_num, by_chunk_size=False):
-    if by_chunk_size:
-        num_chunks, remainder = divmod(len(lst), chunk_or_num)
-    else:
-        chunk_or_num, remainder = divmod(len(lst), chunk_or_num)
-    if by_chunk_size:
-        return [
-            lst[i * chunk_or_num + min(i, remainder):(i + 1) * chunk_or_num + min(i + 1, remainder)]
-            for i in range(num_chunks)
-        ]
-    else:
-        return [
-            lst[i * (chunk_or_num + (1 if i < remainder else 0)):(i + 1) * (chunk_or_num + (1 if i < remainder else 0))]
-            for i in range(chunk_or_num)
-        ]
+def model_state_dict(state_dict):
+    """Remove the Lightning prefix while preserving nested layers named model."""
+    model = {name[6:]: value for name, value in state_dict.items() if name.startswith("model.")}
+    return model or state_dict
+
 
 def _copy_config(config_like: Optional[Union[DictConfig, dict]]) -> Optional[DictConfig]:
     """Return a mutable DictConfig copy for easier manipulation."""
@@ -67,16 +54,71 @@ def _copy_config(config_like: Optional[Union[DictConfig, dict]]) -> Optional[Dic
     return None
 
 
-def _listify_config_field(config: Optional[DictConfig], field: str) -> None:
-    if config is None or field not in config:
-        return
-    value = config[field]
-    if isinstance(value, DictConfig):
-        config[field] = [value[k] for k in value.keys()]
-    elif isinstance(value, dict):
-        config[field] = list(value.values())
-    elif isinstance(value, ListConfig):
-        config[field] = list(value)
+def require_full_neighbor_list(model, *, data_config=None) -> None:
+    """Reject known training-time caps before replacing graphs with LAMMPS pairs.
+
+    Inspect the checkpoint's original data settings as well as the live model.
+    A graph probe after disabling internal neighbor lists cannot find a lost cap.
+    """
+    from omegaconf.errors import InterpolationResolutionError
+
+    def check(limit, location):
+        if limit is not None:
+            raise ValueError(
+                f"Cannot deploy {location}.max_neighbors={limit} with a full LAMMPS neighbor list. "
+                "The extra neighbors would change the trained model's graph."
+            )
+
+    def check_transform(transform, location):
+        if isinstance(transform, abc.Mapping):
+            check(transform.get("max_neighbors"), location)
+            neighbor = transform.get("neighbor_list")
+        else:
+            check(getattr(transform, "max_neighbors", None), location)
+            neighbor = getattr(transform, "neighbor_list", None)
+        if neighbor is not None and not isinstance(neighbor, str):
+            check_transform(neighbor, location + ".neighbor_list")
+
+    def data_path(mapping, key):
+        try:
+            return mapping.get(key)
+        except InterpolationResolutionError:
+            # A training data path may reference an environment variable that
+            # is absent at deployment. Don't resolve it to inspect shared caps.
+            return None
+
+    if isinstance(data_config, abc.Mapping):
+        # Mirror build_datamodule's shallow domain overrides. An explicit null
+        # can remove a shared limit, and string paths inherit shared defaults.
+        paths = data_path(data_config, "datapath")
+        domains = paths if isinstance(paths, abc.Mapping) and paths else (None,)
+        for name in domains:
+            entry = data_path(paths, name) if name is not None else None
+            data = ChainMap(entry, data_config) if isinstance(entry, abc.Mapping) else data_config
+            location = f"data.datapath.{name}" if name is not None else "data"
+            if data.get("data_type") == "Bamboo":
+                continue
+            if data.get("compute_neighbor_list", True):
+                check(data.get("max_neighbors"), location)
+            for i, transform in enumerate(data.get("transforms") or ()):
+                check_transform(transform, f"{location}.transforms[{i}]")
+
+    if isinstance(model, abc.Mapping):
+        # A new user config can replace the original input modules when
+        # reconstructing a state-dict checkpoint. Inspect the saved graph first.
+        inputs = model.get("input_modules") or ()
+        if isinstance(inputs, abc.Mapping):
+            inputs = inputs.values()
+        for i, layer in enumerate(inputs):
+            if isinstance(layer, abc.Mapping) and layer.get("compute_neighbor_list"):
+                check_transform(layer.get("batch_neighbor_list"), f"model.input_modules[{i}].batch_neighbor_list")
+    elif isinstance(model, torch.nn.Module):
+        for name, module in model.named_modules():
+            if isinstance(module, NeighborListTransform):
+                check(module.max_neighbors, name or "model")
+            batch_nl = getattr(module, "batch_nl", None)
+            if batch_nl is not None:
+                check_transform(batch_nl, f"{name or 'model'}.batch_nl")
 
 
 def load_trained_model(
@@ -85,13 +127,19 @@ def load_trained_model(
     load_compiled: bool = True,
     load_weights_only: bool = False,
     cfg: Optional[DictConfig] = None,
+    *,
+    require_full_neighbors: bool = False,
 ) -> torch.nn.Module:
     """Load a trained model or checkpoint and return a torch.nn.Module."""
     from curator.layer.wrappers import get_config_wrapper_config, get_model_wrapper_config
+    from curator.layer.wrappers.utils import temporary_default_dtype
     from curator.model.checkpoint_upgrade import _register_legacy_outputspec, _upgrade_legacy_checkpoint_model
-    from curator.model.conversion import convert_model_wrapper
+    from curator.model.conversion import convert_model_wrapper, restore_checkpoint_force_output
+    from curator.model.external import is_external_model_spec, load_external_model
 
     model_file = Path(model_file)
+    if require_full_neighbors and cfg is not None:
+        require_full_neighbor_list(cfg.get("model"), data_config=cfg.get("data"))
 
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -129,6 +177,8 @@ def load_trained_model(
             model.to(device)
         except Exception:
             pass
+        if require_full_neighbors:
+            require_full_neighbor_list(model)
         return model
 
     _register_legacy_outputspec()
@@ -147,6 +197,8 @@ def load_trained_model(
 
     if isinstance(obj, torch.nn.Module):
         obj = _upgrade_legacy_checkpoint_model(obj)
+        if require_full_neighbors:
+            require_full_neighbor_list(obj)
         obj.to(device)
         return obj
 
@@ -154,6 +206,11 @@ def load_trained_model(
         raise TypeError(f"Unsupported checkpoint format at {model_file}.")
 
     stored_model = obj.get("model")
+    if require_full_neighbors:
+        original = stored_model if isinstance(stored_model, torch.nn.Module) else (
+            obj.get("model_params") or obj.get("model_cfg")
+        )
+        require_full_neighbor_list(original, data_config=obj.get("data_params"))
     if isinstance(stored_model, torch.nn.Module):
         stored_model = _upgrade_legacy_checkpoint_model(stored_model)
         obj["model"] = stored_model
@@ -165,25 +222,44 @@ def load_trained_model(
         stored_model.to(device)
         return stored_model
 
-    model_cfg = cfg_copy.model if cfg_copy is not None else obj.get("model_params") or obj.get("model_cfg")
-    model_cfg = _copy_config(model_cfg)
-    if model_cfg is None:
-        raise ValueError("Checkpoint does not contain model parameters to instantiate.")
-    model_cfg = _compose_model_config(
-        model_cfg,
-        data_config=(cfg_copy.data if cfg_copy is not None else obj.get("data_params")),
-        task_config=(cfg_copy.task if cfg_copy is not None and "task" in cfg_copy else None),
-    )
-    _listify_config_field(model_cfg, "input_modules")
-    _listify_config_field(model_cfg, "output_modules")
-    model = instantiate(model_cfg, _convert_="all")
+    external_spec = obj.get("external_model_spec")
+    is_external = isinstance(external_spec, str) and is_external_model_spec(external_spec)
+    saved_dtype = None
+    if is_external:
+        state_dict = obj.get("state_dict")
+        if state_dict is None:
+            raise ValueError("Checkpoint is missing a state_dict.")
+        model_state = model_state_dict(state_dict)
+        saved_dtype = next((value.dtype for value in model_state.values()
+                            if torch.is_tensor(value) and value.is_floating_point()), None)
+        with temporary_default_dtype(saved_dtype):
+            model = load_external_model(external_spec, device=torch.device("cpu"))
+        if saved_dtype is not None:
+            model = model.to(dtype=saved_dtype)
+    else:
+        model_cfg = cfg_copy.model if cfg_copy is not None else obj.get("model_params") or obj.get("model_cfg")
+        model_cfg = _copy_config(model_cfg)
+        if model_cfg is None:
+            raise ValueError("Checkpoint does not contain model parameters to instantiate.")
+        model_cfg = _compose_model_config(
+            model_cfg,
+            data_config=(cfg_copy.data if cfg_copy is not None else obj.get("data_params")),
+            task_config=(cfg_copy.task if cfg_copy is not None and "task" in cfg_copy else None),
+        )
+        _listify_config_field(model_cfg, "input_modules")
+        _listify_config_field(model_cfg, "output_modules")
+        model = instantiate(model_cfg, _convert_="all")
 
     if stored_wrapper is not None:
-        model = convert_model_wrapper(model, stored_wrapper)
+        model = convert_model_wrapper(model, stored_wrapper, target_dtype=saved_dtype)
+    model = restore_checkpoint_force_output(model, obj)
+    if is_external:
+        model._curator_external_model_spec = external_spec
+        model._curator_checkpoint_save_mode = "state_dict"
 
     data_cfg = cfg_copy.data if cfg_copy is not None else obj.get('data_params') if isinstance(obj, dict) else None
     data_cfg = _copy_config(data_cfg)
-    if data_cfg is not None:
+    if data_cfg is not None and not is_external:
         datamodule = instantiate(data_cfg, _convert_="all")
         if hasattr(datamodule, 'setup'):
             datamodule.setup()
@@ -195,10 +271,21 @@ def load_trained_model(
         state_dict = stored_model.state_dict()
     if state_dict is None:
         raise ValueError("Checkpoint is missing a state_dict.")
-    model.load_state_dict(
-        {name.replace("model.", "", 1): value for name, value in state_dict.items()},
-        strict=False,
-    )
+    if is_external:
+        # Buffers can deliberately have different dtypes from the parameters.
+        # Preserve them when the installed Torch supports assignment.
+        from inspect import signature
+        options = {"assign": True} if "assign" in signature(model.load_state_dict).parameters else {}
+        model.load_state_dict(model_state, strict=True, **options)
+    else:
+        model.load_state_dict(
+            {name.removeprefix("model."): value for name, value in state_dict.items()},
+            strict=False,
+        )
+    if "energy_derivative_scaling_version" in obj and hasattr(model, "set_energy_derivative_scaling"):
+        model.set_energy_derivative_scaling(obj["energy_derivative_scaling_version"])
+    if require_full_neighbors:
+        require_full_neighbor_list(model)
     model.to(device)
     return model
 
@@ -209,19 +296,26 @@ def load_model(
     load_compiled: bool = True,
     load_weights_only: bool = False,
     cfg: Optional[DictConfig] = None,
+    *,
+    require_full_neighbors: bool = False,
 ) -> torch.nn.Module:
     if isinstance(model_file, str):
         from curator.model.adapter import is_external_model_spec, load_external_model
 
         if is_external_model_spec(model_file):
-            return load_external_model(model_file, device=device)
+            model = load_external_model(model_file, device=device)
+            if require_full_neighbors:
+                require_full_neighbor_list(model, data_config=cfg.get("data") if cfg is not None else None)
+            return model
     return load_trained_model(
         model_file,
         device=device,
         load_compiled=load_compiled,
         load_weights_only=load_weights_only,
         cfg=cfg,
+        require_full_neighbors=require_full_neighbors,
     )
+
 
 def load_models(
     model_like: Union[str, Path, torch.nn.Module, List[Union[str, Path, torch.nn.Module]]],
@@ -229,6 +323,8 @@ def load_models(
     load_compiled: bool = True,
     load_weights_only: bool = False,
     cfg: Optional[DictConfig] = None,
+    *,
+    require_full_neighbors: bool = False,
 ) -> List[torch.nn.Module]:
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -245,107 +341,110 @@ def load_models(
     if all(isinstance(m, torch.nn.Module) for m in model_like):
         models = list(model_like)
         for m in models:
+            if require_full_neighbors:
+                require_full_neighbor_list(m, data_config=cfg.get("data") if cfg is not None else None)
             try:
                 m.to(device)
             except Exception:
                 pass
         return models
     
-    # paths or run dirs
-    models: List[torch.nn.Module] = []
-    for m in model_like:
-        if isinstance(m, (str, Path)):
-            if isinstance(m, str):
-                from curator.model.adapter import is_external_model_spec, load_external_model
+    # Resolve run directories once. load_model also handles external model specs.
+    from curator.model.adapter import is_external_model_spec
 
-                if is_external_model_spec(m):
-                    models.append(load_external_model(m, device=device))
-                    continue
-            p = Path(m)
-            if p.is_file():
-                models.append(
-                    load_model(
-                        p,
-                        device,
-                        load_compiled,
-                        load_weights_only=load_weights_only,
-                        cfg=cfg,
-                    )
-                )
-                continue
-            best_info = find_best_model(p)
-            if best_info is None:
-                raise FileNotFoundError(
-                    f"Could not find a model file in '{p}'. Expected a file path or a run directory."
-                )
-            best, _ = best_info
-            models.append(
-                load_model(
-                    best,
-                    device,
-                    load_compiled,
-                    load_weights_only=load_weights_only,
-                    cfg=cfg,
-                )
-            )
-        else:
+    models: List[torch.nn.Module] = []
+    for source in model_like:
+        if not isinstance(source, (str, Path)):
             raise TypeError("List elements must be all nn.Module or all str/Path.")
-    
+        if not (isinstance(source, str) and is_external_model_spec(source)):
+            selected = find_best_model(source)
+            if selected is None:
+                raise FileNotFoundError(
+                    f"Could not find a model file in '{source}'. Expected a file path or a run directory."
+                )
+            source, _ = selected
+        models.append(load_model(
+            source, device, load_compiled, load_weights_only=load_weights_only, cfg=cfg,
+            require_full_neighbors=require_full_neighbors,
+        ))
     return models
 
-def ensure_dict(value: Any, prefix: str = "item"):
-    """Convert list-style Hydra nodes to dictionaries."""
 
-    if isinstance(value, DictConfig):
-        return value
-    if isinstance(value, (ListConfig, list)):
-        items = {}
-        for idx, entry in enumerate(value):
-            key = _infer_sequence_key(entry, idx, prefix)
-            if key in items:
-                key = f"{key}_{idx}"
-            items[key] = entry
-        return OmegaConf.create(items)
-    return value
-
-def _camel_to_snake(name: str) -> str:
-    import re
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
-
-def _infer_sequence_key(entry: Any, idx: int, prefix: str) -> str:
-    if isinstance(entry, (DictConfig, dict)):
-        name = entry.get("name")
-        if isinstance(name, str) and name:
-            return name
-        target = entry.get("_target_")
-        if isinstance(target, str) and target:
-            return _camel_to_snake(target.split(".")[-1])
-    return f"{prefix}_{idx}"
-
-def find_best_model(run_path: Union[str, Path]) -> Tuple[Path, Optional[float]]:
-    """Return an existing file path directly or the best ckpt path under a run directory."""
-
+def find_best_model(run_path: Union[str, Path], *, resume=False) -> Optional[Tuple[Path, Optional[float]]]:
+    """Prefer an explicit file, otherwise select ranked weights or the recorded restart point."""
     run_path = Path(run_path)
     if run_path.is_file():
         return run_path, None
 
-    cands = list(run_path.glob("best_model_*.ckpt"))
-    if cands:
-        best_p, best_v = None, float('inf')
-        for p in cands:
-            try:
-                v = float(str(p).split('=')[-1].rstrip('.ckpt'))
-            except Exception:
+    directory = run_path.absolute()
+    run = directory.parent if directory.name == "model_path" else directory
+    root = directory.resolve()
+
+    def is_checkpoint(path):
+        # A copied run may still name an existing checkpoint in its old location.
+        try:
+            return path.suffix == ".ckpt" and path.resolve().is_relative_to(root) and path.is_file()
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    try:
+        training = training_section(read_json(run / "manifest.json"), backend="torch")
+        artifacts = as_dict(training.get("artifacts"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        training, artifacts = {}, {}
+    if resume and "last_checkpoint" in artifacts:
+        last = artifacts["last_checkpoint"]
+        if not last or not training.get("resumable", True):
+            raise ValueError("This training manifest has no resumable last checkpoint.")
+        if not is_checkpoint(run / last):
+            raise FileNotFoundError(f"Recorded last checkpoint unavailable in {directory}: {last}")
+        return run / last, None
+    try:
+        source = artifacts.get("best_checkpoint")
+        if "best_checkpoint" in artifacts and source is None:
+            # A new run can reach a step limit before the first validation.
+            last = artifacts.get("last_checkpoint")
+            if training.get("status") == "completed" and last and is_checkpoint(run / last):
+                return run / last, None
+            return None
+        if isinstance(source, str) and is_checkpoint(run / source):
+            monitor = training.get("monitor")
+            best = monitor.get("best") if isinstance(monitor, dict) else None
+            score = float(best) if type(best) in (float, int) else None
+            return run / source, score if score is not None and np.isfinite(score) else None
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        # Older runs may have no manifest or an incomplete training record.
+        pass
+
+    # A stopped Lightning process may have written checkpoints but no
+    # completed manifest. An explicit resume still wants the latest state.
+    folders = [run_path] if directory != run else [run_path, run_path / "model_path"]
+    if resume:
+        for folder in folders:
+            candidates = [p for p in folder.glob("last*.ckpt")
+                          if re.fullmatch(r"last(?:-v\d+)?", p.stem) and is_checkpoint(p)]
+            if candidates:
+                return max(candidates, key=lambda p: p.stat().st_mtime_ns), None
+
+    # Keep the legacy preference for files directly in the supplied directory.
+    for folder in folders:
+        checkpoints = [p for p in folder.glob("*.ckpt") if is_checkpoint(p)]
+        best_path, best_score = None, float("inf")
+        for path in checkpoints:
+            if not path.name.startswith("best_model_"):
                 continue
-            if v < best_v:
-                best_v, best_p = v, p
-        if best_p is not None:
-            return best_p, best_v
-    
-    # return newest .ckpt if no best_model_*.ckpt is there
-    all_ckpts = sorted(run_path.glob("*.ckpt"), key=lambda x: x.stat().st_mtime, reverse=True)
-    if all_ckpts:
-        return all_ckpts[0], None
+            try:
+                score = float(path.stem.rsplit("=", 1)[-1])
+            except ValueError:
+                continue
+            if score < best_score:
+                best_path, best_score = path, score
+        if best_path is not None:
+            return best_path, best_score
+        if checkpoints:
+            return max(checkpoints, key=lambda p: p.stat().st_mtime), None
+    return None
+
 
 class CustomFormatter(logging.Formatter):
     format = "%(asctime)s: %(message)s"
@@ -365,149 +464,6 @@ class CustomFormatter(logging.Formatter):
         return formatter.format(record)
 
 _LOGO_LOGGED = False
-
-
-def log_logo(logger: Optional[logging.Logger] = None) -> None:
-    global _LOGO_LOGGED
-    if _LOGO_LOGGED:
-        return
-    _LOGO_LOGGED = True
-    log = logger or logging.getLogger("curator")
-    logo = [
-        """
-            █████████  █████  █████ ███████████     █████████   ███████████    ███████    ███████████  
-           ███░░░░░███░░███  ░░███ ░░███░░░░░███   ███░░░░░███ ░█░░░███░░░█  ███░░░░░███ ░░███░░░░░███ 
-          ███     ░░░  ░███   ░███  ░███    ░███  ░███    ░███ ░   ░███  ░  ███     ░░███ ░███    ░███ 
-         ░███          ░███   ░███  ░██████████   ░███████████     ░███    ░███      ░███ ░██████████  
-         ░███          ░███   ░███  ░███░░░░░███  ░███░░░░░███     ░███    ░███      ░███ ░███░░░░░███ 
-         ░░███     ███ ░███   ░███  ░███    ░███  ░███    ░███     ░███    ░░███     ███  ░███    ░███ 
-          ░░█████████  ░░████████   █████   █████ █████   █████    █████    ░░░███████░   █████   █████
-           ░░░░░░░░░    ░░░░░░░░   ░░░░░   ░░░░░ ░░░░░   ░░░░░    ░░░░░       ░░░░░░░    ░░░░░   ░░░░░
-
-                           Active learning for machine learning interatomic potentials
-        """,
-    ]
-    display_lines = [line.replace("\\\\", "\\") for line in logo]
-    width = max(max(len(line) for line in display_lines), 80)
-    for line in display_lines:
-        log.info(line.center(width))
-
-# Auxiliary function for parsing config file 
-def get_all_pairs(d, keys=()):
-    if isinstance(d, abc.Mapping):
-         for k in d:
-            for rv in get_all_pairs(d[k], keys + (k, )):
-                yield rv
-    else:
-        yield (keys, d)
-
-def _dictify_field(
-    container: Optional[DictConfig],
-    key: str,
-    prefix: str,
-    path: str,
-    converted: set,
-) -> None:
-    if container is None or key not in container or container[key] is None:
-        return
-
-    new_value = ensure_dict(container[key], prefix)
-    if new_value is container[key]:
-        return
-
-    if isinstance(container, DictConfig):
-        with open_dict(container):
-            container[key] = new_value
-    else:
-        container[key] = new_value
-
-    converted.add(path)
-
-
-def _dictify_sequence_nodes(config: Optional[DictConfig]) -> set:
-    converted = set()
-    if config is None:
-        return converted
-
-    if "trainer" in config:
-        _dictify_field(config.trainer, "callbacks", "callback", "trainer.callbacks", converted)
-
-    if "model" in config:
-        _dictify_field(config.model, "input_modules", "input_module", "model.input_modules", converted)
-        _dictify_field(config.model, "output_modules", "output_module", "model.output_modules", converted)
-
-    if "task" in config:
-        _dictify_field(config.task, "outputs", "output", "task.outputs", converted)
-
-    if "simulator" in config:
-        _dictify_field(config.simulator, "callbacks", "callback", "simulator.callbacks", converted)
-
-    return converted
-
-def normalize_config_sequences(config: Optional[DictConfig]) -> None:
-    """Convert configurable sequence fields to list form for easier consumption."""
-    if config is None:
-        return
-
-    if "trainer" in config:
-        _listify_config_field(config.trainer, "callbacks")
-
-    if "model" in config:
-        _listify_config_field(config.model, "input_modules")
-        _listify_config_field(config.model, "output_modules")
-
-    if "task" in config:
-        _listify_config_field(config.task, "outputs")
-
-    if "simulator" in config:
-        _listify_config_field(config.simulator, "callbacks")
-
-
-def prune_config_targets(config: Optional[DictConfig], logger: Optional[logging.Logger] = None) -> None:
-    """
-    Remove keys from config nodes that specify a _target_ but include arguments
-    not accepted by the target's signature (unless it has **kwargs).
-    Helps prevent stale parameters from other defaults (e.g., switching models/engines).
-    """
-    if config is None:
-        return
-
-    log = logger or logging.getLogger("curator")
-    special_keys = {"_target_", "_partial_", "_recursive_", "_convert_"}
-
-    def _prune(node: DictConfig, path: str = ""):
-        if not isinstance(node, DictConfig):
-            return
-
-        target = node.get("_target_")
-        if target:
-            try:
-                obj = get_class(str(target))
-            except Exception:
-                obj = None
-
-            if obj is not None:
-                sig = inspect.signature(obj.__init__ if inspect.isclass(obj) else obj)
-                params = sig.parameters
-                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    allowed = None
-                else:
-                    allowed = {name for name in params if name != "self"}
-
-                if allowed is not None:
-                    allowed.update(special_keys)
-                    unknown = [k for k in node.keys() if k not in allowed]
-                    if unknown:
-                        with open_dict(node):
-                            for k in unknown:
-                                del node[k]
-                        log.debug(f"Pruned keys {unknown} from config node '{path or '<root>'}' for target {target}")
-
-        for k, v in node.items():
-            if isinstance(v, DictConfig):
-                _prune(v, f"{path}.{k}" if path else k)
-
-    _prune(config)
 
 
 def update_config_from_datamodule(
@@ -712,113 +668,6 @@ def update_config_from_datamodule(
             (logger or logging.getLogger(__name__)).info("%s", summary)
 
 # Ugly workaround for specifying config files outside of the package
-def read_user_config(
-    cfg: Union[DictConfig, PosixPath, str, None]=None,
-    config_path="configs",
-    config_name="train.yaml",
-    overrides: Optional[Union[str, List[str]]] = None,
-):
-    # load cfg
-    if isinstance(cfg, DictConfig):
-        user_cfg = cfg.copy()
-    elif isinstance(cfg, (PosixPath, str)):
-        user_cfg = OmegaConf.load(cfg)
-    else:
-        user_cfg = OmegaConf.create()
-
-    converted_fields = set()
-    if isinstance(user_cfg, DictConfig):
-        converted_fields = _dictify_sequence_nodes(user_cfg)
-
-    config_path_obj = Path(config_path)
-    use_config_dir = config_path_obj.is_absolute()
-    if not use_config_dir:
-        pkg_base = Path(__file__).resolve().parent
-        candidate = (pkg_base / config_path_obj).resolve()
-        if candidate.exists():
-            config_path_obj = candidate
-            use_config_dir = True
-        else:
-            candidate = (Path.cwd() / config_path_obj).resolve()
-            if candidate.exists():
-                config_path_obj = candidate
-                use_config_dir = True
-    config_path = str(config_path_obj)
-
-    override_list = []
-    if "defaults" in user_cfg:
-        default_list = user_cfg.pop("defaults")
-        for d in default_list:
-            if isinstance(d, (dict, DictConfig)):
-                for k, v in d.items():
-                    override_list.append(f"{k}={v}")
-    
-    for path in sorted(converted_fields):
-        override_list.append(f"~{path}")
-
-    deferred_updates = []
-    for k, v in get_all_pairs(user_cfg):
-        key = ".".join(k)
-        if isinstance(v, (DictConfig, ListConfig, dict, list)):
-            deferred_updates.append((key, v))
-            continue
-        # process value
-        value = str(escape_all(v)).replace("'", "")
-        if value == 'None':
-            value = 'null'
-        override_list.append(f'++{key}={value}')
-    
-    # command line overrides
-    try:
-        cli_overrides = hydra.core.hydra_config.HydraConfig.get().overrides.task
-    except:
-        cli_overrides = []
-    finally:
-        override_list.extend(cli_overrides)
-
-    if overrides is not None:
-        if isinstance(overrides, str):
-            overrides = [overrides]
-        override_list.extend(overrides)
-
-    # reload hyperparameters         
-    hydra.core.global_hydra.GlobalHydra.instance().clear()
-    if use_config_dir:
-        context = initialize_config_dir(version_base=None, config_dir=config_path)
-    else:
-        context = initialize(version_base=None, config_path=config_path)
-    with context:
-        composed_cfg = compose(config_name=config_name, overrides=override_list)
-
-    # Allow write access to unknown fields
-    OmegaConf.set_struct(composed_cfg, False)
-
-    for key, value in deferred_updates:
-        OmegaConf.update(composed_cfg, key, value, merge=True)
-
-    normalize_config_sequences(composed_cfg)
-    prune_config_targets(composed_cfg)
-        
-    return composed_cfg
-
-def escape_special_characters(value: str) -> str:
-    special_characters = r"\()[]{}:=,&"
-    for char in special_characters:
-        if char in value:
-            value = f'"{value}"'
-            break
-    return value
-
-def escape_all(data):
-    if isinstance(data, str):
-        return escape_special_characters(data)
-    elif isinstance(data, (dict, DictConfig)):
-        return {k: escape_all(v) for k, v in data.items()}
-    elif isinstance(data, (list, ListConfig)):
-        return [escape_all(item) for item in data]
-    else:
-        return data
-
 def _broadcast(src: torch.Tensor, other: torch.Tensor, dim: int) -> torch.Tensor:
     if dim < 0:
         dim = other.dim() + dim
@@ -830,7 +679,13 @@ def _broadcast(src: torch.Tensor, other: torch.Tensor, dim: int) -> torch.Tensor
     src = src.expand_as(other)
     return src
 
-def scatter_add(src: torch.Tensor, index: torch.Tensor, dim: int = -1, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+def scatter_add(
+    src: torch.Tensor,
+    index: torch.Tensor,
+    dim: int = -1,
+    out: Optional[torch.Tensor] = None,
+    dim_size: Optional[int] = None,
+) -> torch.Tensor:
     """
     Sums all values from the `src` tensor into `out` at the indices specified in the `index` tensor
     along the dimension `dim`. If `out` is not provided, it will be automatically created with the correct size.
@@ -841,16 +696,19 @@ def scatter_add(src: torch.Tensor, index: torch.Tensor, dim: int = -1, out: Opti
             Must have the same size as `src` at dimension `dim` or be broadcastable to that size.
         dim (int): The axis along which to index. Negative values wrap around.
         out (torch.Tensor, optional): The destination tensor.
+        dim_size (int, optional): Output length along dim when out is absent.
+            This preserves isolated nodes even for a graph with no edges.
 
     Returns:
         torch.Tensor: The resulting tensor with the summed values scattered at the specified indices.
     """
     index = _broadcast(index, src, dim)
     if out is None:
-        # Determine size of output tensor along dimension `dim`
         output_size = list(src.size())
-        output_size[dim] = int(index.max()) + 1  # Size along dim is max index + 1
-        out = torch.zeros(output_size, dtype=src.dtype, device=src.device)
+        if dim_size is None:
+            dim_size = int(index.max()) + 1 if index.numel() else 0
+        output_size[dim] = dim_size
+        out = src.new_zeros(output_size)
 
     # Perform scatter add
     out.scatter_add_(dim, index, src)

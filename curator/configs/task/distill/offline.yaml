@@ -1,7 +1,10 @@
-teacher_model_path: null     # checkpoint, compiled model, or run directory used to generate teacher labels
-teacher_labels_path: null    # optional sqlite override; defaults to run_path/distill_dataset/{dataset,train,val,test}.sqlite
-teacher_cfg: null            # optional cfg override when loading older teacher checkpoints
-batch_size: null             # optional teacher-label batch size; use 1 for full Hessians to avoid quadratic batch growth
-overwrite: false             # regenerate sqlite even if the target file already exists
-resume: false                # append missing source rows to an existing partial sqlite
-label_scope: dataset         # dataset | split; default labels the full datapath once so split/seed changes can reuse it
+# Torch writes SQLite. JAX writes NPZ and also reads existing SQLite labels.
+# Both default to run_path/distill_dataset and accept a path relative to run_path.
+mode: offline
+teacher_model_path: null     # checkpoint or run directory used to generate teacher labels
+teacher_labels_path: null    # file for a shared dataset or directory for separate splits
+teacher_cfg: null            # optional config for older Torch checkpoints
+batch_size: null             # use 1 for full Hessians to avoid quadratic batch growth
+overwrite: false             # regenerate labels even when the target file exists
+resume: false                # append missing source rows to an existing label file
+label_scope: dataset         # dataset | split. JAX caches requested source IDs in dataset.npz

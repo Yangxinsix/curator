@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  JAX_PLATFORMS: cpu
+
 jobs:
   quickstart:
     runs-on: ubuntu-latest
@@ -20,7 +24,9 @@ jobs:
       - name: Install CPU PyTorch and CURATOR
         run: |
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -e .
+          python -m pip install -e '.[selection,mcp]' pytest
+      - name: Run the CPU regression suite
+        run: python -m pytest -q test
       - name: Train PaiNN on CPU
         working-directory: example/train
         run: curator-train cfg=config.yaml
@@ -29,6 +35,13 @@ jobs:
           curator-deploy runs/train/model_path --target_path compiled_model.pt
           curator-deploy runs/train/model_path --mliap --element-types Fe Li O P --target_path mliap_model.pt
           test -s mliap_model.pt
+          curator-deploy runs/train/model_path --target lammps --element-types Li O P Fe --target-path runs/lammps-painn
+          python - <<'PY'
+          from curator.simulate.lammps_package import read_manifest
+          assert read_manifest("runs/lammps-painn")["backend"] == "mliap"
+          PY
+      - name: Check finite differences and ML-IAP edge forces
+        run: python test/mliap/check_exported_forces.py
       - name: Evaluate the checkpoint and exported TorchScript
         run: |
           curator-evaluate --data example/LiFePO4.traj --model runs/train/model_path --device cpu --out runs/evaluate --save-data
@@ -62,3 +75,22 @@ jobs:
                   np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=atol)
                   print(f"{key} {shape}, max absolute difference {np.abs(actual - expected).max():.6g}")
           PY
+
+  jax:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the optional JAX backend
+        run: |
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.[jax]' pytest
+      - name: Check CPU numerical parity and resume
+        run: |
+          python -m benchmarks.jax_parity --help
+          python -m benchmarks.jax_steps --help
+          python -m pytest -q test/backends/jax

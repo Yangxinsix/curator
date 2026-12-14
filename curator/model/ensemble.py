@@ -244,7 +244,19 @@ class EnsembleModel(UncertaintyModule):
         lammps_data=None,
         n_local: Optional[int] = None,
         n_ghost: Optional[int] = None,
+        force_edge_index: Optional[torch.Tensor] = None,
     ) -> properties.Type:
+        # Each member runs on the original halo graph. Reconstruct its forces
+        # on owned atoms before computing variance across the ensemble.
+        reduction_data = data
+        if self.compute_uncertainty and n_ghost and n_local is not None:
+            edges = data[properties.edge_idx]
+            if force_edge_index is not None:
+                reduction_data = data.copy()
+                reduction_data[properties.edge_idx] = force_edge_index
+            indices = reduction_data[properties.edge_idx]
+            if indices.shape != edges.shape or bool(((indices < 0) | (indices >= n_local)).any()):
+                raise ValueError("ML-IAP ensemble force uncertainty requires owned edge endpoints")
         model_outputs_dict = self._collect_model_outputs(
             lambda model: model.forward_with_lammps(
                 data,
@@ -253,7 +265,7 @@ class EnsembleModel(UncertaintyModule):
                 n_ghost=n_ghost,
             ),
         )
-        return self._aggregate_outputs(data, model_outputs_dict, n_local=n_local)
+        return self._aggregate_outputs(reduction_data, model_outputs_dict, n_local=n_local)
 
 class DropoutModel(nn.Module):
     pass

@@ -1,0 +1,20 @@
+# Run cfg=jax.yaml first to create the larger PaiNN teacher.
+defaults:
+  - task/outputs: energy_force_distill
+  - task/distill: online
+training_backend: jax
+device: cpu
+run_path: ../../runs/jax-student
+data:
+  datapath: ../LiFePO4.traj
+  split_file: ../../benchmarks/lifepo4_split.json
+  batch_size: 2
+model:
+  representation:
+    num_features: 32
+    num_interactions: 2
+task:
+  distill:
+    teacher_model_path: ../../runs/jax-painn
+trainer:
+  max_epochs: 1

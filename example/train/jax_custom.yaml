@@ -1,0 +1,24 @@
+# Supply data.datapath and choose a fresh run_path on the command line.
+training_backend: jax
+device: cpu
+run_path: ./runs/jax-custom
+seed: 3407
+data:
+  datapath: null
+  split_file: null
+  num_train: 0.9
+  num_val: 0.1
+  batch_size: 2
+trainer:
+  accelerator: cpu
+  max_epochs: 100
+task:
+  optimizer:
+    lr: 0.0005
+  loss_weights:
+    energy: 1.0
+    forces: 100.0
+jax:
+  dtype: float32
+  buckets: []
+  resume: null

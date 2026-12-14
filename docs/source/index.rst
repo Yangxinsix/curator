@@ -9,7 +9,7 @@ CURATOR is a toolbox for constructing machine learning interatomic potentials vi
 
 .. toctree::
    :maxdepth: 2
-   :caption: Getting start
+   :caption: Getting started
 
    install.rst
 
@@ -18,6 +18,7 @@ CURATOR is a toolbox for constructing machine learning interatomic potentials vi
    :caption: Tutorials
 
    tutorials/training.rst
+   tutorials/jax.rst
    tutorials/fine_tuning_and_distillation.rst
 
 .. toctree::

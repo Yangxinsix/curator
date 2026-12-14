@@ -1,8 +1,36 @@
 include README.md
 include .github/scripts/check_native_wheel.py
 
-recursive-include curator *.py *.cpp *.yaml
+recursive-include curator *.py *.cpp *.cu *.h *.yaml *.in *LICENSE.txt
 recursive-include scripts *
+
+# Source installs use the same LAMMPS files as interface/sources.json.
+include interface/install_lammps.py interface/build_patch.py interface/sources.json
+include interface/README.md interface/SPACK_INSTALL_LAMMPS_CURATOR*.md interface/spack/README.md
+include interface/patch_lammps.sh interface/spack/rebuild_curator_pytorch_patch.sh
+include interface/cmake/Curator.cmake interface/patches/lammps-kokkos.patch
+include interface/patches/lammps-kokkos-lightweight.patch
+include interface/cmake/profiles/common.cmake interface/cmake/profiles/cpu.cmake
+include interface/cmake/profiles/cuda-sm80.cmake interface/cmake/profiles/cuda-sm86.cmake
+include interface/modulefiles/lammps/.curator-native.tcl
+include interface/modulefiles/lammps/curator-unified-cpu
+include interface/modulefiles/lammps/curator-unified-sm80 interface/modulefiles/lammps/curator-unified-sm86
+include docs/lammps/hhu-build.md
+include interface/patches/lammps-kokkos-edge-forces.patch
+include interface/curator_cuda.h
+include interface/native/curator_cdesc.cpp interface/native/curator_cdesc.h
+include interface/curator_model_manifest.cpp interface/curator_model_manifest.h
+include interface/pair_curator.cpp interface/pair_curator.h interface/pair_curator_kokkos.h
+include interface/pair_curator_torch.cpp interface/pair_curator_torch.h
+include interface/native/pair_curator_desc_kokkos.cpp interface/native/pair_curator_desc_kokkos.h
+include interface/native/compute_curator_pressure_kokkos.cpp interface/native/compute_curator_pressure_kokkos.h
+include interface/native/descriptor_model.cpp interface/native/descriptor_model.h
+include interface/native/descriptor_neighbors.cpp
+include interface/compute_uncertainty.cpp interface/compute_uncertainty.h
+include interface/compute_uncertainty_atom.cpp interface/compute_uncertainty_atom.h
+include interface/ML-IAP/mliap_data.cpp interface/ML-IAP/mliap_data.h
+include interface/ML-IAP/pair_mliap.cpp interface/ML-IAP/pair_mliap.h
+include interface/ML-IAP/mliap_unified_couple.pyx interface/ML-IAP/mliap_unified_couple_kokkos.pyx
 
 global-exclude *.pyc
 global-exclude __pycache__

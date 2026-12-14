@@ -1,0 +1,5 @@
+# Use a checkpoint or run directory from the selected training backend.
+# Each batch is labeled before the student update.
+mode: online
+teacher_model_path: null
+teacher_cfg: null            # optional config for older Torch checkpoints

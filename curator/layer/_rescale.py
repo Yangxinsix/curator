@@ -2,7 +2,7 @@ from typing import Optional, Dict, Union, List, Any, Tuple
 import torch
 from torch import nn
 from curator.data import properties
-from curator.data.datamodule import DataContext
+from curator.core.statistics import DataContext
 from curator.data.properties import HeadConfig, HEAD_PRESETS, resolve_heads, normalize_head_flag
 
 try:
@@ -13,15 +13,16 @@ except ImportError:  # pragma: no cover
 from ase.data import atomic_numbers, chemical_symbols
 
 
-def _effective_rescale_heads(dm) -> List[HeadConfig]:
-    specs: List[Any] = [properties.energy]
-    specs.extend(getattr(dm, "rescale_shift_heads", None) or [])
+def _mask_rows(value: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    while valid.dim() < value.dim():
+        valid = valid.unsqueeze(-1)
+    return torch.where(valid, value, 0.0)
 
-    by_key: Dict[str, HeadConfig] = {}
-    for spec in specs:
-        head = resolve_heads([spec])[0]
-        by_key[head.key] = head
-    return list(by_key.values())
+
+def _effective_rescale_heads(dm) -> List[HeadConfig]:
+    return properties.resolve_rescale_heads(
+        getattr(dm, "heads", None), getattr(dm, "rescale_shift_heads", None)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -189,10 +190,14 @@ class PerSpeciesShift(nn.Module):
         target_key = self._resolve_key(data)
         if not self.enabled or target_key not in data:
             return data
-        per_atom = self.values[data[properties.Z]]
+        # ML-IAP includes ghost species in Z but only local rows in the
+        # atomic readout. Structure shifts likewise use the local image map.
+        atomwise = self._use_atomwise_mode(target_key)
+        count = data[target_key].shape[0] if atomwise else data[properties.image_idx].shape[0]
+        per_atom = self.values[data[properties.Z][:count]]
         while per_atom.dim() < data[target_key].dim():
             per_atom = per_atom.unsqueeze(-1)
-        if self._use_atomwise_mode(target_key):
+        if atomwise:
             data[target_key] = data[target_key] + sign * per_atom
             return data
 
@@ -237,7 +242,7 @@ class PerSpeciesScale(nn.Module):
             return data
         if self.data_key != self.key and target_key == self.key:
             return data
-        factors = self.values[data[properties.Z]]
+        factors = self.values[data[properties.Z][:data[target_key].shape[0]]]
         while factors.dim() < data[target_key].dim():
             factors = factors.unsqueeze(-1)
         data[target_key] = data[target_key] * factors
@@ -246,28 +251,94 @@ class PerSpeciesScale(nn.Module):
 # --------------------------------------------------------------------------- #
 # High-level modules
 # --------------------------------------------------------------------------- #
+def _relations(specs: Optional[List[Dict[str, str]]]) -> List[Tuple[str, str, str]]:
+    relations = []
+    for spec in specs or []:
+        fields = (spec.get("source"), spec.get("destination"), spec.get("scale_like"))
+        if not all(isinstance(key, str) and key for key in fields) or fields[0] == fields[1]:
+            raise ValueError("Specify distinct source and destination keys and a scale_like key")
+        relations.append(fields)
+    return relations
+
+
 class GlobalRescaleShift(nn.Module):
-    """
-    Rescale/shift outputs with per-property HeadConfig. Domain-specific handling is provided
-    by MultiDomainRescaleShift.
+    """Calibrate heads, then combine optional physical terms with predictions.
+
+    Each physical contribution adds its source to a destination. A normalized
+    copy instead creates a new output for a loss. Both use the live head
+    scale selected by ``scale_like``, without applying that head's shift.
+    Only forward composes predictions. Calls to scale and unscale convert units.
     """
 
+    _physical_contributions: List[Tuple[str, str, str]]
+    _normalized_copies: List[Tuple[str, str, str]]
+    model_outputs: List[str]
+
     _reduced_outputs: List[Tuple[str, str, str]]
+    _atomwise_output_keys: Dict[str, bool]
+    energy_derivatives: List[str]
+    _derivatives_before_scale: List[str]
+    force_derivatives: List[str]
+    _force_derivatives_before_scale: List[str]
 
     def __init__(
         self,
         heads: Optional[List[HeadConfig]] = None,
         scale_trainable: bool = False,
         shift_trainable: bool = False,
+        physical_contributions: Optional[List[Dict[str, str]]] = None,
+        normalized_copies: Optional[List[Dict[str, str]]] = None,
     ):
         super().__init__()
+        self._physical_contributions = _relations(physical_contributions)
+        self._normalized_copies = _relations(normalized_copies)
+        self.model_outputs = list(dict.fromkeys(
+            dest for _, dest, _ in self._physical_contributions + self._normalized_copies
+        ))
         if heads is not None and hasattr(heads, "get") and "heads" in heads:
             heads = heads.get("heads")
         if heads is None:
             heads = [HEAD_PRESETS["energy"]]
         # ensure heads are HeadConfig instances (keep explicit HeadConfig overrides)
         self.heads = resolve_heads(heads)
+        self.energy_derivatives = []
+        self._derivatives_before_scale = []
+        # Standalone calibration with an explicit force head assumes
+        # independent forces. A bound potential supplies the exact producers.
+        self.force_derivatives = (
+            [properties.energy_hessian, properties.energy_hessian_sampled, properties.energy_hessian_projected]
+            if any(head.key == properties.forces for head in self.heads) else []
+        )
+        self._force_derivatives_before_scale = list(self.force_derivatives)
         self._initialize_transforms(scale_trainable=scale_trainable, shift_trainable=shift_trainable)
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if "force_derivatives" not in state:
+            self.force_derivatives = []
+            self._force_derivatives_before_scale = []
+        # Some agent-curator checkpoints store three parallel key lists.
+        for field, prefix in (("_physical_contributions", "_physical_contribution"),
+                              ("_normalized_copies", "_normalized_copy")):
+            if not hasattr(self, field):
+                parts = [getattr(self, prefix + suffix, ()) for suffix in
+                         ("_sources", "_destinations", "_scale_keys")]
+                setattr(self, field, list(zip(*parts)))
+        if not hasattr(self, "model_outputs"):
+            self.model_outputs = []
+
+    def _is_derivative(self, key: str) -> bool:
+        return key in self.energy_derivatives or key in self.force_derivatives
+
+    def get_scale(self, key: str) -> torch.Tensor:
+        if key in self.energy_derivatives:
+            key = properties.energy
+        elif key in self.force_derivatives:
+            key = properties.forces
+        for transform in self.scales:
+            if transform.key == key:
+                return transform.scale
+        raise KeyError("No normalization scale is configured for " + key)
 
     def _initialize_transforms(
         self,
@@ -280,9 +351,7 @@ class GlobalRescaleShift(nn.Module):
         shifts = []
         per_species_scales = []
         per_species_shifts = []
-        self._atomwise_output_keys: Dict[str, bool] = {}
         for h in self.heads:
-            self._atomwise_output_keys[h.key] = bool(h.reduction is None)
             target_key = self._preferred_data_key(h)
             atomwise_data_key = target_key != h.key
             # scale
@@ -362,6 +431,12 @@ class GlobalRescaleShift(nn.Module):
         )
 
     def _configure_reduced_outputs(self) -> None:
+        # Both total and atomic charge are unreduced, but only the latter
+        # has one row per atom.
+        self._atomwise_output_keys = {
+            head.key: head.is_atomwise and head.reduction in (None, "none")
+            for head in self.heads
+        }
         self._reduced_outputs = [
             (head.key, head.atomwise_key, head.reduction)
             for head in self.heads
@@ -407,18 +482,85 @@ class GlobalRescaleShift(nn.Module):
 
     def _sync_reduced_outputs(self, data: properties.Type) -> properties.Type:
         for head_key, atomwise_key, reduction in self._reduced_outputs:
-            if atomwise_key not in data:
+            if self._is_derivative(head_key) or atomwise_key not in data:
                 continue
             if not self._ensure_image_idx(data, atomwise_key):
                 continue
+            value = data[atomwise_key]
+            if "node_mask" in data:
+                value = _mask_rows(value, data["node_mask"])
+                data[atomwise_key] = value
+            buffer: Optional[torch.Tensor] = None
+            if properties.n_atoms in data:
+                shape = list(value.shape)
+                shape[0] = data[properties.n_atoms].numel()
+                buffer = value.new_zeros(shape)
             if reduction == "sum":
-                data[head_key] = scatter_add(data[atomwise_key], data[properties.image_idx], dim=0)
+                data[head_key] = scatter_add(value, data[properties.image_idx], dim=0, out=buffer)
             else:
-                data[head_key] = scatter_mean(data[atomwise_key], data[properties.image_idx], dim=0)
+                data[head_key] = scatter_mean(value, data[properties.image_idx], dim=0, out=buffer)
+        # Biases can revive padded readouts even after masking node features.
+        if "graph_mask" in data and properties.energy in data:
+            data[properties.energy] = _mask_rows(data[properties.energy], data["graph_mask"])
+        if "node_mask" in data and "graph_mask" in data:
+            for key, atomwise in self._atomwise_output_keys.items():
+                if key == properties.energy or self._is_derivative(key) or key not in data:
+                    continue
+                valid = data["node_mask"] if atomwise else data["graph_mask"]
+                if data[key].dim() > 0 and data[key].shape[0] == valid.numel():
+                    data[key] = _mask_rows(data[key], valid)
+        return data
+
+    def _scale_derivatives(
+        self, data: properties.Type, keys: List[str], parent: str, inverse: bool = False,
+    ) -> properties.Type:
+        # A constant offset has zero derivative. Share the live scale tensor.
+        for sc, atomic_sc in zip(self.scales, self.atomic_scales):
+            if sc.key == parent:
+                for key in keys:
+                    if key not in data:
+                        continue
+                    if atomic_sc.enabled:
+                        raise ValueError(
+                            f"Cannot rescale {parent} derivatives with per-species {parent} scales. "
+                            "Use a shared global scale for derivative labels."
+                        )
+                    value = data[key]
+                    if not torch.jit.is_scripting() and isinstance(value, list):
+                        # Sampled Hessian rows have one tensor per structure.
+                        data[key] = [v / sc.scale if inverse else v * sc.scale for v in value]
+                    else:
+                        data[key] = value / sc.scale if inverse else value * sc.scale
         return data
 
     def forward(self, data: properties.Type) -> properties.Type:
-        return self.scale(data, force_process=False)
+        data = self.scale(data, force_process=False)
+        if self.training and self._physical_contributions:
+            data = self._sync_reduced_outputs(data)
+        for source, destination, scale_like in self._physical_contributions:
+            value = data[source]
+            if value.shape != data[destination].shape:
+                raise ValueError("Physical contribution has an incompatible shape for " + destination)
+            if self.training:
+                value = value / self.get_scale(scale_like)
+            data[destination] = data[destination] + value
+        for source, destination, scale_like in self._normalized_copies:
+            data[destination] = data[source] / self.get_scale(scale_like)
+        return data
+
+    def _total_offsets(self, data: properties.Type, inverse: bool) -> properties.Type:
+        # Physical graph terms need not have an atomic partition. If a
+        # prediction exposes both, retain their difference across the
+        # re-reduction of the calibrated atomic values.
+        offsets: properties.Type = {}
+        for _, destination, _ in self._physical_contributions:
+            for head, atomic, _ in self._reduced_outputs:
+                if destination == head and head in data and atomic in data:
+                    local = self._sync_reduced_outputs(data.copy())[head]
+                    delta = data[head] - local
+                    scale = self.get_scale(head)
+                    offsets[head] = delta / scale if inverse else delta * scale
+        return offsets
 
     def scale(
         self,
@@ -428,16 +570,39 @@ class GlobalRescaleShift(nn.Module):
         data = data.copy()
         if self.training and not force_process:
             return data
+        offsets: properties.Type = {}
+        if force_process:
+            offsets = self._total_offsets(data, False)
         # scale then shifts
         for sc in self.scales:
-            data = sc(data)
+            if not self._is_derivative(sc.key):
+                data = sc(data)
         for sc in self.atomic_scales:
-            data = sc(data)
+            if not self._is_derivative(sc.key):
+                data = sc(data)
         for sh in self.atomic_shifts:
-            data = sh(data)
+            if not self._is_derivative(sh.key):
+                data = sh(data)
         for sh in self.shifts:
-            data = sh(data)
-        return self._sync_reduced_outputs(data)
+            if not self._is_derivative(sh.key):
+                data = sh(data)
+        # Later gradients already differentiate the scaled energy. Training
+        # metrics (force_process) instead receive all outputs in normalized units.
+        keys = self.energy_derivatives if force_process else self._derivatives_before_scale
+        # Native evaluators differentiate before any output module. Treat
+        # their private tensors like derivatives already computed, even when
+        # GradientOutput itself runs after calibration. Never mutate keys on
+        # the module or include these caches in label unscaling.
+        if properties.precomputed_edge_energy_gradient in data or properties.precomputed_forces in data:
+            keys = keys + [properties.precomputed_edge_energy_gradient, properties.precomputed_forces]
+        data = self._scale_derivatives(data, keys, properties.energy)
+        if self.force_derivatives:
+            force_keys = self.force_derivatives if force_process else self._force_derivatives_before_scale
+            data = self._scale_derivatives(data, force_keys, properties.forces)
+        data = self._sync_reduced_outputs(data)
+        for key, value in offsets.items():
+            data[key] = data[key] + value
+        return data
 
     def unscale(
         self,
@@ -448,8 +613,11 @@ class GlobalRescaleShift(nn.Module):
         if not self.training and not force_process:
             return data
 
+        offsets = self._total_offsets(data, True)
         # undo shifts (structure + atomwise)
         for sh in self.shifts:
+            if self._is_derivative(sh.key):
+                continue
             target_key = sh.data_key if getattr(sh, "data_key", sh.key) in data else sh.key
             if target_key not in data:
                 continue
@@ -463,27 +631,39 @@ class GlobalRescaleShift(nn.Module):
                 data[target_key] = data[target_key] - sh.shift
 
         for sh in self.atomic_shifts:
-            data = sh.apply(data, sign=-1.0)
+            if not self._is_derivative(sh.key):
+                data = sh.apply(data, sign=-1.0)
 
         for sc in self.atomic_scales:
+            if self._is_derivative(sc.key):
+                continue
             target_key = sc.data_key if getattr(sc, "data_key", sc.key) in data else sc.key
             if not sc.enabled or target_key not in data:
                 continue
             if getattr(sc, "data_key", sc.key) != sc.key and target_key == sc.key:
                 continue
-            factors = sc.values[data[properties.Z]]
+            factors = sc.values[data[properties.Z][:data[target_key].shape[0]]]
             while factors.dim() < data[target_key].dim():
                 factors = factors.unsqueeze(-1)
             data[target_key] = data[target_key] / factors
 
         # undo scale
         for sc in self.scales:
+            if self._is_derivative(sc.key):
+                continue
             target_key = sc.data_key if getattr(sc, "data_key", sc.key) in data else sc.key
             if target_key in data:
                 data[target_key] = data[target_key] / sc.scale
 
-        return self._sync_reduced_outputs(data)
+        data = self._scale_derivatives(data, self.energy_derivatives, properties.energy, inverse=True)
+        if self.force_derivatives:
+            data = self._scale_derivatives(data, self.force_derivatives, properties.forces, inverse=True)
+        data = self._sync_reduced_outputs(data)
+        for key, value in offsets.items():
+            data[key] = data[key] + value
+        return data
 
+    @torch.no_grad()
     def setup_from_context(self, ctx: DataContext):
         if self._initialized:
             return
@@ -615,12 +795,28 @@ class MultiDomainRescaleShift(nn.Module):
     Domain-aware wrapper holding one GlobalRescaleShift per domain. Selects by properties.domain at forward.
     """
 
-    def __init__(self, heads: List[HeadConfig]):
+    def __init__(
+        self, heads: List[HeadConfig],
+        physical_contributions: Optional[List[Dict[str, str]]] = None,
+        normalized_copies: Optional[List[Dict[str, str]]] = None,
+    ):
         super().__init__()
+        self.physical_contributions = list(physical_contributions or [])
+        self.normalized_copies = list(normalized_copies or [])
+        self.model_outputs = list(dict.fromkeys(
+            dest for _, dest, _ in _relations(self.physical_contributions + self.normalized_copies)
+        ))
         if hasattr(heads, "get") and "heads" in heads:
             heads = heads.get("heads")
         self.heads = resolve_heads(heads)
         self.domain_modules = nn.ModuleDict()
+
+    def _for_domain(self, heads):
+        return GlobalRescaleShift(
+            heads=heads,
+            physical_contributions=getattr(self, "physical_contributions", None),
+            normalized_copies=getattr(self, "normalized_copies", None),
+        )
 
     def setup_from_datamodule(self, dm):
         if hasattr(dm, "build_contexts") and hasattr(dm, "domain_modules"):
@@ -628,7 +824,7 @@ class MultiDomainRescaleShift(nn.Module):
             for domain_name, domain_dm in dm.domain_modules.items():
                 dom_id = str(getattr(dm, "domain_to_id", {}).get(domain_name, domain_name))
                 heads = _effective_rescale_heads(domain_dm)
-                grs = GlobalRescaleShift(heads=heads)
+                grs = self._for_domain(heads)
                 grs.setup_from_datamodule(domain_dm)
                 self.domain_modules[str(dom_id)] = grs
                 for head in heads:
@@ -636,7 +832,7 @@ class MultiDomainRescaleShift(nn.Module):
             self.heads = list(merged_heads.values()) or [HEAD_PRESETS["energy"]]
         else:
             heads = _effective_rescale_heads(dm)
-            grs = GlobalRescaleShift(heads=heads)
+            grs = self._for_domain(heads)
             grs.setup_from_datamodule(dm)
             self.domain_modules["0"] = grs
             self.heads = heads
@@ -664,7 +860,9 @@ class MultiDomainRescaleShift(nn.Module):
         return next(iter(self.domain_modules.keys()))
 
     def forward(self, data: properties.Type) -> properties.Type:
-        return self.scale(data, force_process=False)
+        if self.training and not self.domain_modules:
+            return data.copy()
+        return self.domain_modules[self._get_domain(data)](data)
 
     def scale(self, data: properties.Type, force_process: bool = False) -> properties.Type:
         if self.training and not force_process:
@@ -725,6 +923,8 @@ class PerSpeciesRescaleShift(nn.Module):
         for key in self.shifts_keys:
             if key in data:
                 data[key] = data[key] + self.shifts[data[properties.Z]]
+                if "node_mask" in data:
+                    data[key] = _mask_rows(data[key], data["node_mask"])
         return data
 
     def setup_from_datamodule(self, _datamodule):

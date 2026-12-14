@@ -1,0 +1,11 @@
+_target_: curator.model.dpa4c.DPA4C
+cutoff: ${data.cutoff}
+channels: 8
+l_max: 2
+radial_modes: 0
+n_radial: 16
+species: ${data.species}
+radial_basis: bessel
+readout_hidden_features: [96, 96, 96]
+readout_activation: silu
+inference_backend: reference

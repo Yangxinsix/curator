@@ -7,7 +7,8 @@ from ase.io import read
 from curator.data import AseDataReader, properties
 from curator.layer import find_layer_by_name_recursive
 from curator.simulate.lammps_mliap_interface import LAMMPS_MLIAP
-from curator.utils import load_models
+from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
+from curator.model import NeuralNetworkPotential, Painn
 
 
 def _aggregate_forces(edge_forces: torch.Tensor, edge_idx: torch.Tensor, n_atoms: int) -> torch.Tensor:
@@ -23,8 +24,15 @@ def test_mliap_conversion_matches_energy_and_forces():
     device = torch.device("cpu")
     repo_root = Path(__file__).resolve().parents[2]
 
-    atoms = read(repo_root / "test" / "LiFePO4.traj", index=0)
-    original_model = load_models(repo_root / "test" / "best_model.ckpt", device=device)[0].eval()
+    atoms = read(repo_root / "example" / "LiFePO4.traj", index=0)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(3407)
+        original_model = NeuralNetworkPotential(
+            Painn(2, 16, 5.0, num_basis=6), [PairwiseDistance()],
+            [GradientOutput(), GlobalRescaleShift(heads=[
+                dict(key="energy", scale_by=1.7, shift_by=-2.5),
+            ])],
+        ).eval()
 
     cutoff = float(find_layer_by_name_recursive(original_model, "cutoff"))
     reader = AseDataReader(cutoff, compute_neighbor_list=True)

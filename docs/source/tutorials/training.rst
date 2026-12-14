@@ -9,245 +9,257 @@
 Training Machine Learning Potentials
 ====================================
 
-This tutorial explains how to train machine learning potentials using CURATOR. CURATOR uses `Hydra`_ for managing hyperparameters and configuration files, allowing you to leverage a wide range of Hydra features for flexible experimentation.
-
-Training and evaluation are powered by the `PyTorch Lightning`_ framework, enabling the use of advanced deep learning features with minimal effort.
-
-Preparing Data
-.. _Hydra: https://hydra.cc/
-.. _PyTorch Lightning: https://lightning.ai/docs/pytorch/stable/
-
-Training Machine Learning Potentials
-====================================
-
-This tutorial explains how to train machine learning potentials using CURATOR. CURATOR uses `Hydra`_ for managing hyperparameters and configuration files, allowing you to leverage a wide range of Hydra features for flexible experimentation.
-
-Training and evaluation are powered by the `PyTorch Lightning`_ framework, enabling the use of advanced deep learning features with minimal effort.
+CURATOR trains PaiNN_ with Torch and `PyTorch Lightning`_ by default
+(``training_backend=torch``). For native JAX training,
+select ``training_backend=jax``. See :doc:`jax` for setup, evaluation and
+checkpoint recovery with JAX. The examples below use the Torch backend.
 
 Preparing Data
 --------------
 
-Training equivariant neural network potentials is beginner-friendly with CURATOR. All hyperparameters are pre-defined except for the ``datapath``. Therefore, the only required input to train a model is the ab-initio dataset.
-
-CURATOR uses ASE's API to read atomistic structures, so any format supported by ASE_ is compatible. For example, you can use an **OUTCAR** file from a VASP_ calculation or an ASE-compatible ``.traj`` file.
-
-A minimal training task can be launched with:
-
-Training equivariant neural network potentials is beginner-friendly with CURATOR. All hyperparameters are pre-defined except for the ``datapath``. Therefore, the only required input to train a model is the ab-initio dataset.
-
-CURATOR uses ASE's API to read atomistic structures, so any format supported by ASE_ is compatible. For example, you can use an **OUTCAR** file from a VASP_ calculation or an ASE-compatible ``.traj`` file.
-
-A minimal training task can be launched with:
+Provide structures with the reference labels required by your training task.
+The default task uses energies and forces. CURATOR reads atomistic data
+through ASE_, including VASP_ **OUTCAR** files and ASE trajectories.
+To train PaiNN on a trajectory named ``water.traj``, run
 
 .. code-block:: bash
 
     curator-train data.datapath=water.traj
 
-This employs CURATOR's default settings, using the PaiNN_ model architecture. If you want to customize hyperparameters, you can either:
+CURATOR uses Hydra_ for configuration. You can override settings on the
+command line or save them in a YAML file. For example, switch to NequIP_
+while keeping the same dataset with
 
-- Use the command-line override:
+.. code-block:: bash
 
-  .. code-block:: bash
+    curator-train data.datapath=water.traj model/representation=nequip
 
-      curator-train model/representation=nequip
+CURATOR keeps its configuration names for the NequIP 0.17 model layout.
 
-  CURATOR's NequIP representation now follows the NequIP 0.17 model layout while
-  keeping CURATOR's config names. In practice this means:
+- ``num_interactions`` maps to ``num_layers``.
+- ``lmax`` maps to ``l_max``.
+- ``num_basis`` maps to ``num_bessels``.
+- ``power`` maps to ``polynomial_cutoff_p``.
+- ``num_features`` accepts a single integer or a list of length ``lmax + 1``.
 
-  - ``num_interactions`` maps to NequIP's ``num_layers``
-  - ``lmax`` maps to ``l_max``
-  - ``num_basis`` maps to ``num_bessels``
-  - ``power`` maps to ``polynomial_cutoff_p``
-  - ``num_features`` can be either a single integer or a list of length ``lmax + 1``
-
-  The current CURATOR NequIP defaults are closer to the upstream NequIP 0.17 baseline:
-  ``num_interactions=4``, ``lmax=1``, ``radial_mlp_width=128``. Optional
-  ``type_embed_num_features`` and readout MLP settings are also exposed directly in
-  ``model.representation``.
-
-- Or specify them in a separate YAML configuration file:
-This employs CURATOR's default settings, using the PaiNN_ model architecture. If you want to customize hyperparameters, you can either:
-
-- Use the command-line override:
-
-  .. code-block:: bash
-
-      curator-train model/representation=nequip
-
-- Or specify them in a separate YAML configuration file:
-
-  .. code-block:: bash
-  .. code-block:: bash
-
-      curator-train cfg=user_cfg.yaml
-      curator-train cfg=user_cfg.yaml
-
-You can define any parameters in the config file. For reference, the meanings of different parameters are documented under ``curator/configs/``. Once a job is run, a complete ``config.yaml`` file will be generated. This file contains the effective configuration and can be reused or modified for future tasks.
-
-All other CURATOR tasks (e.g., selection, evaluation) can be initiated in the same way.
-You can define any parameters in the config file. For reference, the meanings of different parameters are documented under ``curator/configs/``. Once a job is run, a complete ``config.yaml`` file will be generated. This file contains the effective configuration and can be reused or modified for future tasks.
-
-All other CURATOR tasks (e.g., selection, evaluation) can be initiated in the same way.
+The NequIP defaults include ``num_interactions=4``, ``lmax=1`` and
+``radial_mlp_width=128``. Set ``type_embed_num_features`` and the readout MLP
+options under ``model.representation``.
 
 Using Hydra's Defaults List
 ---------------------------
 
-CURATOR supports multiple equivariant GNN architectures, including PaiNN_, NequIP_, and MACE_. Switching between them usually requires updating many hyperparameters, which can be cumbersome.
-
-Hydra's ``defaults`` list allows you to easily switch architectures by referencing a pre-defined configuration:
-Using Hydra's Defaults List
----------------------------
-
-CURATOR supports multiple equivariant GNN architectures, including PaiNN_, NequIP_, and MACE_. Switching between them usually requires updating many hyperparameters, which can be cumbersome.
-
-Hydra's ``defaults`` list allows you to easily switch architectures by referencing a pre-defined configuration:
+Save the following configuration as ``user_cfg.yaml`` to train MACE_ on the
+same trajectory. The ``defaults`` list selects the representation and its
+associated settings.
 
 .. code-block:: yaml
-
 
     defaults:
       - model/representation: mace
+    data:
+      datapath: water.traj
 
-Similarly, you can configure other components such as loss functions, loggers, and evaluation metrics. For example:
-Similarly, you can configure other components such as loss functions, loggers, and evaluation metrics. For example:
+Pass the file to the training command.
+
+.. code-block:: bash
+
+    curator-train cfg=user_cfg.yaml
+
+The files in ``curator/configs/`` document the available options. Training
+writes the effective configuration to ``config.yaml`` in the run directory.
+Keep the original input YAML and overrides to reproduce a run.
+
+The defaults list also controls outputs, losses, metrics and logging.
+This example selects energy and force outputs and the Weights & Biases
+logger.
 
 .. code-block:: yaml
 
-
     defaults:
-      - task/outputs: energy_force_virial
+      - task/outputs: energy_force
       - trainer/logger: wandb
 
 Instantiating Objects in Python
 -------------------------------
 
-You may wish to create models or datasets programmatically from a config file. CURATOR supports this via Hydra's ``instantiate`` function.
-Instantiating Objects in Python
--------------------------------
-
-You may wish to create models or datasets programmatically from a config file. CURATOR supports this via Hydra's ``instantiate`` function.
+Use Hydra's ``instantiate`` function to build objects from the same training
+configuration. Set up the data module first so CURATOR can infer the
+species and output heads before creating the model.
 
 .. code-block:: python
     :linenos:
 
     from hydra.utils import instantiate
-    from curator.utils import read_user_config
+    from curator.config_utils import read_user_config
+    from curator.utils import update_config_from_datamodule
 
-    cfg = read_user_config("user_cfg.yaml", config_name="train.yaml")
-    cfg = read_user_config("user_cfg.yaml", config_name="train.yaml")
-    model = instantiate(cfg.model)
+    cfg = read_user_config("user_cfg.yaml", config_name="train")
     data = instantiate(cfg.data)
     data.setup()
+    update_config_from_datamodule(cfg, data)
+    model = instantiate(cfg.model)
 
-Hydra supports recursive instantiation and parameter overrides:
-Hydra supports recursive instantiation and parameter overrides:
+Hydra also supports recursive instantiation and parameter overrides. To
+create a data module with a different batch size, pass the new value
+directly to ``instantiate``.
 
 .. code-block:: python
-    :linenos:
 
     data = instantiate(cfg.data, batch_size=32)
 
-More examples can be found in the `Hydra instantiate documentation <https://hydra.cc/docs/advanced/instantiate_objects/overview/>`_.
+See the `Hydra documentation on instantiation <https://hydra.cc/docs/advanced/instantiate_objects/overview/>`_
+for more examples.
 
-Saving model and restart training
---------------------------------- 
-CURATOR automatically saves model checkpoints during training using PyTorch Lightning's built-in ``ModelCheckpoint`` callback. By default, it saves the latest and best-performing checkpoints according to validation loss.
+Saving checkpoints and resuming training
+----------------------------------------
 
-The checkpoints will be saved to ``model_path/best_model_{epoch}_{step}_{val_total_loss:.2f}.ckpt``.
+The Torch and JAX engines share checkpoint ranking and early stopping.
+The default Lightning ``ModelCheckpoint`` keeps the lowest
+``val_total_loss`` in ``model_path/best_model_{epoch}_{step}_{val_total_loss:.2f}.ckpt``.
+It also saves ``model_path/last.ckpt`` for resuming.
 
-You can also customize checkpointing behavior in the configuration file, for example to save checkpoints for every ``N`` epoch:
+For a physical comparison across domains, set the same monitor on both
+backends. This example ranks checkpoints and schedules plateau reductions
+by force RMSE while using energy MAE per atom for early stopping.
+
+.. code-block:: yaml
+
+    monitor: val_forces_rmse_global
+    trainer:
+      callbacks:
+        early_stopping:
+          monitor: val_energy_mae_pa_global
+          patience: 50
+
+Physical metrics pool valid components in physical units. Sample weights,
+domain weights and padded entries do not affect them. The historical
+``val_total_loss`` retains each backend's loss aggregation. Read
+``training.monitor`` in ``manifest.json`` for the selection score.
+The default filename continues to display ``val_total_loss`` even when the
+ranking uses a different quantity.
+
+The preset updates ReduceLROnPlateau before saving at each eligible
+validation. Set ``task.scheduler_monitor`` to select its input independently.
+Patience counts completed validation checks. Sanity checks and validations
+inside an unfinished accumulation window do not select checkpoints or
+advance the preset patience counter. Custom Lightning callback policies
+keep their native behavior.
+
+To save a checkpoint every ten epochs and keep all of them, add this
+section to your training configuration.
 
 .. code-block:: yaml
 
     trainer:
       callbacks:
-        - _target_: pytorch_lightning.callbacks.ModelCheckpoint
-          dirpath: model_path
+        model_checkpoint:
           save_top_k: -1
-          every_n_epochs: 10  # can be any integers
+          every_n_epochs: 10
 
-To resume training from a specific checkpoint:
+A plain ``model_path`` string loads a model. To resume training, pass a
+run directory with a recorded last checkpoint or an explicit checkpoint
+file. Keep the data, split, sampling, model, objectives, optimizer and
+monitor settings. Set ``trainer.max_epochs`` to the desired total.
+
+.. code-block:: yaml
+
+    model_path:
+      path: /absolute/path/to/previous-run
+      mode: resume
+    trainer:
+      max_epochs: 20
+
+The run directory selects the last checkpoint for resuming and the ranked
+model for evaluation. Keep the earlier best checkpoint next to the restart
+file when moving a run. Check ``training.artifacts`` and ``training.resumable``
+in the manifest. A snapshot taken inside an unfinished accumulation window
+supports inference only. Use ``mode: weights`` to initialize a new optimizer.
+
+Energy scaling and checkpoint migration
+---------------------------------------
+
+With the default energy head, ``data.scale_forces=true`` selects the RMS of the
+training force components as the energy scale. Setting it to ``false`` selects
+the energy standard deviation instead. Both choices use the same scale for
+energy derivatives. Energy offsets and constant per-element reference energies
+drop out of differentiation.
+
+Training divides derivative labels by the energy scale. Evaluation returns
+physical units. A gradient taken after energy rescaling already includes the
+factor. A gradient taken before rescaling acquires the factor exactly once
+in ``GlobalRescaleShift``. This applies to forces, edge forces, virials, stress
+and Hessians. Independent prediction heads retain their own transformations.
+Species-dependent multipliers must be applied to atomic energies before
+differentiation. They cannot be inverted on aggregate force labels.
+
+Earlier main checkpoints, including ``c589fa0``, could return normalized
+forces alongside physical energies. Loading an unversioned full potential
+selects scaling version 1 in memory and leaves the file and weights intact.
+Use version 0 only to reproduce historical main predictions. For example,
+compare the same input graph without reference labels in both modes.
+
+.. code-block:: python
+
+    from curator.utils import load_model
+
+    model = load_model("old.ckpt", device="cpu").eval()
+    model.set_energy_derivative_scaling(0)
+    old = model(inputs)
+    model.set_energy_derivative_scaling(1)
+    corrected = model(inputs)
+    for key in ("energy", "forces", "stress", "virial"):
+        if key in corrected:
+            delta = (corrected[key] - old[key]).abs().max().item()
+            print(key, delta)
+
+Re-evaluate against independent labels before deployment. Changing the
+output units cannot undo training with inconsistent labels. Fine-tuning or
+retraining may be necessary. Existing TorchScript graphs retain the original
+computation. Export a fresh artifact from the checkpoint under a new name.
 
 .. code-block:: bash
 
-    curator-train model_path=model_path/best_model_epoch=10.ckpt
+    curator-deploy old.ckpt --target_path corrected.pt
 
-.. Preprocessing Datasets
-.. ----------------------
-
-.. Dataset preprocessing in CURATOR includes (but is not limited to):
-
-.. 1. Dataset normalization  
-.. 2. Unit conversion  
-.. 3. Neighbor list construction  
-.. 4. Data type casting
-
-.. Proper preprocessing often significantly improves model performance, especially when:
-
-.. - Atomic energies are far from zero
-.. - The dataset contains diverse structures
-
-.. CURATOR supports several normalization schemes for energies:
-
-.. 1. **Atomwise normalization**: Normalizes energy per atom.  
-.. 2. **Structure-based normalization**: Not recommended, as it can degrade performance on systems with varying atom counts.  
-.. 3. **Per-species normalization**: Adjusts normalization by chemical species.  
-.. 4. **Reference energy subtraction**: Subtracts fixed reference values.
-.. 5. **Force scaling**: Adjusts force magnitude for training stability.
-
-Multi-GPU Training
 Multi-GPU Training
 ------------------
 
-PyTorch Lightning makes multi-GPU training easy and scalable. To enable multi-GPU training, modify the following options in your YAML file:
+For Torch training on multiple GPUs, set ``trainer.devices`` to the number
+of GPUs and select Distributed Data Parallel (``ddp``). Each process handles
+its own batch and synchronizes gradients with the other processes.
 
-
-1. Specify Number of GPUs
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Set the number of GPUs using the ``trainer.devices`` option.
-
-2. Choose the Distributed Strategy (Recommended: ``ddp``)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Use the Distributed Data Parallel (DDP) strategy by setting ``trainer.strategy`` to ``"ddp"``. This is the most commonly used and recommended strategy for multi-GPU training.
-
-3. Adjust Batch Size
-~~~~~~~~~~~~~~~~~~~~~
-
-Multiply your original batch size by the number of GPUs so that each GPU processes the same amount of data as in single-GPU training.
-
-4. Enable Mixed Precision (Optional)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-For faster training and lower memory usage, enable automatic mixed precision by setting ``trainer.precision`` to ``"16-mixed"`` (for PyTorch >= 1.6).
+With the standard loader, ``data.batch_size`` is the number of structures
+per process. Keeping it at 32 on four GPUs gives a total of 128 structures
+per full batch. To keep a global batch of 32, use 8 per process. These
+examples assume one process per GPU and no gradient accumulation.
 
 .. code-block:: yaml
 
     trainer:
-      devices: <number_of_gpus>
+      accelerator: gpu
+      devices: 4
       strategy: ddp
-      precision: 16-mixed  # Optional: enables mixed precision
+      precision: 16-mixed
 
     data:
-      batch_size: <batch_size_per_gpu> * <number_of_gpus>
+      batch_size: 32
 
-.. note::
-
-    For example, if you previously used ``batch_size: 32`` on a single GPU, and now want to use 4 GPUs, set ``batch_size: 128``.
-
-``ddp`` ensures each GPU handles a portion of the data in parallel and synchronizes gradients efficiently. Mixed precision further speeds up training while reducing GPU memory usage.
+The optional ``16-mixed`` precision setting enables automatic mixed precision,
+which can reduce memory use.
 
 cuEquivariance acceleration
 ---------------------------
 
-cuEquivariance is an NVIDIA Python library to accelerate GPU kernel for graph neural networks. It can speed up training and inference of MACE and nequip models significantly.
-To enable cuEquivariance acceleration in CURATOR, simply set:
+The NVIDIA cuEquivariance library provides optimized GPU kernels for
+equivariant graph neural networks. To use it with supported Torch layers
+in MACE or NequIP, install the optional dependencies and select the
+wrapper backend in your training configuration.
 
 .. code-block:: yaml
 
-    model:
-      representation:
-        use_cueq: true
+    wrapper:
+      backend: cueq
 
-This will automatically apply cuEquivariance optimized layers where available.
+This setting controls layer implementations independently of
+``training_backend``.

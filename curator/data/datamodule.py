@@ -1,18 +1,27 @@
 import pytorch_lightning as pl
 import torch
 from typing import Union, Optional, List, Dict, Callable, Tuple, Literal
-from dataclasses import dataclass, field
-from ._transform import Transform
+from dataclasses import replace
+from ._replay import ReplayLoader, WorkerSeedLoader
+from ._transform import Transform, UnitTransform
+from ._type_mapper import TypeMapper
 from ._neighborlist import NeighborListTransform, NativeNeighborList
 from .dataset import collate_atomsdata, AseDataset
-from .atoms_data import get_sample_atoms, get_sample_target
-import math
+from .atoms_data import AtomsData
+from ._indexed_dataset import PortableNativeNeighborList, fetch_many, index_dataset, scan
+from .sampler import BucketBatchSampler, DistributedValidationSampler, ReplicaAwareDataset, structure_sizes
+from .padding import PaddedCollate
+from .collate_atoms_data import move_atoms_batch
+from curator.core.batching import _count
+from curator.core.bucketing import BucketPlan, auto_options, domain_settings, plan_buckets
+from curator.core.index import file_fingerprint
+from curator.core.splits import resolve_split
+from curator.core.statistics import DataContext
 from . import properties
 from .properties import resolve_heads, normalize_head_flag
 from ase.data import chemical_symbols, atomic_numbers
-import json
 import logging
-from torch.utils.data import ConcatDataset, Dataset
+from torch.utils.data import ConcatDataset, Dataset, Subset
 from pytorch_lightning.utilities.combined_loader import CombinedLoader
 
 
@@ -25,14 +34,6 @@ def _is_replay_name(name: str) -> bool:
     return str(name).lower().startswith("replay")
 
 
-@dataclass
-class DataContext:
-    species: List[str] = field(default_factory=list)
-    avg_num_neighbors: Optional[float] = None
-    head_scale_shift: Dict[str, Dict[str, float]] = field(default_factory=dict)  # {head: {"mean": m, "std": s}}
-    head_species_scale: Dict[str, Dict[int, float]] = field(default_factory=dict)  # {head: {Z: scale}}
-    head_species_shift: Dict[str, Dict[int, float]] = field(default_factory=dict)  # {head: {Z: shift}}
-
 class _DomainTaggedDataset(Dataset):
     def __init__(self, dataset: Dataset, domain_id: int, task: Optional[str] = None, weight: float = 1.0):
         self.dataset = dataset
@@ -43,17 +44,55 @@ class _DomainTaggedDataset(Dataset):
     def __len__(self) -> int:
         return len(self.dataset)
 
+    def _tag(self, sample):
+        # Do not mutate dataset records or overwrite per-example weights.
+        fields = {properties.domain: torch.tensor([self.domain_id]),
+                  "domain_weight": torch.tensor([self.weight])}
+        if isinstance(sample, AtomsData):
+            return replace(sample, atoms={**sample.atoms, **fields}, task=self.task or sample.task)
+        return {**sample, **fields, "task": self.task or sample.get("task", "default")}
+
     def __getitem__(self, idx):
-        sample = self.dataset[idx]
-        if isinstance(sample, dict):
-            sample = sample.copy()
-        sample[properties.domain] = torch.tensor([self.domain_id], dtype=torch.long)
-        if self.task is not None:
-            sample["task"] = self.task
-        elif isinstance(sample, dict):
-            sample["task"] = sample.get("task", "default")
-        sample["weight"] = self.weight
-        return sample
+        return self._tag(self.dataset[idx])
+
+    def __getitems__(self, ids):
+        return [self._tag(sample) for sample in fetch_many(self.dataset, ids)]
+
+    def __getattr__(self, name):
+        if name in ("get_n_atoms", "get_n_edges", "get_pbc"):
+            return getattr(self.dataset, name)
+        raise AttributeError(name)
+
+
+class _BucketLoader(torch.utils.data.DataLoader):
+    """Expose the Lightning epoch length separately from remaining sampler work."""
+    progress = None
+    cycle = False
+
+    def __len__(self):
+        remaining = super().__len__()
+        if self.progress is None:
+            return remaining
+        # Lightning restores its own processed-batch counter and compares it to
+        # this length. Returning only the suffix would subtract progress twice.
+        return remaining + self.batch_sampler.state_dict()["consumed"]
+
+    def state_dict(self):
+        state = self.batch_sampler.state_dict()
+        if self.progress is not None:
+            # Lightning's checkpoint callback runs after step processing but
+            # *before* the module's on_train_batch_end calls mark_consumed.
+            count = self.progress.current.processed
+            if self.cycle and len(self):
+                count %= len(self)
+            state["consumed"] = count
+        return state
+
+    def load_state_dict(self, state):
+        if self.progress is not None and self.batch_sampler.sampler.epoch > state["epoch"]:
+            return  # finished-epoch checkpoint, already repacked for the next epoch
+        self.batch_sampler.load_state_dict(state)
+
 
 class AtomsDataModule(pl.LightningDataModule):
     def __init__(
@@ -91,6 +130,20 @@ class AtomsDataModule(pl.LightningDataModule):
         head_reference_by_species: Optional[Dict[str, Dict[Union[int, str], float]]] = None,
         heads: Optional[List] = None,
         rescale_shift_heads: Optional[List] = None,
+        split_seed: Optional[int] = None,
+        cache_dir: Optional[str] = None,
+        cache_topology: bool = False,
+        max_neighbors: Optional[int] = None,
+        bucket_width: Optional[int] = None,
+        bucket_by_pbc: bool = False,
+        bucket_seed: int = 0,
+        max_atoms_per_batch: Optional[int] = None,
+        max_edges_per_batch: Optional[int] = None,
+        micro_padding: Optional[Dict] = None,
+        prefetch_factor: Optional[int] = None,
+        persistent_workers: bool = False,
+        batching: Optional[str] = None,
+        bucketing: Optional[Dict] = None,
     ) -> None:
         super().__init__()
 
@@ -105,13 +158,48 @@ class AtomsDataModule(pl.LightningDataModule):
         self.train_path = train_path
         self.val_path = val_path
         self.test_path = test_path
-        self.transforms = transforms if transforms is not None else []
-        self.cutoff = cutoff
+        self.transforms = list(transforms or [])
+        self.cutoff = float(cutoff) if cutoff is not None else None
+        self.split_seed = split_seed
+        self.cache_dir = cache_dir
+        self.cache_topology = cache_topology
+        self.max_neighbors = max_neighbors
+        self._stats = None
+        self._native = None
+        if cache_topology and (not cache_dir or not compute_neighbor_list or data_type == "Bamboo"):
+            raise ValueError("cache_topology requires cache_dir and a computed native neighbor list")
+        if cache_dir:
+            supported = (NativeNeighborList, UnitTransform, TypeMapper)
+            if any(type(t) not in supported for t in self.transforms):
+                raise ValueError("Static caching does not support custom or stochastic transforms")
+            if any(isinstance(t, NativeNeighborList) for t in self.transforms[:-1]):
+                raise ValueError("Static caching requires one final neighbor list after unit conversion")
+        neighbor = next((t for t in self.transforms if isinstance(t, NeighborListTransform)), None)
+        if neighbor is not None and max_neighbors is not None and neighbor.max_neighbors != max_neighbors:
+            raise ValueError("max_neighbors conflicts with the supplied neighbor transform")
+        if isinstance(neighbor, NativeNeighborList):
+            self._native = neighbor
+            if cache_topology and neighbor.return_distance:
+                raise ValueError("cache_topology requires return_distance=False")
+        elif neighbor is None and self.cutoff is not None and data_type != "Bamboo":
+            # Existing explicit NativeNeighborList transforms retain their Torch
+            # distance ordering. The new loader-level cap is shared with JAX.
+            builder = NativeNeighborList if max_neighbors is None else PortableNativeNeighborList
+            self._native = builder(cutoff=self.cutoff, max_neighbors=max_neighbors)
+        if cache_topology and self._native is None:
+            raise ValueError("cache_topology requires a cutoff")
         self.compute_neighbor_list = compute_neighbor_list
         # batch size parameters
+        self.auto_bucketing = auto_options(batching, bucketing, manual=micro_padding is not None)
+        if self.auto_bucketing:
+            _count("batch_size", batch_size, 1)
+            if val_batch_size is not None:
+                _count("val_batch_size", val_batch_size, 1)
+            if test_batch_size is not None:
+                _count("test_batch_size", test_batch_size, 1)
         self.batch_size = batch_size
-        self.val_batch_size = val_batch_size or test_batch_size or batch_size // 2
-        self.test_batch_size = test_batch_size or val_batch_size or batch_size // 2
+        self.val_batch_size = val_batch_size or test_batch_size or max(1, batch_size // 2)
+        self.test_batch_size = test_batch_size or val_batch_size or max(1, batch_size // 2)
         self.default_dtype = default_dtype
         if heads is None or (isinstance(heads, str) and heads.lower() == "auto"):
             heads = ["energy"]
@@ -122,7 +210,7 @@ class AtomsDataModule(pl.LightningDataModule):
         # splitting parameters
         self.split_file = split_file
         self.num_train = num_train
-        if num_val < 1.0 and val_only:
+        if num_train is None and num_val is not None and 0 < num_val < 1.0 and val_only and not num_test:
             self.num_train = 1 - num_val
         self.num_val = num_val
         self.num_test = num_test
@@ -139,7 +227,27 @@ class AtomsDataModule(pl.LightningDataModule):
         except Exception:
             cuda_available = False
         self._pin_memory = pin_memory and cuda_available
+        self._prefetch_factor = prefetch_factor
+        self._persistent_workers = persistent_workers
+        self.bucket_width = bucket_width
+        self.bucket_by_pbc = bucket_by_pbc
+        self.bucket_seed = bucket_seed
+        self.max_atoms_per_batch = max_atoms_per_batch
+        self.max_edges_per_batch = max_edges_per_batch
         self._collate_fn = collate_fn
+        self.bucket_plans: dict[str, BucketPlan] = {}
+        self._buckets = None
+        if micro_padding is not None:
+            options = dict(micro_padding)
+            options.setdefault("cutoff", self.cutoff if self.cutoff is not None else 5.0)
+            self._buckets = options.get("buckets")
+            self._collate_fn = PaddedCollate(collate_fn, **options)
+        self.uses_bucket_sampler = (
+            bucket_width is not None or bucket_by_pbc or max_atoms_per_batch is not None
+            or max_edges_per_batch is not None or self._buckets is not None or self.auto_bucketing is not None
+        )
+        self._pending_sampler_state = None
+        self._pending_loader_state = None
         
         # dataset and dataloaders
         self.dataset = None
@@ -148,6 +256,7 @@ class AtomsDataModule(pl.LightningDataModule):
         self._test_dataset = None
         self._train_dataloader = None
         self._val_dataloader = None
+        self._val_shard = None
         self._test_dataloader = None
         
         # data used for constructing model
@@ -159,90 +268,113 @@ class AtomsDataModule(pl.LightningDataModule):
         self.mean = shift_by
         self.std = scale_by
         self.head_reference_by_species = head_reference_by_species or {}
-        self._scale_shift_cache: Dict[str, Tuple[float, float]] = {}
-        self._rms_cache: Dict[str, float] = {}
-        self._head_shift_cache: Dict[Tuple[str, bool], Optional[Dict[int, float]]] = {}
-        self._species_logged = False
-        
+
     def setup(self, stage: Optional[str] = None) -> None:
-        if self._train_dataset is None:
-            # differentiate datasets
-            # if separate data files are provided
-            if self.train_path is not None:
-                assert self.datapath is None, "Datapath should be None if train_path is provided."
-                self._train_dataset = self.setup_dataset(self.data_type, self.train_path)
-                self.num_train = len(self._train_dataset)
-            if self.val_path is not None:
-                self._val_dataset = self.setup_dataset(self.data_type, self.val_path)
-                self.num_val = len(self._val_dataset)
-            if self.test_path is not None:
-                self._test_dataset = self.setup_dataset(self.data_type, self.test_path)
-                self.num_test = len(self._test_dataset)
-            else:
-                self.num_test = 0
-                
-            if self.datapath is not None:
-                self.dataset = self.setup_dataset(self.data_type, self.datapath)
-                self.datalen = len(self.dataset)
-                
-                if self.train_idx is None:
-                    # get number of train, validation, and test points
-                    if self.num_train is not None and self.num_train < 1.0:
-                        self.num_train = int(math.floor(self.num_train * self.datalen))
-                    if self.num_val is not None and self.num_val < 1.0:
-                        self.num_val = int(math.floor(self.num_val * self.datalen))
-                    if self.num_test is not None:
-                        if self.num_test < 1.0:
-                            self.num_test = int(math.floor(self.num_test * self.datalen))
-                    else:
-                        self.num_test = 0
-                        
-                    assert self.num_train + self.num_val + self.num_test <= self.datalen, f"Number of train, validation, and test points exceed the total number of dataset."
-                    self._split_data()
-                    
-                if self.train_idx is not None and self._train_dataset is None:
-                    self._train_dataset = torch.utils.data.Subset(self.dataset, self.train_idx)
-                if self.val_idx is not None and self._val_dataset is None:
-                    self._val_dataset = torch.utils.data.Subset(self.dataset, self.val_idx)
-                if self.test_idx is not None and self._test_dataset is None:
-                    self._test_dataset = torch.utils.data.Subset(self.dataset, self.test_idx)
-            
-    
-    def setup_dataset(self, data_type: DataTypeName, datapath: str) -> None:
-        task = data_type.lower()
-        if data_type == 'Ase':
-            dataset = AseDataset(
-                datapath,
-                cutoff=self.cutoff,
-                compute_neighbor_list=self.compute_neighbor_list,
-                transforms=self.transforms,
-                default_dtype=self.default_dtype,
-                task=task,
+        if self._train_dataset is not None:
+            return
+        if self.datapath is not None:
+            if any(p is not None for p in (self.train_path, self.val_path, self.test_path)):
+                raise ValueError("Use either datapath or separate split paths")
+            self.dataset = self.setup_dataset(self.data_type, self.datapath)
+            self.datalen = len(self.dataset)
+            self._split_data()
+        elif self.split_file:
+            raise ValueError("split_file requires datapath")
+        for attr in ("train", "val", "test"):
+            path = getattr(self, attr + "_path")
+            if path is not None:
+                dataset = self.setup_dataset(self.data_type, path)
+                setattr(self, "_" + attr + "_dataset", dataset)
+                setattr(self, "num_" + attr, len(dataset))
+            elif self.dataset is None:
+                setattr(self, "num_" + attr, 0)
+        if self.cache_dir:
+            self._index_splits()
+        # Make training shapes available before the trainer creates its loaders.
+        # A held-out test split is planned only when test_dataloader is requested.
+        self._plan_split("train", self.train_dataset, self.batch_size)
+        self._plan_split("validation", self.val_dataset, self.val_batch_size)
+
+    def _plan_split(self, split, dataset, batch_size):
+        if self.auto_bucketing is None or dataset is None or not len(dataset):
+            return None
+        if split not in self.bucket_plans:
+            sizes, pbc, edges = structure_sizes(dataset, self.bucket_by_pbc, include_edges=True)
+            self.bucket_plans[split] = plan_buckets(
+                sizes, edges, batch_size, options=self.auto_bucketing, pbc=pbc,
+                bucket_width=self.bucket_width, max_atoms_per_batch=self.max_atoms_per_batch,
+                max_edges_per_batch=self.max_edges_per_batch,
             )
-        elif data_type == 'Numpy':
-            from .dataset import NumpyDataset
-            dataset = NumpyDataset(
-                datapath,
-                cutoff=self.cutoff,
-                compute_neighbor_list=self.compute_neighbor_list,
-                transforms=self.transforms,
-                default_dtype=self.default_dtype,
-                task=task,
-            )
-        elif data_type == 'Bamboo':
+        return self.bucket_plans[split]
+
+    def setup_dataset(self, data_type: DataTypeName, datapath: str) -> Dataset:
+        if data_type == "Bamboo":
             from .dataset import BambooDataset
-            dataset = BambooDataset(datapath, task=task)
-        elif data_type == 'Sqlite3':
+            return BambooDataset(datapath, task="bamboo")
+        if data_type == "Ase":
+            factory = AseDataset
+        elif data_type == "Numpy":
+            from .dataset import NumpyDataset
+            factory = NumpyDataset
+        elif data_type == "Sqlite3":
             from .sql_database import Sqlite3Dataset
-            dataset = Sqlite3Dataset(
-                datapath,
-                cutoff=self.cutoff,
-                compute_neighbor_list=self.compute_neighbor_list,
-                transforms=self.transforms,
-                default_dtype=self.default_dtype,
-                task=task,
+            factory = Sqlite3Dataset
+        else:
+            raise ValueError(f"Unknown data type {data_type!r}")
+        transforms = list(self.transforms)
+        if self.compute_neighbor_list and self._native is not None and self._native not in transforms:
+            transforms.append(self._native)
+        # Cached datasets store half pairs separately and materialize the
+        # differentiable geometry after fetching each raw frame.
+        return factory(datapath, cutoff=self.cutoff, task=data_type.lower(),
+                       compute_neighbor_list=self.compute_neighbor_list and not self.cache_topology,
+                       transforms=[t for t in transforms if not self.cache_topology or t is not self._native],
+                       default_dtype=self.default_dtype, meta={})
+
+    def _split_data(self):
+        # Keep the historical Torch RNG stream unless an explicit portable
+        # split seed or file is requested.
+        permutation = None
+        if self.split_file is None and self.split_seed is None and self.train_val_split == "random":
+            permutation = torch.randperm(self.datalen).tolist()
+        split = resolve_split(
+            self.datalen, split_file=self.split_file, num_train=self.num_train,
+            num_val=self.num_val, num_test=self.num_test, mode=self.train_val_split,
+            seed=self.split_seed, permutation=permutation,
+        )
+        self.train_idx, self.val_idx, self.test_idx = split["train"], split["validation"], split["test"]
+        self.num_train, self.num_val, self.num_test = map(len, (self.train_idx, self.val_idx, self.test_idx))
+        self._train_dataset = Subset(self.dataset, self.train_idx)
+        self._val_dataset = Subset(self.dataset, self.val_idx)
+        self._test_dataset = Subset(self.dataset, self.test_idx) if self.test_idx else None
+
+    def _index_splits(self):
+        def source_digest(path):
+            return file_fingerprint(path, allow_slice=self.data_type == "Ase")
+
+        source = source_digest(self.datapath) if self.datapath is not None else None
+        for attr, split in (("train", "train"), ("val", "validation"), ("test", "test")):
+            dataset = getattr(self, attr + "_dataset")
+            if dataset is None:
+                continue
+            ids = getattr(self, attr + "_idx")
+            options = dict(
+                version=2, source=source or source_digest(getattr(self, attr + "_path")),
+                data_type=self.data_type, split=split, ids=ids if ids is not None else list(range(len(dataset))),
+                domain=getattr(self, "domain_name", "default"),
+                units={"energy": "eV", "forces": "eV/angstrom", "stress": "eV/angstrom^3"},
+                dtype=str(self.default_dtype), cache_topology=self.cache_topology,
+                compute_neighbor_list=self.compute_neighbor_list, neighbor=repr(self._native),
+                ordering=("numpy-stable-v1" if isinstance(self._native, PortableNativeNeighborList)
+                          else "torch-native-v1"),
+                transforms=[{"units": t.unit_dict} if isinstance(t, UnitTransform)
+                            else {"type_map": dict(t.symbol_to_type)} if isinstance(t, TypeMapper)
+                            else repr(t) for t in self.transforms],
             )
-        return dataset
+            indexed = index_dataset(dataset, self.cache_dir, options, self._native)
+            setattr(self, "_" + attr + "_dataset", indexed)
+            if split == "train":
+                self._stats = indexed.stats
 
     @property
     def train_dataset(self) -> torch.utils.data.Dataset:
@@ -256,422 +388,175 @@ class AtomsDataModule(pl.LightningDataModule):
     def test_dataset(self) -> torch.utils.data.Dataset:
         return self._test_dataset
     
-    def train_dataloader(self) -> torch.utils.data.DataLoader:
-        if self._train_dataloader is None and self._train_dataset is not None:
-            self._train_dataloader = torch.utils.data.DataLoader(
-                self.train_dataset,
-                batch_size=self.batch_size,
-                collate_fn=self._collate_fn,
-                num_workers=self._num_workers,
-                shuffle=self.shuffle,
-                pin_memory=self._pin_memory,
+    def _loader(self, dataset, batch_size, shuffle=False, *, split, val_shard=None):
+        options = dict(collate_fn=self._collate_fn, pin_memory=self._pin_memory,
+                       num_workers=self._num_workers)
+        if self._num_workers:
+            options.update(persistent_workers=self._persistent_workers)
+            if self._prefetch_factor is not None:
+                options.update(prefetch_factor=self._prefetch_factor)
+        if not self.uses_bucket_sampler:
+            if val_shard is not None:
+                dataset = ReplicaAwareDataset(dataset)
+                options["sampler"] = DistributedValidationSampler(dataset, *val_shard, shuffle=False)
+            # Distributed training keeps Lightning's sampler replacement.
+            if self.trainer is not None and self.trainer.world_size == 1:
+                if split == "train":
+                    return ReplayLoader(dataset, batch_size=batch_size, shuffle=shuffle,
+                                        progress=self.trainer.fit_loop.epoch_loop.batch_progress, **options)
+                if self._num_workers and self._persistent_workers:
+                    return WorkerSeedLoader(dataset, batch_size=batch_size, **options)
+            return torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, **options)
+
+        plan = self._plan_split(split, dataset, batch_size)
+        if plan is not None:
+            options["collate_fn"] = PaddedCollate(
+                self._collate_fn, buckets=plan.buckets, cutoff=self.cutoff if self.cutoff is not None else 5.0,
             )
-        return self._train_dataloader
-    
-    def val_dataloader(self) -> torch.utils.data.DataLoader:
-        if self._val_dataloader is None and self._val_dataset is not None:
-            self._val_dataloader = torch.utils.data.DataLoader(
-                self.val_dataset,
-                batch_size=self.val_batch_size,
-                collate_fn=self._collate_fn,
-                num_workers=self._num_workers,
-                pin_memory=self._pin_memory,
+            sampler = BucketBatchSampler(
+                plan.n_atoms, batch_size, auto_plan=plan, shuffle=shuffle, seed=self.bucket_seed,
             )
-        return self._val_dataloader
-    
-    def test_dataloader(self) -> torch.utils.data.DataLoader:
-        if self._test_dataloader is None and self._test_dataset is not None:
-            self._test_dataloader = torch.utils.data.DataLoader(
-                self.test_dataset,
-                batch_size=self.test_batch_size,
-                collate_fn=self._collate_fn,
-                num_workers=self._num_workers,
-                pin_memory=self._pin_memory,
-            )
-        return self._test_dataloader
-    
-    def _split_data(self) -> None:
-        if self.split_file is None:
-            if self.train_val_split == "random":
-                indices = torch.randperm(self.datalen)
-            elif self.train_val_split == "sequential":
-                indices = torch.arange(self.datalen)
-            else:
-                raise NotImplementedError(
-                    f"splitting mode {self.train_val_split} not implemented"
-                )
-            self.train_idx = indices[:self.num_train]
-            self.val_idx = indices[self.num_train:self.num_train+self.num_val]
-            if self.num_test != 0:
-                self.test_idx = indices[self.num_train+self.num_val:self.num_train+self.num_val+self.num_test]
         else:
-            with open(self.split_file, "r") as fp:
-                splits = json.load(fp)
-            for k, v in splits.items():
-                if k == "train":
-                    self.train_idx = v
-                elif k == "validation":
-                    self.val_idx = v
-                elif k == "test":
-                    self.test_idx = v
-            self.num_train = len(self.train_idx) if self.train_idx is not None else self.num_train
-            self.num_val = len(self.val_idx) if self.val_idx is not None else self.num_val
-            self.num_test = len(self.test_idx) if self.test_idx is not None else self.num_test
-            
-        self._train_dataset = self._train_dataset or torch.utils.data.Subset(self.dataset, self.train_idx)
-        self._val_dataset = self._val_dataset or torch.utils.data.Subset(self.dataset, self.val_idx)
-        self._test_dataset = self._test_dataset or torch.utils.data.Subset(self.dataset, self.test_idx) if self.num_test != 0 else None
+            need_edges = self.max_edges_per_batch is not None or self._buckets is not None
+            sizes, pbc, *edges = structure_sizes(dataset, self.bucket_by_pbc, include_edges=need_edges)
+            sampler = BucketBatchSampler(
+                sizes, batch_size, pbc=pbc, n_edges=edges[0] if need_edges else None,
+                bucket_width=16 if self.bucket_width is None else self.bucket_width,
+                max_atoms_per_batch=self.max_atoms_per_batch, max_edges_per_batch=self.max_edges_per_batch,
+                shuffle=shuffle, seed=self.bucket_seed, buckets=self._buckets,
+            )
+        return _BucketLoader(ReplicaAwareDataset(dataset), batch_sampler=sampler, **options)
 
-    def _get_train_ase_source(self):
-        dataset = self.train_dataset
-        if dataset is None:
-            return None, None
+    def train_dataloader(self):
+        if self._train_dataloader is None and self.train_dataset is not None:
+            self._train_dataloader = self._loader(self.train_dataset, self.batch_size, self.shuffle, split="train")
+        if self._pending_loader_state is not None and isinstance(self._train_dataloader, ReplayLoader):
+            state = self._pending_loader_state
+            self._pending_loader_state = None
+            torch.set_rng_state(state["rng"].cpu())
+            self._train_dataloader.load_state_dict(state["loader"])
+            self._train_dataloader.finish_validation = state.get("finish_validation", False)
+            if state["validation_workers"] is not None:
+                validation = self.val_dataloader()
+                if isinstance(validation, WorkerSeedLoader):
+                    validation.restore_worker_seed(state["validation_workers"])
+        if self._train_dataloader is not None and self.uses_bucket_sampler:
+            sampler = self._train_dataloader.batch_sampler
+            if self._pending_sampler_state is not None:
+                sampler.load_state_dict(self._pending_sampler_state)
+                self._pending_sampler_state = None
+            # Lightning queries length before setting epoch. Repack first so
+            # that shuffling variable-size frames cannot drop a longer tail.
+            if self.trainer is not None:
+                sampler.set_epoch(self.trainer.current_epoch)
+                self._train_dataloader.progress = self.trainer.fit_loop.epoch_loop.batch_progress
+                self._train_dataloader.cycle = isinstance(self.train_dataset, _DomainTaggedDataset)
+        return self._train_dataloader
 
-        indices = None
-        while isinstance(dataset, torch.utils.data.Subset):
-            subset_indices = dataset.indices.tolist() if hasattr(dataset.indices, "tolist") else list(dataset.indices)
-            indices = subset_indices if indices is None else [indices[i] for i in subset_indices]
-            dataset = dataset.dataset
+    def val_dataloader(self):
+        shard = None
+        if not self.uses_bucket_sampler and self.trainer is not None and self.trainer.world_size > 1:
+            shard = (self.trainer.world_size, self.trainer.global_rank)
+        # A loader inspected before Trainer.fit may predate distributed setup.
+        if self.val_dataset is not None and (self._val_dataloader is None or self._val_shard != shard):
+            self._val_dataloader = self._loader(self.val_dataset, self.val_batch_size, split="validation", val_shard=shard)
+            self._val_shard = shard
+        return self._val_dataloader
 
-        if not isinstance(dataset, AseDataset):
-            return None, None
-        return dataset, (indices if indices is not None else range(len(dataset)))
+    def test_dataloader(self):
+        if self._test_dataloader is None and self.test_dataset is not None:
+            self._test_dataloader = self._loader(self.test_dataset, self.test_batch_size, split="test")
+        return self._test_dataloader
 
-    def _get_ase_target(self, atoms, property_key: str):
-        try:
-            if property_key == properties.energy:
-                return torch.tensor([atoms.get_potential_energy()], dtype=self.default_dtype)
-            if property_key == properties.forces:
-                return torch.tensor(atoms.get_forces(apply_constraint=False), dtype=self.default_dtype)
-            if property_key == properties.stress:
-                return torch.tensor(atoms.get_stress(apply_constraint=False), dtype=self.default_dtype).unsqueeze(0)
-        except (AttributeError, RuntimeError):
-            return None
+    def mark_consumed(self, *, cycle=False):
+        if self.uses_bucket_sampler and self._train_dataloader is not None:
+            sampler = self._train_dataloader.batch_sampler
+            sampler.mark_consumed()
+            if cycle and not len(sampler):
+                sampler.restart_cycle()
 
-        if property_key == properties.virial:
-            virial = atoms.info.get("virial")
-            if virial is not None:
-                if virial.ndim == 2:
-                    virial = virial.flatten()
-                return torch.tensor(virial[[0, 4, 8, 5, 2, 1]], dtype=self.default_dtype).unsqueeze(0)
-            try:
-                stress = atoms.get_stress(apply_constraint=False)
-                return torch.tensor(-stress * atoms.get_volume(), dtype=self.default_dtype).unsqueeze(0)
-            except (AttributeError, RuntimeError):
-                return None
-        return None
+    def state_dict(self):
+        if isinstance(self._train_dataloader, ReplayLoader):
+            return dict(train_idx=self.train_idx, rng=torch.get_rng_state(),
+                        loader=self._train_dataloader.state_dict(),
+                        finish_validation=self.trainer.validating and self._train_dataloader.progress.is_last_batch,
+                        validation_workers=getattr(self._val_dataloader, "worker_start", None))
+        if not self.uses_bucket_sampler or self._train_dataloader is None:
+            return {}
+        return dict(train_idx=self.train_idx, sampler=self._train_dataloader.state_dict())
+
+    def load_state_dict(self, state_dict):
+        if "loader" in state_dict:
+            if self.auto_bucketing is not None:
+                raise ValueError("Cannot restore an unbucketed loader into an automatic bucket plan")
+            if self.train_idx != state_dict["train_idx"]:
+                raise ValueError("Training split differs from the checkpoint")
+            self._pending_loader_state = state_dict
+        if "sampler" in state_dict:
+            if not self.uses_bucket_sampler:
+                raise ValueError("Cannot resume a bucketed checkpoint without a bucket sampler")
+            if self.train_idx != state_dict["train_idx"]:
+                raise ValueError("Training split differs from the checkpoint")
+            self._pending_sampler_state = state_dict["sampler"]
+
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        return move_atoms_batch(batch, device)
+
+    def _statistics(self):
+        if self._stats is None:
+            if self.train_dataset is None:
+                raise KeyError("No training split available")
+            self._stats, _ = scan(self.train_dataset, self._native)
+        return self._stats
 
     def _get_species(self, force_process=False) -> Optional[List[str]]:
-        if self.species == "auto" or force_process:
-            ase_dataset, ase_indices = self._get_train_ase_source()
-            if ase_dataset is not None:
-                numbers = sorted({
-                    int(z)
-                    for idx in ase_indices
-                    for z in ase_dataset.db[idx].numbers
-                })
-            else:
-                numbers = []
-                for sample in self.train_dataset:
-                    atoms = get_sample_atoms(sample)
-                    numbers.append(torch.unique(atoms[properties.Z]))
-                numbers = torch.unique(torch.cat(numbers)).tolist()
-            self.species = [chemical_symbols[int(n)] for n in numbers]
-            if not self._species_logged:
-                logger.debug(f"Detected training species: {self.species}.")
-                self._species_logged = True
+        if self.species == "auto" or self.species is None or force_process:
+            self.species = [chemical_symbols[z] for z in self._statistics().species]
         return self.species
-            
-    def _get_avg_num_neighbors(self) -> Optional[float]:
+
+    def _get_avg_num_neighbors(self, *, raw=False) -> Optional[float]:
         if self.avg_num_neighbors == "auto":
-            ase_dataset, ase_indices = self._get_train_ase_source()
-            n_atoms = 0
-            n_neighbors = 0
-            if ase_dataset is not None and all(isinstance(t, NeighborListTransform) for t in self.transforms):
-                try:
-                    from matscipy.neighbours import neighbour_list
-
-                    for idx in ase_indices:
-                        ase_atoms = ase_dataset.db[idx]
-                        n_atoms += len(ase_atoms)
-                        n_neighbors += len(neighbour_list("i", ase_atoms, self.cutoff))
-                except Exception:
-                    for idx in ase_indices:
-                        ase_atoms = ase_dataset.db[idx]
-                        atoms = {
-                            properties.positions: torch.tensor(ase_atoms.get_positions(), dtype=self.default_dtype),
-                        }
-                        if ase_atoms.pbc.any():
-                            atoms[properties.cell] = torch.tensor(ase_atoms.cell[:], dtype=self.default_dtype)
-                        atoms = NativeNeighborList(
-                            cutoff=self.cutoff,
-                            wrap_atoms=True,
-                            requires_grad=False,
-                            return_distance=False,
-                        )(atoms)
-                        n_atoms += len(ase_atoms)
-                        n_neighbors += int(atoms[properties.n_pairs].item())
-            else:
-                for sample in self.train_dataset:
-                    atoms = get_sample_atoms(sample)
-                    n_atoms += atoms[properties.n_atoms].sum()
-                    # TODO: add compute_neighbor_list here if neighbors are not computed
-                    if not self.compute_neighbor_list and not any(isinstance(t, NeighborListTransform) for t in self.transforms):
-                        native_nl = NativeNeighborList(cutoff=self.cutoff, wrap_atoms=True, requires_grad=False, return_distance=False)
-                        atoms = native_nl(atoms)
-                    n_neighbors += atoms[properties.n_pairs].sum()
-            n_atoms_value = float(n_atoms.item()) if isinstance(n_atoms, torch.Tensor) else float(n_atoms)
-            n_neighbors_value = float(n_neighbors.item()) if isinstance(n_neighbors, torch.Tensor) else float(n_neighbors)
-            self.avg_num_neighbors = n_neighbors_value / n_atoms_value
-            logger.debug(f"The average number of neighbors is calculated to be: {self.avg_num_neighbors:.3f}")
+            average = self._statistics().avg_num_neighbors
+            # Isolated atoms have no messages to normalize. Keep the observed
+            # zero for aggregation, but never use it as a divisor.
+            return 1.0 if average == 0 and not raw else average
         return self.avg_num_neighbors
-    
+
     def _get_head_per_species_shift(
-        self,
-        property_key: str,
-        is_atomwise: Optional[bool] = None,
+        self, property_key: str, is_atomwise: Optional[bool] = None,
     ) -> Optional[Dict[int, float]]:
-        """
-        Compute per-species shift for a property (dict of atomic_number -> value).
+        override = self.head_reference_by_species.get(property_key)
+        if override is None and property_key == properties.energy:
+            override = self.atomic_energies
+        if isinstance(override, dict):
+            return {atomic_numbers[k] if isinstance(k, str) else k: v for k, v in override.items()}
+        return self._statistics().reference(property_key, bool(is_atomwise))
 
-        - For structure-level additive properties, solve a least-squares system
-          on atom counts (energy-style).
-        - For atomwise properties, average per-atom values per species.
-
-        Returns None when the property is missing or cannot be reduced to a
-        scalar per species.
-        """
-        if is_atomwise is None:
-            is_atomwise = False
-        cache_key = (property_key, bool(is_atomwise))
-        if cache_key in self._head_shift_cache:
-            return self._head_shift_cache[cache_key]
-
-        numbers = [atomic_numbers[s] for s in self._get_species(force_process=True)]
-        if len(numbers) == 0:
-            return None
-
-        def _normalize_keys(d: Dict[int, float]) -> Dict[int, float]:
-            out = {}
-            for k, v in d.items():
-                idx = atomic_numbers[k] if isinstance(k, str) else k
-                out[idx] = v
-            return out
-
-        # user-provided override per head
-        if property_key in self.head_reference_by_species:
-            shifts = _normalize_keys(self.head_reference_by_species[property_key])
-            logger.debug(
-                f"Using user-specified per-species reference for '{property_key}': "
-                f"{{{', '.join(f'{k}: {float(v):.3g}' for k, v in shifts.items())}}}."
-            )
-            self._head_shift_cache[cache_key] = shifts
-            return shifts
-
-        # user-provided atomic_energies acts as a default per-species shift for energy
-        if property_key == properties.energy and isinstance(self.atomic_energies, Dict):
-            shifts = _normalize_keys(self.atomic_energies)
-            self._head_shift_cache[cache_key] = shifts
-            return shifts
-
-        # auto-compute only when explicitly requested by the caller
-        if property_key == properties.energy and self.atomic_energies == "auto":
-            is_atomwise = False if is_atomwise is None else is_atomwise
-
-        if is_atomwise:
-            sums = torch.zeros(len(numbers), dtype=self.default_dtype)
-            counts = torch.zeros(len(numbers), dtype=torch.float)
-            for sample in self.train_dataset:
-                atoms = get_sample_atoms(sample)
-                values = get_sample_target(sample, property_key)
-                if values is None or properties.Z not in atoms:
-                    continue
-                if values.ndim > 1:
-                    # Only scalar atomwise shifts are supported
-                    logger.debug(f"Skip per-species shift for '{property_key}' with ndim={values.ndim}.")
-                    return None
-                z = atoms[properties.Z]
-                for idx, z_val in enumerate(numbers):
-                    mask = z == z_val
-                    if mask.any():
-                        sums[idx] += values[mask].sum()
-                        counts[idx] += mask.sum()
-            shifts = {}
-            for idx, z_val in enumerate(numbers):
-                if counts[idx] > 0:
-                    shifts[z_val] = (sums[idx] / counts[idx]).item()
-            if shifts:
-                logger.debug(
-                    f"Computed per-species reference for atomwise '{property_key}': "
-                    f"{{{', '.join(f'{k}: {float(v):.3g}' for k, v in shifts.items())}}}."
-                )
-                self._head_shift_cache[cache_key] = shifts
-                return shifts
-            self._head_shift_cache[cache_key] = None
-            return None
-
-        # structure-level additive property: solve least squares on counts
-        ase_dataset, ase_indices = self._get_train_ase_source()
-        if ase_dataset is not None:
-            len_train = len(list(ase_indices)) if not isinstance(ase_indices, range) else len(ase_indices)
-            A = torch.zeros((len_train, len(numbers)), dtype=self.default_dtype)
-            B = torch.zeros((len_train,), dtype=self.default_dtype)
-            row = 0
-            for idx in ase_indices:
-                ase_atoms = ase_dataset.db[idx]
-                value = self._get_ase_target(ase_atoms, property_key)
-                if value is None:
-                    continue
-                if value.ndim > 0 and value.numel() != 1:
-                    logger.debug(f"Skip per-species shift for '{property_key}' with shape {tuple(value.shape)}.")
-                    continue
-                B[row] = value.reshape(-1)[0]
-                z_numbers = ase_atoms.numbers
-                for j, z in enumerate(numbers):
-                    A[row, j] = int((z_numbers == z).sum())
-                row += 1
-        else:
-            len_train = len(self.train_dataset)
-            A = torch.zeros((len_train, len(numbers)), dtype=self.default_dtype)
-            B = torch.zeros((len_train,), dtype=self.default_dtype)
-            row = 0
-            for sample in self.train_dataset:
-                atoms = get_sample_atoms(sample)
-                value = get_sample_target(sample, property_key)
-                if value is None or properties.Z not in atoms:
-                    continue
-                if value.ndim > 0 and value.numel() != 1:
-                    logger.debug(f"Skip per-species shift for '{property_key}' with shape {tuple(value.shape)}.")
-                    continue
-                B[row] = value.reshape(-1)[0]
-                for j, z in enumerate(numbers):
-                    A[row, j] = torch.count_nonzero(atoms[properties.Z] == z)
-                row += 1
-
-        if row == 0:
-            self._head_shift_cache[cache_key] = None
-            return None
-        A = A[:row]
-        B = B[:row]
-        try:
-            coeffs = torch.linalg.lstsq(A, B, rcond=None)[0]
-        except torch.linalg.LinAlgError:
-            logger.warning(f"Failed to compute per-species shift for '{property_key}' via lstsq; using zeros.")
-            coeffs = torch.zeros_like(A[0])
-        shifts = {z: coeffs[i].item() for i, z in enumerate(numbers)}
-        logger.debug(
-            f"Computed per-species reference for '{property_key}': "
-            f"{{{', '.join(f'{k}: {float(v):.3g}' for k, v in shifts.items())}}}."
-        )
-        self._head_shift_cache[cache_key] = shifts
-        return shifts
-    
     def _get_scale_shift(
-        self,
-        property_key: str = properties.energy,
-        atomwise_normalization: Optional[bool] = None,
+        self, property_key: str = properties.energy, atomwise_normalization: Optional[bool] = None,
         per_species_shift: Optional[Dict[int, float]] = None,
     ) -> Tuple[float, float]:
-        """
-        Compute (shift, scale) statistics for a given property key. Generic: no special-casing beyond optional per-species shift.
-        """
-        if property_key in self._scale_shift_cache:
-            return self._scale_shift_cache[property_key]
-
         if not self.normalization:
-            self._scale_shift_cache[property_key] = (0.0, 1.0)
-            return self._scale_shift_cache[property_key]
-
-        use_atomwise_norm = self.atomwise_normalization if atomwise_normalization is None else atomwise_normalization
-
-        # optional per-species shift subtraction if available (must be provided explicitly)
-        per_species_tensor = None
-        if per_species_shift is not None:
-            per_species_tensor = torch.zeros((119,), dtype=self.default_dtype)
-            for k, v in per_species_shift.items():
-                per_species_tensor[atomic_numbers[k] if isinstance(k, str) else k] = v
-
-        values = []
-        ase_dataset, ase_indices = self._get_train_ase_source()
-        if ase_dataset is not None:
-            for idx in ase_indices:
-                ase_atoms = ase_dataset.db[idx]
-                v = self._get_ase_target(ase_atoms, property_key)
-                if v is None:
-                    continue
-                z_numbers = torch.tensor(ase_atoms.numbers, dtype=torch.long)
-                if per_species_tensor is not None:
-                    node_shift = per_species_tensor[z_numbers]
-                    if v.shape[:1] == node_shift.shape[:1]:
-                        v = v - node_shift
-                    else:
-                        v = v - node_shift.sum()
-                if use_atomwise_norm and v.numel() == 1:
-                    v = v / len(ase_atoms)
-                values.append(v)
-        else:
-            for sample in self.train_dataset:
-                atoms = get_sample_atoms(sample)
-                v = get_sample_target(sample, property_key)
-                if v is None:
-                    continue
-                if per_species_tensor is not None and properties.Z in atoms:
-                    node_shift = per_species_tensor[atoms[properties.Z]]
-                    if v.shape[:1] == node_shift.shape[:1]:
-                        v = v - node_shift
-                    else:
-                        v = v - node_shift.sum()
-                if use_atomwise_norm and properties.n_atoms in atoms and ((not isinstance(v, torch.Tensor)) or v.numel() == 1):
-                    v = v / atoms[properties.n_atoms]
-                values.append(v)
-
-        if len(values) == 0:
-            raise KeyError(f"Property '{property_key}' not found in training dataset samples.")
-
-        vals = torch.cat(values) if values[0].numel() > 1 else torch.stack(values).reshape(-1)
-        mean = torch.mean(vals).item()
-        std = torch.std(vals).item()
+            return 0.0, 1.0
+        use_atomwise = self.atomwise_normalization if atomwise_normalization is None else atomwise_normalization
+        shifts = {atomic_numbers[k] if isinstance(k, str) else k: v
+                  for k, v in (per_species_shift or {}).items()}
+        try:
+            mean, std = self._statistics().scale_shift(property_key, use_atomwise, shifts)
+        except KeyError:
+            if property_key != properties.energy or not self.scale_forces:
+                raise
+            # Force-only training can still calibrate the shared energy scale.
+            mean, std = 0.0, 1.0
         if property_key == properties.energy and self.scale_forces:
-            std = self._get_rms(property_key=properties.forces)
-            logger.debug(f"Energy scale will use forces RMS: {std:.3f}.")
-
-        self._scale_shift_cache[property_key] = (mean, std if std != 0.0 else 1.0)
-        msg = (
-            f"Computed normalization stats for '{property_key}': "
-            f"shift={self._scale_shift_cache[property_key][0]:.3f}, "
-            f"scale={self._scale_shift_cache[property_key][1]:.3f}"
-        )
-        if per_species_shift is not None:
-            msg += " (using per-species reference for computation)."
-        logger.debug(msg)
-        return self._scale_shift_cache[property_key]
+            try:
+                std = self._get_rms(properties.forces) or 1.0
+            except KeyError:
+                logger.warning("No training forces available; using the energy standard deviation")
+        return mean, std
 
     def _get_rms(self, property_key: str = properties.forces) -> float:
-        """
-        Compute RMS for a given property key.
-        """
-        if property_key in self._rms_cache:
-            return self._rms_cache[property_key]
-
-        values = []
-        ase_dataset, ase_indices = self._get_train_ase_source()
-        if ase_dataset is not None:
-            for idx in ase_indices:
-                v = self._get_ase_target(ase_dataset.db[idx], property_key)
-                if v is not None:
-                    values.append(v)
-        else:
-            for sample in self.train_dataset:
-                v = get_sample_target(sample, property_key)
-                if v is not None:
-                    values.append(v)
-        if not values:
-            raise KeyError(f"Property '{property_key}' not found in training dataset samples.")
-        values = torch.cat(values)
-        rms = torch.sqrt(torch.mean(values * values)).item()
-        self._rms_cache[property_key] = rms
-        logger.debug(f"Computed root mean square for '{property_key}': {rms:.3f}.")
-        return rms
+        return self._statistics().rms(property_key)
 
     def build_context(self, heads: List) -> "DataContext":
         # heads may be HeadConfig or dict-like with key field
@@ -714,7 +599,7 @@ class AtomsDataModule(pl.LightningDataModule):
             elif isinstance(per_species_cfg, str) and per_species_cfg == "auto":
                 try:
                     per_species_vals = self._get_head_per_species_shift(key, is_atomwise=is_atomwise)
-                except Exception:
+                except KeyError:
                     per_species_vals = None
             elif per_species_cfg is None:
                 # fall back to datamodule-level manual config
@@ -722,7 +607,7 @@ class AtomsDataModule(pl.LightningDataModule):
                     per_species_vals = self.head_reference_by_species.get(key, None)
                     if per_species_vals is not None:
                         per_species_vals = {atomic_numbers[k] if isinstance(k, str) else k: v for k, v in per_species_vals.items()}
-                except Exception:
+                except KeyError:
                     per_species_vals = None
 
             scale_mode = normalize_head_flag(h.scale_by)
@@ -736,13 +621,13 @@ class AtomsDataModule(pl.LightningDataModule):
                         atomwise_normalization=atomwise_norm,
                         per_species_shift=per_species_vals,
                     )
-                except Exception:
+                except KeyError:
                     mean, std = None, None
 
             if scale_mode == "rms":
                 try:
                     std = self._get_rms(property_key=key)
-                except Exception:
+                except KeyError:
                     pass
             elif isinstance(scale_mode, (int, float)) and not isinstance(scale_mode, bool):
                 std = float(scale_mode)
@@ -775,35 +660,19 @@ class AtomsDataModule(pl.LightningDataModule):
         return self._format_table(heads=heads)
 
     def _heads_summary(self) -> str:
-        heads = list(self.heads) if self.heads is not None else ["energy"]
-        if isinstance(heads, str):
-            heads = [heads]
+        heads = [self.heads] if isinstance(self.heads, str) else self.heads
+        configured = resolve_heads(heads or [])
+        rescale_heads = properties.resolve_rescale_heads(configured, self.rescale_shift_heads)
+        rescale_config = {h.key: h for h in rescale_heads}
+        display = {h.key: h for h in configured + rescale_heads}
 
-        rescale_heads = [properties.energy]
-        for h in self.rescale_shift_heads or []:
-            if h not in rescale_heads:
-                rescale_heads.append(h)
-
-        display_heads = list(heads)
-        for h in rescale_heads:
-            if h not in display_heads:
-                display_heads.append(h)
-
-        ctx = None
         try:
-            resolved = resolve_heads(rescale_heads)
-            ctx = self.build_context(resolved)
+            ctx = self.build_context(rescale_heads)
         except Exception:
             ctx = None
 
-        rescale_config = {}
-        try:
-            rescale_config = {h.key: h for h in resolve_heads(rescale_heads)}
-        except Exception:
-            rescale_config = {}
-
         head_parts = []
-        for h in resolve_heads(display_heads):
+        for h in display.values():
             rescale_head = rescale_config.get(h.key)
             if rescale_head is None:
                 head_parts.append(str(h.key))
@@ -874,7 +743,7 @@ def build_datamodule(datapath=None, domain_weights: Optional[Dict[str, float]] =
             if isinstance(domain_cfg, dict):
                 if "weight" in domain_cfg:
                     collected_weights[domain] = float(domain_cfg["weight"])
-                domain_kwargs.update({k: v for k, v in domain_cfg.items() if k not in ("datapath",)})
+                domain_kwargs = domain_settings(shared_kwargs, {k: v for k, v in domain_cfg.items() if k != "weight"})
                 domain_kwargs["datapath"] = domain_cfg.get("datapath", None)
             else:
                 domain_kwargs["datapath"] = domain_cfg
@@ -910,6 +779,12 @@ class MultiDomainDataModule(pl.LightningDataModule):
     ) -> None:
         super().__init__()
         self.domain_modules = domain_modules
+        self.uses_bucket_sampler = any(dm.uses_bucket_sampler for dm in domain_modules.values())
+        if self.uses_bucket_sampler:
+            # Lightning sharding is disabled for the entire trainer. Consequently
+            # each domain must shard its batches, even one without a budget.
+            for dm in domain_modules.values():
+                dm.uses_bucket_sampler = True
         self.domain_weights = domain_weights or {}
         self.domain_to_id = {name: i for i, name in enumerate(self.domain_modules.keys())}
         self.id_to_domain = {i: name for name, i in self.domain_to_id.items()}
@@ -919,15 +794,17 @@ class MultiDomainDataModule(pl.LightningDataModule):
         self._train_pin_memory = train_pin_memory
 
         self._train_dataset = None
-        self._val_loaders = None
-        self._test_loaders = None
         self._setup_logged = False
 
     def setup(self, stage: Optional[str] = None) -> None:
         for name, dm in self.domain_modules.items():
             if not self._setup_logged:
                 logger.debug(f"Building data module for: {name}")
+            dm.trainer = self.trainer
+            dm.domain_name = name
             dm.setup(stage)
+            if isinstance(dm.train_dataset, _DomainTaggedDataset):
+                continue
             domain_id = self.domain_to_id[name]
             domain_weight = self.domain_weights.get(name, 1.0)
             if dm._train_dataset is not None:
@@ -942,8 +819,6 @@ class MultiDomainDataModule(pl.LightningDataModule):
 
         train_datasets = [dm.train_dataset for dm in self.domain_modules.values() if dm.train_dataset is not None]
         self._train_dataset = ConcatDataset(train_datasets) if len(train_datasets) > 0 else None
-        self._val_loaders = [dl for dm in self.domain_modules.values() if (dl := dm.val_dataloader()) is not None]
-        self._test_loaders = [dl for dm in self.domain_modules.values() if (dl := dm.test_dataloader()) is not None]
         self._setup_logged = True
 
     def log_summary(self) -> str:
@@ -970,10 +845,29 @@ class MultiDomainDataModule(pl.LightningDataModule):
         return CombinedLoader(loaders, mode="max_size_cycle")
 
     def val_dataloader(self):
-        return self._val_loaders
+        return [dl for dm in self.domain_modules.values() if (dl := dm.val_dataloader()) is not None]
 
     def test_dataloader(self):
-        return self._test_loaders
+        return [dl for dm in self.domain_modules.values() if (dl := dm.test_dataloader()) is not None]
+
+    def mark_consumed(self):
+        for dm in self.domain_modules.values():
+            dm.mark_consumed(cycle=True)
+
+    def state_dict(self):
+        states = {name: dm.state_dict() for name, dm in self.domain_modules.items()}
+        return states if any(states.values()) else {}
+
+    def load_state_dict(self, state_dict):
+        if state_dict and set(state_dict) != set(self.domain_modules):
+            raise ValueError("Training domains differ from the checkpoint")
+        for name, state in state_dict.items():
+            self.domain_modules[name].load_state_dict(state)
+
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        if properties.n_atoms in batch:
+            return move_atoms_batch(batch, device)
+        return {name: move_atoms_batch(value, device) for name, value in batch.items()}
 
     def __repr__(self):
         domain_info = ", ".join(self.domain_modules.keys())
@@ -988,18 +882,13 @@ class MultiDomainDataModule(pl.LightningDataModule):
     def build_contexts(self, heads: List) -> Dict[str, DataContext]:
         contexts: Dict[str, DataContext] = {}
         species_union = set()
-        avg_neighbors = []
         for name, dm in self.domain_modules.items():
             ctx = dm.build_context(heads)
             contexts[str(self.domain_to_id[name])] = ctx
             species_union.update(ctx.species or [])
-            if ctx.avg_num_neighbors is not None:
-                avg_neighbors.append(ctx.avg_num_neighbors)
-        # global context (union species, mean of avg_neighbors if available)
         global_ctx = DataContext()
         global_ctx.species = sorted(list(species_union))
-        if avg_neighbors:
-            global_ctx.avg_num_neighbors = max(avg_neighbors)
+        global_ctx.avg_num_neighbors = self._get_avg_num_neighbors()
         contexts["global"] = global_ctx
         return contexts
 
@@ -1016,9 +905,11 @@ class MultiDomainDataModule(pl.LightningDataModule):
         for dm in self.domain_modules.values():
             get_avg = getattr(dm, "_get_avg_num_neighbors", None)
             if callable(get_avg):
-                value = get_avg()
+                # Apply the fallback after the domain maximum. A zero-edge
+                # domain must not raise a positive fractional mean to 1.
+                value = get_avg(raw=True) if isinstance(dm, AtomsDataModule) else get_avg()
                 if value is not None:
                     avg_neighbors.append(value)
         if not avg_neighbors:
             return None
-        return max(avg_neighbors)
+        return max(avg_neighbors) or 1.0

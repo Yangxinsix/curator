@@ -1,0 +1,96 @@
+--- a/src/KOKKOS/fix_nh_kokkos.cpp
++++ b/src/KOKKOS/fix_nh_kokkos.cpp
+@@ -514,5 +514,9 @@
+   if (pstyle == TRICLINIC)
+-    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixNH_nh_v_press<1> >(0,nlocal),*this);
++    Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagFixNH_nh_v_press<1> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   else
+-    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixNH_nh_v_press<0> >(0,nlocal),*this);
++    Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagFixNH_nh_v_press<0> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+@@ -570,5 +574,9 @@
+   if (rmass.data())
+-    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixNH_nve_v<1> >(0,nlocal),*this);
++    Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagFixNH_nve_v<1> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   else
+-    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixNH_nve_v<0> >(0,nlocal),*this);
++    Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagFixNH_nve_v<0> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+@@ -618,3 +626,5 @@
+   copymode = 1;
+-  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixNH_nve_x>(0,nlocal),*this);
++  Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagFixNH_nve_x>(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+@@ -657,3 +667,5 @@
+   copymode = 1;
+-  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixNH_nh_v_temp>(0,nlocal),*this);
++  Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagFixNH_nh_v_temp>(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+--- a/src/KOKKOS/domain_kokkos.cpp
++++ b/src/KOKKOS/domain_kokkos.cpp
+@@ -568,3 +568,5 @@
+   copymode = 1;
+-  Kokkos::parallel_for(Kokkos::RangePolicy<LMPDeviceType, TagDomain_lamda2x>(0,n),*this);
++  Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<LMPDeviceType, TagDomain_lamda2x>(0,n),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+@@ -583,3 +585,5 @@
+   copymode = 1;
+-  Kokkos::parallel_for(Kokkos::RangePolicy<LMPDeviceType, TagDomain_lamda2x_group>(0,n),*this);
++  Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<LMPDeviceType, TagDomain_lamda2x_group>(0,n),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+@@ -620,3 +624,5 @@
+   copymode = 1;
+-  Kokkos::parallel_for(Kokkos::RangePolicy<LMPDeviceType, TagDomain_x2lamda>(0,n),*this);
++  Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<LMPDeviceType, TagDomain_x2lamda>(0,n),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+@@ -634,3 +640,5 @@
+   copymode = 1;
+-  Kokkos::parallel_for(Kokkos::RangePolicy<LMPDeviceType, TagDomain_x2lamda_group>(0,n),*this);
++  Kokkos::parallel_for(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<LMPDeviceType, TagDomain_x2lamda_group>(0,n),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this);
+   copymode = 0;
+--- a/src/KOKKOS/compute_temp_kokkos.cpp
++++ b/src/KOKKOS/compute_temp_kokkos.cpp
+@@ -63,5 +63,9 @@
+   if (atomKK->rmass)
+-    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<1> >(0,nlocal),*this,t_kk);
++    Kokkos::parallel_reduce(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<1> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this,t_kk);
+   else
+-    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<0> >(0,nlocal),*this,t_kk);
++    Kokkos::parallel_reduce(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<0> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this,t_kk);
+   copymode = 0;
+@@ -120,5 +124,9 @@
+   if (atomKK->rmass)
+-    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempVector<1> >(0,nlocal),*this,t_kk);
++    Kokkos::parallel_reduce(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagComputeTempVector<1> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this,t_kk);
+   else
+-    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempVector<0> >(0,nlocal),*this,t_kk);
++    Kokkos::parallel_reduce(Kokkos::Experimental::require(
++        Kokkos::RangePolicy<DeviceType, TagComputeTempVector<0> >(0,nlocal),
++        Kokkos::Experimental::WorkItemProperty::HintLightWeight),*this,t_kk);
+   copymode = 0;

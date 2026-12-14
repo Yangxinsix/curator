@@ -1,14 +1,18 @@
+import copy
 import inspect
+import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, Union
 
 import torch
-from pytorch_lightning import LightningDataModule
 from torch import nn
 
 from curator.data import properties
+
+if TYPE_CHECKING:
+    from pytorch_lightning import LightningDataModule
 
 
 @dataclass
@@ -114,9 +118,10 @@ class Representation(nn.Module):
     def _apply_cutoff_mask(
         data: properties.Type, cutoff: float
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Apply edge cutoff mask in-place. Returns original (edge_idx, edge_diff, edge_dist) for optional downstream use."""
+        """Compact ragged inputs only. Padded models mask messages at fixed capacity."""
         if (
-            properties.edge_idx not in data
+            "edge_mask" in data
+            or properties.edge_idx not in data
             or properties.edge_diff not in data
             or properties.edge_dist not in data
         ):
@@ -129,6 +134,16 @@ class Representation(nn.Module):
         data[properties.edge_diff] = edge_diff[mask]
         data[properties.edge_dist] = edge_dist[mask]
         return (edge_idx, edge_diff, edge_dist)
+
+    @staticmethod
+    def _mask_edge_embeddings(data: properties.Type, cutoff: float) -> None:
+        """Keep tensor products and density normalization blind to inactive edges."""
+        if "edge_mask" in data:
+            active = (data["edge_mask"] & (data[properties.edge_dist] < cutoff))[:, None]
+            # Radial inputs also drive MACE's density terms. Mask the spherical
+            # harmonics independently so radial biases cannot send messages.
+            for key in (properties.edge_dist_embedding, properties.edge_diff_embedding):
+                data[key] = torch.where(active, data[key], 0.0)
 
     @staticmethod
     def _restore_cutoff_mask(
@@ -160,9 +175,18 @@ class Representation(nn.Module):
             f"{self.__class__.__name__} must implement export_init_kwargs() for wrapper rebuilds."
         )
 
+    @torch.jit.unused
+    def direct_force_feature_spec(self):
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not expose equivariant features "
+            "for direct-force prediction."
+        )
+
 
 class NeuralNetworkPotential(nn.Module):
     """Base class for neural network potentials."""
+
+    _training_only_outputs: List[str]
 
     def __init__(
         self,
@@ -180,8 +204,40 @@ class NeuralNetworkPotential(nn.Module):
         self.output_modules = CallbackModuleList(output_modules, on_register_callback=self.register_callbacks)
         self.heads = heads
         self._initialized: bool = False
+        self.energy_derivative_scaling_version = 1
         self.collect_outputs()
         self.register_callbacks()
+
+    @torch.jit.unused
+    def configure_force_outputs(self) -> None:
+        """Bind and validate the single atomic-force output strategy."""
+        from curator.layer._force_output import DirectForceOutput, ForceOutput
+
+        # In-place output reordering can briefly register the same module twice.
+        force_outputs = list(dict.fromkeys(
+            module for module in self.output_modules
+            if isinstance(module, ForceOutput) and module.produces_forces
+        ))
+        if len(force_outputs) > 1:
+            names = ", ".join(type(module).__name__ for module in force_outputs)
+            raise ValueError(
+                "A NeuralNetworkPotential may contain only one force-producing "
+                f"output, but received: {names}."
+            )
+
+        if not force_outputs:
+            return
+
+        force_output = force_outputs[0]
+        if isinstance(force_output, DirectForceOutput) and not force_output.is_bound:
+            feature_spec = getattr(self.representation, "direct_force_feature_spec", None)
+            if not callable(feature_spec):
+                raise TypeError("A direct-force representation must define direct_force_feature_spec().")
+            force_output.bind(feature_spec())
+            parameter = next(self.representation.parameters(), None)
+            if parameter is not None:
+                force_output.to(parameter)
+            force_output.train(self.training)
 
     def forward(self, data: properties.Type) -> properties.Type:
         data = data.copy()
@@ -222,12 +278,14 @@ class NeuralNetworkPotential(nn.Module):
 
         return self.extract_outputs(data)
 
-    def initialize_modules(self, datamodule: LightningDataModule) -> None:
+    def initialize_modules(self, datamodule: "LightningDataModule") -> None:
         for module in self.modules():
             if hasattr(module, "setup_from_datamodule"):
                 module.setup_from_datamodule(datamodule)
             elif hasattr(module, "datamodule"):
                 module.datamodule(datamodule)
+        # Multi-domain initialization can create new rescale layers.
+        self.bind_energy_derivatives()
         self._initialized = True
 
     def collect_outputs(self) -> None:
@@ -236,10 +294,117 @@ class NeuralNetworkPotential(nn.Module):
             if hasattr(module, "model_outputs") and module.model_outputs is not None:
                 model_outputs.update(module.model_outputs)
         self.model_outputs = list(set(self.model_outputs + list(model_outputs)))
+        self.bind_energy_derivatives()
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if "_training_only_outputs" not in state:
+            self._training_only_outputs = []
+        # Only migrate old pickles. During deepcopy of an output module the
+        # parent can be restored before its children via a bound callback.
+        if "energy_derivative_scaling_version" not in state:
+            self.set_energy_derivative_scaling(1)
+            if any(getattr(m, "energy_derivatives", None) for m in self.output_modules.modules()):
+                warnings.warn(
+                    "Loaded an unversioned potential. Energy derivatives now share the energy "
+                    "scale. Revalidate predictions before deployment. For historical main "
+                    "outputs, call model.set_energy_derivative_scaling(0).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+    def set_energy_derivative_scaling(self, version: int) -> None:
+        """Select consistent units (1) or reproduce main@c589fa0 inference (0)."""
+        if version not in (0, 1):
+            raise ValueError(f"Unsupported energy derivative scaling version {version}")
+        self.energy_derivative_scaling_version = version
+        self.bind_energy_derivatives()
+
+    def bind_energy_derivatives(self) -> None:
+        """Associate each derivative with the head it actually differentiates."""
+        from curator.layer import EnergyHessianOutput, ForceOutput, GlobalRescaleShift, GradientOutput
+
+        self.configure_force_outputs()
+        self._training_only_outputs = [
+            key for module in self.output_modules if getattr(module, "only_train", False)
+            for key in getattr(module, "model_outputs", [])
+        ]
+        producers = {}
+        force_derivatives = {}
+        direct_index = None
+        needs_positions = False
+        for index, output in enumerate(self.output_modules):
+            if isinstance(output, GradientOutput):
+                output.requires_higher_order = False
+                keys = set(output.model_outputs) & {
+                    properties.forces, properties.stress, properties.virial, properties.edge_forces,
+                }
+                if output.compute_edge_forces_only:
+                    keys.discard(properties.forces)
+                if properties.stress in keys:
+                    keys.add(properties.virial)
+            elif isinstance(output, ForceOutput) and output.produces_forces:
+                direct_index = index
+                continue
+            elif getattr(output, "is_energy_gradient_auxiliary", False):
+                needs_positions = True
+                keys = {output.output_key}
+            elif isinstance(output, EnergyHessianOutput):
+                needs_positions = True
+                keys = set(output.model_outputs) & {
+                    properties.energy_hessian, properties.energy_hessian_sampled,
+                    properties.energy_hessian_projected,
+                }
+                if direct_index is not None:
+                    # The negative Jacobian of a direct force is independent
+                    # of the energy head, even when training both together.
+                    force_derivatives.update(dict.fromkeys(keys, index))
+                    continue
+                if properties.forces not in producers:
+                    continue
+                if not getattr(output, "only_train", False):
+                    self.output_modules[producers[properties.forces]].requires_higher_order = True
+            else:
+                continue
+            producers.update(dict.fromkeys(keys, index))
+
+        # This declaration is independent of whether derivatives are rescaled.
+        if hasattr(self.representation, "compute_edge_derivatives"):
+            self.representation.compute_edge_derivatives = bool(producers)
+        for module in self.input_modules:
+            if getattr(module, "infer_derivatives", False):
+                module.compute_forces = bool(producers) or needs_positions
+                if needs_positions:
+                    module.compute_distance_from_R = True
+
+        if self.energy_derivative_scaling_version == 0:
+            producers.clear()
+
+        for index, output in enumerate(self.output_modules):
+            for module in output.modules():
+                if isinstance(module, GlobalRescaleShift):
+                    module.energy_derivatives = sorted(producers)
+                    module._derivatives_before_scale = sorted(
+                        key for key, position in producers.items() if position < index
+                    )
+                    if direct_index is not None and index < direct_index:
+                        if any(sc.key == properties.forces for sc in module.scales):
+                            raise ValueError("An independent force scale must follow DirectForceOutput.")
+                    module.force_derivatives = sorted(force_derivatives)
+                    module._force_derivatives_before_scale = sorted(
+                        key for key, position in force_derivatives.items() if position < index
+                    )
 
     def extract_outputs(self, data: properties.Type) -> properties.Type:
         if "all" in self.model_outputs:
             return data
+        if not self.training and self._training_only_outputs:
+            # Never expose placeholder derivatives or a copy of a batch label as a prediction.
+            result = torch.jit.annotate(properties.Type, {})
+            for key in self.model_outputs:
+                if key not in self._training_only_outputs:
+                    result[key] = data[key]
+            return result
         return {key: data[key] for key in self.model_outputs}
 
     def register_callbacks(self, target_module: Union[nn.Module, List[nn.Module], None] = None) -> None:
@@ -261,15 +426,40 @@ class NeuralNetworkPotential(nn.Module):
                 register_module(module)
         else:
             register_module(target_module)
+        if target_module is not None:
+            self.bind_energy_derivatives()
 
     def clone_with_representation(self, representation: nn.Module) -> "NeuralNetworkPotential":
-        return self.__class__(
+        from curator.layer._force_output import DirectForceOutput
+
+        # Bound callbacks point to the parent. Avoid recursively copying the
+        # source representation, since the constructor re-registers callbacks.
+        output_modules = copy.deepcopy(list(self.output_modules), {id(self): self})
+        direct_head_states = {}
+        for index, module in enumerate(output_modules):
+            if isinstance(module, DirectForceOutput):
+                direct_head_states[index] = module.head.state_dict()
+                module.reset_binding()
+        cloned = self.__class__(
             representation=representation,
-            input_modules=list(self.input_modules),
-            output_modules=list(self.output_modules),
+            input_modules=copy.deepcopy(list(self.input_modules)),
+            output_modules=output_modules,
             model_outputs=list(self.model_outputs),
             heads=getattr(self, "heads", None),
         )
+        for index, state in direct_head_states.items():
+            module = cloned.output_modules[index]
+            current = module.head.state_dict()
+            compatible = {
+                key: value
+                for key, value in state.items()
+                if key in current and current[key].shape == value.shape
+            }
+            module.head.load_state_dict(compatible, strict=False)
+        cloned.set_energy_derivative_scaling(self.energy_derivative_scaling_version)
+        cloned._initialized = self._initialized
+        cloned.train(self.training)
+        return cloned
 
     def module_groups(self) -> "OrderedDict[str, List[nn.Module]]":
         groups: "OrderedDict[str, List[nn.Module]]" = OrderedDict()
@@ -331,25 +521,30 @@ class CallbackModuleList(nn.ModuleList):
             super().extend(modules)
 
     def append(self, module):
+        super().append(module)
         if self.on_register_callback is not None:
             self.on_register_callback(module)
-        super().append(module)
 
     def extend(self, modules):
         module_list = list(modules)
+        super().extend(module_list)
         if self.on_register_callback is not None:
             self.on_register_callback(module_list)
-        super().extend(module_list)
 
     def insert(self, index, module):
+        super().insert(index, module)
         if self.on_register_callback is not None:
             self.on_register_callback(module)
-        super().insert(index, module)
+
+    def __delitem__(self, idx):
+        super().__delitem__(idx)
+        if self.on_register_callback is not None:
+            self.on_register_callback([])
 
     def __setitem__(self, idx, module):
+        super().__setitem__(idx, module)
         if self.on_register_callback is not None:
             self.on_register_callback(module)
-        super().__setitem__(idx, module)
 
 
 def __getattr__(name: str):

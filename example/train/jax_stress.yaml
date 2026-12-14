@@ -1,0 +1,18 @@
+# Supply a dataset with ASE stress in eV/Angstrom^3 and a finite cell volume.
+defaults:
+  - task/outputs: energy_force_stress
+training_backend: jax
+device: cpu
+run_path: ../../runs/jax-stress
+data:
+  datapath: null
+  batch_size: 2
+  num_train: 0.9
+  num_val: 0.1
+task:
+  loss_weights:
+    energy: 1.0
+    forces: 100.0
+    stress: 1.0
+trainer:
+  max_epochs: 100

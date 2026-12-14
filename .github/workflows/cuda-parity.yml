@@ -1,0 +1,42 @@
+name: CUDA parity
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: curator-cuda
+  cancel-in-progress: false
+
+jobs:
+  parity:
+    runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 30
+    env:
+      CURATOR_TEST_CUDA: "1"
+      CUDA_VISIBLE_DEVICES: "0"
+      MAX_JOBS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check preinstalled CUDA toolchain
+        run: |
+          nvidia-smi
+          nvcc --version
+          python -c 'import torch; assert torch.version.cuda'
+      - name: Install into a temporary environment
+        run: |
+          python -m venv --system-site-packages "$RUNNER_TEMP/curator-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          source "$RUNNER_TEMP/curator-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/activate"
+          python -m pip install -e . pytest ninja
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+      - name: Run directed-edge and mixed-gradient checks serially
+        run: |
+          python -m pytest -q -x test/data/test_batched_cell_list.py::test_cuda_directed_order_geometry_and_painn
+          python -m pytest -q -x test/model/test_mtp_backend.py::test_cuda_mtp_analytic_update_on_current_stream
+          python -m pytest -q -x test/model/test_nep_backend.py::test_cuda_nep_current_stream
+          python -m pytest -q -x test/model/test_cluster_backends.py
+          python -m pytest -q -x test/model/test_dpa4c_backend.py
+          python -m pytest -q -x test/model/test_descriptor_runtime.py::test_cuda_native_replay_matches_reference
+          python -m pytest -q -x test/model/test_painn_fused.py

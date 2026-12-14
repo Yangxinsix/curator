@@ -59,25 +59,30 @@ def get_full_energy_hessian(
     positions: torch.Tensor,
     create_graph: bool = False,
     vectorize: bool = True,
+    node_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     num_atoms = positions.shape[0]
-    grad_outputs = torch.zeros(
-        num_atoms,
-        3,
-        num_atoms,
-        3,
-        device=positions.device,
-        dtype=positions.dtype,
-    )
+    # Only differentiate real force components. A dense output still needs
+    # both atom axes at bucket capacity, including on empty DDP replicas.
     idx = torch.arange(num_atoms, device=positions.device)
-    grad_outputs[idx, :, idx, :] = torch.eye(3, device=positions.device, dtype=positions.dtype).unsqueeze(0).expand(num_atoms, -1, -1)
-    return -get_jacobian(
+    if node_mask is not None:
+        idx = idx[node_mask]
+    if not idx.numel():
+        return forces[:0].sum().expand(num_atoms, 3, num_atoms, 3)
+    grad_outputs = positions.new_zeros((len(idx), 3, num_atoms, 3))
+    rows = torch.arange(len(idx), device=positions.device)
+    grad_outputs[rows, :, idx, :] = torch.eye(3, device=positions.device, dtype=positions.dtype)
+    result = -get_jacobian(
         forces,
         positions,
         grad_outputs,
         create_graph=create_graph,
         vectorize=vectorize,
     )
+    if node_mask is None:
+        return result
+    result[:, :, ~node_mask, :] = 0
+    return result.new_zeros((num_atoms, 3, num_atoms, 3)).index_copy_(0, idx, result)
 
 
 def sample_hessian_rows(
@@ -88,6 +93,7 @@ def sample_hessian_rows(
     mask: Optional[torch.Tensor] = None,
     create_graph: bool = False,
     vectorize: bool = True,
+    graph_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     """Sample Hessian rows for each structure in a batch.
 
@@ -115,6 +121,7 @@ def sample_hessian_rows(
         n_atoms,
         num_samples=num_samples,
         mask=mask,
+        graph_mask=graph_mask,
     )
     for i, samples in enumerate(samples_per_structure):
         offset_samples = samples.clone()
@@ -134,7 +141,8 @@ def sample_hessian_rows(
     for i, num_atoms_i in enumerate(n_atoms.tolist()):
         structure_mask = mask[atom_offsets[i]:atom_offsets[i + 1]]
         sampled_rows = jacobian[: samples_per_structure[i].shape[0], atom_offsets[i]:atom_offsets[i + 1], :]
-        rows_per_structure.append(sampled_rows[:, structure_mask, :])
+        # A custom atom mask can stop at the physical prefix.
+        rows_per_structure.append(sampled_rows[:, structure_mask] if len(sampled_rows) else sampled_rows[:, :0])
     return samples_per_structure, rows_per_structure
 
 
@@ -148,6 +156,7 @@ def sample_hessian_projections(
     vectorize: bool = True,
     normalize_probes: bool = False,
     probe_distribution: str = "gaussian",
+    node_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Project the energy Hessian along dense probe vectors.
 
@@ -155,12 +164,19 @@ def sample_hessian_projections(
     The returned tensors both have shape ``[num_probes, n_atoms, 3]``.
     """
     if probe_vectors is None:
-        shape = (int(num_probes), positions.shape[0], positions.shape[1])
+        # Draw exactly the same probes (and advance the RNG by the same
+        # amount) as a compact batch, even for multiple independent probes.
+        atoms = positions.shape[0] if node_mask is None else int(node_mask.sum())
+        shape = (int(num_probes), atoms, positions.shape[1])
         if str(probe_distribution).lower() in {"rademacher", "sign"}:
             probe_vectors = torch.empty(shape, device=positions.device, dtype=positions.dtype)
             probe_vectors.bernoulli_(0.5).mul_(2).sub_(1)
         else:
             probe_vectors = torch.randn(shape, device=positions.device, dtype=positions.dtype)
+        if node_mask is not None:
+            padded = positions.new_zeros((int(num_probes), *positions.shape))
+            padded[:, node_mask] = probe_vectors
+            probe_vectors = padded
     else:
         probe_vectors = probe_vectors.to(device=positions.device, dtype=positions.dtype)
         if probe_vectors.dim() != 3 or probe_vectors.shape[1:] != positions.shape:
@@ -168,6 +184,8 @@ def sample_hessian_projections(
                 "Energy Hessian probe vectors must have shape "
                 f"[num_probes, {positions.shape[0]}, {positions.shape[1]}], got {tuple(probe_vectors.shape)}."
             )
+        if node_mask is not None:
+            probe_vectors = probe_vectors.masked_fill(~node_mask[None, :, None], 0.)
 
     if normalize_probes:
         if n_atoms is None:
@@ -190,6 +208,8 @@ def sample_hessian_projections(
         create_graph=create_graph,
         vectorize=vectorize,
     )
+    if node_mask is not None:
+        projected = projected.masked_fill(~node_mask[None, :, None], 0.)
     return probe_vectors, projected
 
 
@@ -221,13 +241,19 @@ def sample_hessian_indices(
     n_atoms: torch.Tensor,
     num_samples: int,
     mask: Optional[torch.Tensor] = None,
+    graph_mask: Optional[torch.Tensor] = None,
 ) -> List[torch.Tensor]:
     total_num_atoms = int(n_atoms.sum().item())
     if mask is None:
         mask = torch.ones(total_num_atoms, dtype=torch.bool, device=n_atoms.device)
     atom_offsets = [0] + torch.cumsum(n_atoms, 0).tolist()
     samples_per_structure: List[torch.Tensor] = []
+    active = graph_mask.reshape(-1).tolist() if graph_mask is not None else None
     for i, num_atoms_i in enumerate(n_atoms.tolist()):
+        if active is not None and not active[i]:
+            # Keep a slot for every graph without sampling a dummy row.
+            samples_per_structure.append(n_atoms.new_empty((0, 2), dtype=torch.long))
+            continue
         structure_mask = mask[atom_offsets[i]:atom_offsets[i + 1]]
         valid_rows = torch.where(structure_mask)[0]
         if valid_rows.numel() == 0:
@@ -259,7 +285,7 @@ def gather_hessian_rows(
         structure_mask = mask[start:stop]
         samples = row_indices[i]
         rows = energy_hessian[start + samples[:, 0], samples[:, 1], start:stop, :]
-        rows_per_structure.append(rows[:, structure_mask, :])
+        rows_per_structure.append(rows[:, structure_mask] if len(rows) else rows[:, :0])
     return rows_per_structure
 
 
@@ -293,6 +319,7 @@ class EnergyHessianSample(torch.nn.Module):
                 data[properties.n_atoms],
                 num_samples=num_samples,
                 mask=mask,
+                graph_mask=data.get("graph_mask"),
             )
         return gather_hessian_rows(
             value,
@@ -314,6 +341,7 @@ class EnergyHessianOutput(torch.nn.Module):
         probe_distribution: str = "gaussian",
         model_outputs: Optional[List[str]] = None,
         update_callback: Optional[Callable] = None,
+        only_train: bool = False,
     ) -> None:
         super().__init__()
         self.vectorize = vectorize
@@ -323,6 +351,7 @@ class EnergyHessianOutput(torch.nn.Module):
         self.probe_key = probe_key
         self.normalize_probes = bool(normalize_probes)
         self.probe_distribution = str(probe_distribution)
+        self.only_train = bool(only_train)
         self.update_callback = update_callback
         self.model_outputs = model_outputs if model_outputs is not None else [properties.energy_hessian]
 
@@ -340,6 +369,8 @@ class EnergyHessianOutput(torch.nn.Module):
         data: properties.Type,
         training: Optional[bool] = None,
     ) -> properties.Type:
+        if getattr(self, "only_train", False) and not self.training:
+            return data
         if (
             properties.energy_hessian not in self.model_outputs
             and properties.energy_hessian_sampled not in self.model_outputs
@@ -349,7 +380,7 @@ class EnergyHessianOutput(torch.nn.Module):
         ):
             return data
         if properties.forces not in data:
-            raise KeyError("EnergyHessianOutput requires `forces` in the batch. Add GradientOutput before EnergyHessianOutput.")
+            raise KeyError("EnergyHessianOutput requires `forces` in the batch. Add a force-producing output before EnergyHessianOutput.")
         if properties.positions not in data:
             raise KeyError("EnergyHessianOutput requires `positions` in the batch.")
         forces = data[properties.forces]
@@ -365,6 +396,7 @@ class EnergyHessianOutput(torch.nn.Module):
                 positions,
                 create_graph=create_graph,
                 vectorize=self.vectorize,
+                node_mask=data.get("node_mask"),
             )
         if properties.energy_hessian_sampled in self.model_outputs or properties.energy_hessian_sample_indices in self.model_outputs:
             if self.num_samples is None:
@@ -378,6 +410,7 @@ class EnergyHessianOutput(torch.nn.Module):
                 mask=mask,
                 create_graph=create_graph,
                 vectorize=self.vectorize,
+                graph_mask=data.get("graph_mask"),
             )
             if properties.energy_hessian_sample_indices in self.model_outputs:
                 data[properties.energy_hessian_sample_indices] = row_indices
@@ -397,6 +430,7 @@ class EnergyHessianOutput(torch.nn.Module):
                 vectorize=self.vectorize,
                 normalize_probes=self.normalize_probes,
                 probe_distribution=self.probe_distribution,
+                node_mask=data.get("node_mask"),
             )
             if properties.energy_hessian_probe_vectors in self.model_outputs:
                 data[properties.energy_hessian_probe_vectors] = probe_vectors

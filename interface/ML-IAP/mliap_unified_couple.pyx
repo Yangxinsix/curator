@@ -25,14 +25,19 @@ cdef extern from "pair.h" namespace "LAMMPS_NS":
 
 cdef extern from "pair_mliap.h" namespace "LAMMPS_NS":
     cdef cppclass PairMLIAP(Pair):
+        void exchange_host_rows(double *, int, bint) except +
         void clear_uncertainties()
         void clear_uncertainty_arrays()
         void set_uncertainty(const string &, double)
         void set_uncertainty_array(const string &, const double *, int)
 
 
+cdef extern from "lmptype.h" namespace "LAMMPS_NS":
+    ctypedef int tagint
+
 cdef extern from "mliap_data.h" namespace "LAMMPS_NS":
     cdef cppclass MLIAPData:
+        int mpi_ranks() except +
         # ----- may not need -----
         int size_array_rows
         int size_array_cols
@@ -77,7 +82,7 @@ cdef extern from "mliap_data.h" namespace "LAMMPS_NS":
         int * pair_i            # index of each i atom for each ij pair
         int * ielems            # element of each atom
         int * itypes            # LAMMPS type of each atom
-        int * tags              # atom tags for owned and ghost atoms
+        tagint * tags              # atom tags for owned and ghost atoms
         int nneigh_max          # number of ij neighbors allocated
         int npairs              # number of ij neighbor pairs
         int * jatoms            # index of each neighbor
@@ -134,12 +139,71 @@ cdef class MLIAPDataPy:
     def __cinit__(self):
         self.data = NULL
 
+    @property
+    def nprocs(self):
+        return self.data.mpi_ranks()
+
+    @property
+    def zero_based_types(self):
+        return True
+
+    @property
+    def host_exchange(self):
+        return True
+
+    def forward_exchange(self, copy_from, copy_to, vec_len):
+        self._exchange(copy_from, copy_to, vec_len, False)
+
+    def reverse_exchange(self, copy_from, copy_to, vec_len):
+        self._exchange(copy_from, copy_to, vec_len, True)
+
+    cdef void _exchange(self, src, dst, int width, bint reverse) except *:
+        cdef int owned = self.data.nlocal
+        cdef int total = self.data.ntotal
+        cdef np.ndarray[np.float64_t, ndim=2, mode="c"] rows
+        if self.data.pairmliap is NULL:
+            raise ValueError("ML-IAP host exchange requires a pair style")
+        if not isinstance(src, np.ndarray) or not isinstance(dst, np.ndarray):
+            # Never stage or dereference CUDA tensors in a host callback.
+            if (getattr(getattr(src, "device", None), "type", None) != "cpu" or
+                    getattr(getattr(dst, "device", None), "type", None) != "cpu"):
+                raise TypeError("ML-IAP host exchange requires CPU tensors or NumPy arrays")
+            src = src.detach().numpy()
+            dst = dst.detach().numpy()
+        if src.dtype != dst.dtype or src.dtype not in (np.float32, np.float64):
+            raise TypeError("ML-IAP host exchange requires matching float32 or float64 arrays")
+        if width <= 0 or dst.shape != (total, width) or not dst.flags.writeable:
+            raise ValueError("Expected a writable (ntotal, vec_len) destination")
+        if src.shape != (total, width) and (reverse or src.shape != (owned, width)):
+            raise ValueError("Invalid ML-IAP host exchange source shape")
+
+        # CommBrick communicates doubles. Preserve the input and convert the
+        # result back to the original dtype, including non-contiguous gradients.
+        # Empty ranks still enter every swap with a valid pointer.
+        rows = np.zeros((max(total, 1), width), dtype=np.float64)
+        if reverse:
+            rows[:total] = src
+        else:
+            rows[:owned] = src[:owned]
+        self.data.pairmliap.exchange_host_rows(<double *>rows.data, width, reverse)
+        if reverse:
+            rows[owned:] = 0.0
+        dst[...] = rows[:total]
+
     def update_pair_energy(self, eij):
-        cdef double[:] eij_arr = eij
+        if self.npairs == 0:
+            return
+        cdef double[::1] eij_arr = eij
+        if eij_arr.shape[0] != self.npairs:
+            raise ValueError("Expected one energy per pair")
         update_pair_energy(self.data, &eij_arr[0])
 
     def update_pair_forces(self, fij):
+        if self.npairs == 0:
+            return
         cdef double[:, ::1] fij_arr = fij
+        if fij_arr.shape[0] != self.npairs or fij_arr.shape[1] != 3:
+            raise ValueError("Expected forces of shape (npairs, 3)")
         update_pair_forces(self.data, &fij_arr[0][0])
 
     def clear_uncertainties(self):
@@ -165,6 +229,8 @@ cdef class MLIAPDataPy:
         if self.data.pairmliap is NULL:
             return
         values_arr = np.ascontiguousarray(values, dtype=np.float64).reshape(-1)
+        if values_arr.size == 0:
+            return
         c_key = key.encode("utf-8")
         self.data.pairmliap.set_uncertainty_array(
             c_key,
@@ -208,6 +274,8 @@ cdef class MLIAPDataPy:
 
     @write_only_property
     def eatoms(self, value):
+        if self.nlistatoms == 0:
+            return
         if self.data.eatoms is NULL:
             raise ValueError("attempt to set NULL eatoms")
         cdef double[:] eatoms_view = <double[:self.nlistatoms]> &self.data.eatoms[0]
@@ -269,6 +337,8 @@ cdef class MLIAPDataPy:
 
     @property
     def elems(self):
+        if self.ntotal == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.elems is NULL:
             return None
         return np.asarray(<int[:self.ntotal]> &self.data.elems[0])
@@ -293,6 +363,8 @@ cdef class MLIAPDataPy:
 
     @property
     def iatoms(self):
+        if self.natomneigh == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.iatoms is NULL:
             return None
         return np.asarray(<int[:self.natomneigh]> &self.data.iatoms[0])
@@ -311,9 +383,13 @@ cdef class MLIAPDataPy:
 
     @property
     def tags(self):
+        if self.ntotal == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.tags is NULL:
             return None
-        return np.asarray(<int[:self.ntotal]> &self.data.tags[0])
+        if sizeof(tagint) == 8:
+            return np.asarray(<long long[:self.ntotal]> <void*>self.data.tags)
+        return np.asarray(<int[:self.ntotal]> <void*>self.data.tags)
 
     @property
     def npairs(self):
@@ -321,6 +397,8 @@ cdef class MLIAPDataPy:
 
     @property
     def pair_i(self):
+        if self.npairs == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.pair_i is NULL:
             return None
         return np.asarray(<int[:self.npairs]> &self.data.pair_i[0])
@@ -331,18 +409,24 @@ cdef class MLIAPDataPy:
 
     @property
     def jatoms(self):
+        if self.npairs == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.jatoms is NULL:
             return None
         return np.asarray(<int[:self.npairs]> &self.data.jatoms[0])
 
     @property
     def jelems(self):
+        if self.npairs == 0:
+            return np.empty(0, dtype=np.int32)
         if self.data.jelems is NULL:
             return None
         return np.asarray(<int[:self.npairs]> &self.data.jelems[0])
 
     @property
     def rij(self):
+        if self.npairs == 0:
+            return np.empty((0, 3), dtype=np.float64)
         if self.data.rij is NULL:
             return None
         return np.asarray(<double[:self.npairs, :3]> &self.data.rij[0][0])

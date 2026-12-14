@@ -1,445 +1,41 @@
-# CURATOR LAMMPS Interface
+# Curator potentials in LAMMPS
 
-This directory contains the CURATOR-owned files that are patched into LAMMPS:
+Use `curator-deploy --target lammps` to export a directory. Give LAMMPS
+`model.json` and give `curator-simulate` either that file or its directory.
+The same input works with ML-IAP, TorchScript and the native CUDA
+executor. Keep the manifest and its payloads together.
 
-- `pair_curator.cpp/.h`: `pair_style curator`
-- `compute_uncertainty.cpp/.h`: `compute uncertainty <key>`
-- `compute_uncertainty_atom.cpp/.h`: `compute uncertainty/atom <key>`
-- `ML-IAP/mliap_data.h/.cpp`: ML-IAP data plumbing needed by the CURATOR `mliap` bridge
-- `ML-IAP/mliap_unified_couple.pyx`: Python bridge for `pair_style mliap unified`
+## First run with a trained model
 
-The intended design is:
-
-- keep CURATOR-specific LAMMPS code here
-- prefer patching these files instead of editing official LAMMPS source files
-- keep the `mliap` uncertainty path as a CURATOR-side interface change, not a `pair_mliap_kokkos.cpp` fork
-
-## Deploy Uncertainty Maintenance Rule
-
-Deploy-time uncertainty must stay centralized on the CURATOR Python side.
-
-- use `curator.simulate.uncertainty._deploy` as the single deploy uncertainty entrypoint
-- keep method semantics inside the method modules under `curator.simulate.uncertainty`
-- do not add one-off deploy-only files such as `latent_*` or method-specific uncertainty shims
-- prefer generic output-key plumbing in LAMMPS-facing code; LAMMPS should consume keys, not methods
-
-This is a long-term maintainability rule for the curator pipeline: new uncertainty methods
-should extend the registry/builder in `curator.simulate.uncertainty` instead of scattering
-deploy logic across unrelated modules.
-
-The deploy config contract is:
-
-```yaml
-deploy:
-  uncertainty:
-    method: none | ensemble | mahalanobis
-    dataset: null
-    output_keys: null
-    maha:
-      kernel: local-full-g
-      max_structures: null
-      regularization: 1e-6
-      streaming: false
-```
-
-Additional maintenance constraints:
-
-- `method: mahalanobis` must reuse the existing `FeatureCalculator` semantics from `curator.layer._feature`
-- covariance / precision fitting belongs to deploy preparation, not to LAMMPS C++
-- do not add a deploy-only fallback such as `_latent_mahalanobis.py` just to satisfy one runtime
-- if TorchScript support for hook-based Mahalanobis needs more work, fix the shared feature path itself instead of adding a second Mahalanobis implementation
-
-## Variables Used Below
-
-Replace these placeholders with paths on your own machine:
-
-- `${CURATOR_ROOT}`: path to this CURATOR repo
-- `${SPACK_ROOT}`: path to your Spack installation
-- `${SPACK_REPO}`: path to your local Spack repo that contains `packages/lammps/package.py`
-- `${LAMMPS_SRC}`: path to an unpacked LAMMPS source tree
-- `${LAMMPS_TARBALL}`: cached or downloaded LAMMPS source tarball
-- `${PYTHON_EXE}`: Python executable that already has `torch`, `numpy`, and `cython`
-
-If you do not already have a Python environment, create one first and install:
-
-- `torch`
-- `numpy`
-- `cython`
-
-## Recommended Path: Install With Spack
-
-This is the cleanest path if you want a reproducible install.
-
-### 1. Add your local Spack repo
+Use a [Curator-enabled build](#build-lammps) and activate the environment
+that provides Curator and the LAMMPS Python package. Start in the Curator
+checkout. The [Torch quick start](../README.md#quick-start)
+writes to `runs/train`. For the [JAX example](../docs/jax.md), replace
+`runs/train/model_path` below with `runs/jax-painn`.
 
 ```bash
-source "${SPACK_ROOT}/share/spack/setup-env.sh"
-spack repo add "${SPACK_REPO}"
+curator-deploy runs/train/model_path --target lammps \
+  --element-types Li O P Fe --target-path runs/lammps-painn
+(
+  cd example/simulate/lammps
+  CUDA_VISIBLE_DEVICES="" curator-simulate cfg=simulate.yaml
+)
 ```
 
-Your local repo should contain a LAMMPS package file here:
-
-```text
-${SPACK_REPO}/packages/lammps/package.py
-```
-
-### 2. Create a dedicated Spack environment
-
-Use a dedicated environment instead of global Spack config.
-
-```bash
-PY_VER=$("${PYTHON_EXE}" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')
-ENV_DIR="${PWD}/spack-env-lammps-curator"
-mkdir -p "${ENV_DIR}"
-
-cat > "${ENV_DIR}/spack.yaml" <<EOF
-spack:
-  repos:
-  - ${SPACK_REPO}
-  packages:
-    python:
-      externals:
-      - spec: python@${PY_VER}
-        prefix: $(dirname "$(dirname "${PYTHON_EXE}")")
-      buildable: false
-    kokkos:
-      version: [4.6.02]
-  specs:
-  - lammps +kokkos +python +plumed +ml-iap ^kokkos@4.6.02 ^python@${PY_VER}
-EOF
-```
-
-### 3. Rebuild the CURATOR patch and update the sha256
-
-Use the user-facing helper in this directory:
-
-```bash
-bash "${CURATOR_ROOT}/interface/spack/rebuild_curator_pytorch_patch.sh" \
-  --lammps-tarball "${LAMMPS_TARBALL}" \
-  --spack-package-dir "${SPACK_REPO}/packages/lammps" \
-  --python-exe "${PYTHON_EXE}"
-```
-
-This script:
-
-- rebuilds `curator_pytorch.patch`
-- dry-runs the patch against the LAMMPS tarball
-- updates the `sha256` in `package.py` when it finds the expected patch entry
-
-### 4. Concretize and install
-
-```bash
-spack -e "${ENV_DIR}" concretize -f
-spack -e "${ENV_DIR}" install
-```
-
-### 5. Validate
-
-```bash
-spack -e "${ENV_DIR}" load lammps
-lmp -h | rg -i "curator|ml-iap|python|plumed|kokkos"
-```
-
-You should see the packages you enabled.
-
-## Fast Rebuild After Editing Interface Files
-
-If you edit files under `interface/` and only want a new LAMMPS binary:
-
-1. rebuild the patch
-2. keep the same dependency stack
-3. rebuild only the root `lammps` package
-
-The patch rebuild step stays the same:
-
-```bash
-bash "${CURATOR_ROOT}/interface/spack/rebuild_curator_pytorch_patch.sh" \
-  --lammps-tarball "${LAMMPS_TARBALL}" \
-  --spack-package-dir "${SPACK_REPO}/packages/lammps" \
-  --python-exe "${PYTHON_EXE}"
-```
-
-Then run your usual root-only Spack rebuild.
-
-## What Actually Gets Patched Into LAMMPS
-
-The generated patch injects these files:
-
-- `src/pair_curator.cpp`
-- `src/pair_curator.h`
-- `src/compute_uncertainty.cpp`
-- `src/compute_uncertainty.h`
-- `src/compute_uncertainty_atom.cpp`
-- `src/compute_uncertainty_atom.h`
-- `src/ML-IAP/mliap_data.cpp`
-- `src/ML-IAP/mliap_data.h`
-- `src/ML-IAP/mliap_unified_couple.pyx`
-
-The canonical CURATOR source for the ML-IAP bridge is:
-
-- `interface/ML-IAP/mliap_data.cpp`
-- `interface/ML-IAP/mliap_data.h`
-- `interface/ML-IAP/mliap_unified_couple.pyx`
-
-These files are intentionally stored under `interface/` so users can find and edit all CURATOR-owned LAMMPS-facing code in one place.
-
-## Install Without Spack
-
-If you are not using Spack, do this manually.
-
-### 1. Prerequisites
-
-You need:
-
-- a LAMMPS source tree
-- a Python with `torch`, `numpy`, `cython`
-- a C++ compiler
-- optionally MPI, Kokkos, PLUMED
-
-### 2. Use a compatible LAMMPS release
-
-This repo is currently patched against:
-
-- `22 Jul 2025 - Update 3`
-
-If you use a different LAMMPS release, expect patch conflicts.
-
-### 3. Apply the patch
-
-Preferred route:
-
-```bash
-patch -p1 -d "${LAMMPS_SRC}" < "${SPACK_REPO}/packages/lammps/curator_pytorch.patch"
-```
-
-If you are not maintaining a Spack repo, you can still generate the patch from this directory using the helper under `interface/spack/`.
-
-### 4. Manual copy route if you do not want to apply the full patch
-
-Copy these files:
-
-```bash
-cp "${CURATOR_ROOT}/interface/pair_curator.cpp" "${LAMMPS_SRC}/src/"
-cp "${CURATOR_ROOT}/interface/pair_curator.h" "${LAMMPS_SRC}/src/"
-cp "${CURATOR_ROOT}/interface/compute_uncertainty.cpp" "${LAMMPS_SRC}/src/"
-cp "${CURATOR_ROOT}/interface/compute_uncertainty.h" "${LAMMPS_SRC}/src/"
-cp "${CURATOR_ROOT}/interface/compute_uncertainty_atom.cpp" "${LAMMPS_SRC}/src/"
-cp "${CURATOR_ROOT}/interface/compute_uncertainty_atom.h" "${LAMMPS_SRC}/src/"
-mkdir -p "${LAMMPS_SRC}/src/ML-IAP"
-cp "${CURATOR_ROOT}/interface/ML-IAP/mliap_data.cpp" "${LAMMPS_SRC}/src/ML-IAP/"
-cp "${CURATOR_ROOT}/interface/ML-IAP/mliap_data.h" "${LAMMPS_SRC}/src/ML-IAP/"
-cp "${CURATOR_ROOT}/interface/ML-IAP/mliap_unified_couple.pyx" "${LAMMPS_SRC}/src/ML-IAP/"
-```
-
-If you choose this route, you must also carry over the CMake changes that:
-
-- add `PKG_CURATOR`
-- compile the CURATOR source files
-- link Torch
-
-The generated patch remains the authoritative reference.
-
-### 5. Configure and build manually
-
-Example:
-
-```bash
-cmake -S "${LAMMPS_SRC}/cmake" -B build \
-  -C "${LAMMPS_SRC}/cmake/presets/basic.cmake" \
-  -D BUILD_MPI=on \
-  -D BUILD_OMP=on \
-  -D PKG_PYTHON=on \
-  -D PKG_ML-IAP=on \
-  -D PKG_KOKKOS=on \
-  -D PKG_PLUMED=on \
-  -D PKG_CURATOR=on \
-  -D CMAKE_PREFIX_PATH="$("${PYTHON_EXE}" - <<'PY'\nimport torch\nprint(torch.utils.cmake_prefix_path)\nPY)" \
-  -D Python_EXECUTABLE="${PYTHON_EXE}"
-
-cmake --build build -j
-cmake --install build
-```
-
-Adjust the package flags to your actual needs.
-
-### 6. Make Python imports visible at runtime
-
-LAMMPS must be able to import:
-
-- its own Python package
-- CURATOR
-
-Example:
-
-```bash
-export PYTHONPATH="/path/to/lammps-install/lib/pythonX.Y/site-packages:${CURATOR_ROOT}:${PYTHONPATH}"
-```
-
-Replace `pythonX.Y` with your actual Python version.
-
-### 7. Validate
-
-```bash
-/path/to/lammps-install/bin/lmp -h | rg -i "curator|ml-iap|python|plumed|kokkos"
-```
-
-Then run a minimal input using:
-
-- `pair_style curator`
-- or `pair_style mliap unified ...`
-
-## Runtime Usage In LAMMPS
-
-The two CURATOR-backed LAMMPS paths are:
-
-- `pair_style curator`: loads a TorchScript model saved by normal CURATOR deploy
-- `pair_style mliap unified`: loads the Python-backed `LAMMPS_MLIAP` object saved by `--mliap` deploy
-
-The uncertainty rule is simple:
-
-- LAMMPS can only read uncertainty keys that are already present in the exported model
-- scalar uncertainty is read with `compute uncertainty <key>`
-- per-atom uncertainty is read with `compute uncertainty/atom <key>`
-
-### 1. Export Models
-
-`pair_style curator` uses a normal TorchScript export:
-
-```bash
-curator-deploy \
-  "${CKPT_OR_CKPTS}" \
-  --target_path compiled_model.pt
-```
-
-`pair_style mliap unified` uses the LAMMPS-specific export:
-
-```bash
-curator-deploy \
-  "${CKPT_OR_CKPTS}" \
-  --target_path mliap_model.pt \
-  --mliap \
-  --element-types Fe Li O P
-```
-
-Convenient uncertainty presets:
-
-```bash
-# ensemble deploy without a config file
-curator-deploy \
-  ckpt1.ckpt ckpt2.ckpt ckpt3.ckpt \
-  --uncertainty ensemble \
-  --target_path compiled_ensemble.pt
-
-# Mahalanobis deploy for pair_style curator
-curator-deploy \
-  model.ckpt \
-  --uncertainty mahalanobis \
-  --dataset reference.traj \
-  --target_path compiled_maha.pt
-
-# Mahalanobis deploy for mliap
-curator-deploy \
-  model.ckpt \
-  --mliap \
-  --element-types Fe Li O P \
-  --uncertainty mahalanobis \
-  --dataset reference.traj \
-  --target_path mliap_model.pt
-```
-
-Notes:
-
-- pass multiple checkpoints if you want an `EnsembleModel`
-- `--uncertainty ensemble` and `--uncertainty mahalanobis` are the only convenience presets exposed on the CLI
-- `deploy.uncertainty` in the config controls whether the exported model carries uncertainty outputs
-- CLI only exposes `method` and `dataset`; advanced settings such as `output_keys`, `maha.kernel`, `max_structures`, `regularization`, and `streaming` belong in `cfg_path`
-- `pair_style curator` Mahalanobis is TorchScript-safe only for `kernel: gnn` or `kernel: local-gnn`
-- `pair_style mliap unified` can also use hook-based Mahalanobis kernels such as `full-g` and `local-full-g`
-- `max_structures: null` means use the full reference dataset; set an integer only if you explicitly want to cap fitting cost
-- ensemble deploy normally does not need a config file; use `cfg_path` only if you want to customize exported uncertainty keys or other advanced deploy settings
-
-Advanced Mahalanobis tuning stays in `cfg_path`, for example:
-
-```yaml
-deploy:
-  uncertainty:
-    method: mahalanobis
-    dataset: reference.traj
-    output_keys:
-      - maha_dist
-      - maha_dist_per_atom
-    maha:
-      kernel: local-full-g
-      max_structures: null
-      regularization: 1e-6
-      streaming: false
-```
-
-### 2. Use `pair_style curator`
-
-`pair_style curator` requires `newton off`, and `pair_coeff` expects atomic numbers in LAMMPS type order.
-
-Minimal example:
-
-```lammps
-units metal
-atom_style atomic
-atom_modify map yes
-boundary p p p
-newton off
-read_data system.data
-
-mass 1 55.845
-mass 2 6.94
-mass 3 15.999
-mass 4 30.973761998
-
-pair_style curator
-pair_coeff * * compiled_model.pt 26 3 8 15
-
-neighbor 2.0 bin
-neigh_modify every 1 delay 0 check yes
-
-thermo_style custom step pe
-thermo 1
-run 0
-```
-
-If you want uncertainty from `pair_style curator`, the requested keys must be listed on the `pair_style` line:
-
-```lammps
-pair_style curator uncertainty force_sd force_sd_per_atom
-pair_coeff * * compiled_model.pt 26 3 8 15
-
-compute fsd all uncertainty force_sd
-compute fsd_atom all uncertainty/atom force_sd_per_atom
-
-thermo_style custom step pe c_fsd
-dump d1 all custom 1 dump.curator id type x y z fx fy fz c_fsd_atom
-run 0
-```
-
-For Mahalanobis on `pair_style curator`:
-
-```lammps
-pair_style curator uncertainty maha_dist maha_dist_per_atom
-pair_coeff * * compiled_model.pt 26 3 8 15
-
-compute umaha all uncertainty maha_dist
-compute umaha_atom all uncertainty/atom maha_dist_per_atom
-```
-
-Use `maha_dist_per_atom` only if the exported Mahalanobis kernel is local, for example `local-gnn`.
-
-### 3. Use `pair_style mliap unified`
-
-`pair_style mliap unified` loads a Python object, so LAMMPS must be able to import both the LAMMPS Python package and CURATOR:
-
-```bash
-export PYTHONPATH="/path/to/lammps-install/lib/pythonX.Y/site-packages:${CURATOR_ROOT}:${PYTHONPATH}"
-```
-
-Minimal example:
+The [example](../example/simulate/lammps/simulate.yaml) starts from frame
+448 of `example/LiFePO4.traj`. It runs three NVE steps and writes
+`runs/lammps-smoke/in.lammps`, `system.data`, `lammps.log`,
+`lammps.stdout`, `dump.lammpstrj` and `trajectory.traj`. Expect four frames
+including step zero. The default input uses a 1 fs step, keeps supplied
+velocities, and initializes no random temperature. Set
+`simulator.run_kwargs.steps=0` for a single point. For a different executable
+use `++simulator.engine.command=/absolute/path/to/lmp` with the example
+config. The double plus lets Hydra accept a key from the LAMMPS recipe
+before reading `cfg`.
+
+For a standalone calculation, run from a directory containing a LAMMPS
+`system.data` with types 1 through 4 in the order Li, O, P, Fe. Replace
+the model path with the location of your export.
 
 ```lammps
 units metal
@@ -447,129 +43,327 @@ atom_style atomic
 boundary p p p
 newton on
 read_data system.data
-
-mass 1 55.845
-mass 2 6.94
-mass 3 15.999
-mass 4 30.973761998
-
-pair_style mliap unified mliap_model.pt 0
-pair_coeff * * Fe Li O P
-
-neighbor 2.0 bin
+pair_style curator
+pair_coeff * * /path/to/runs/lammps-painn/model.json Li O P Fe
+neighbor 0.3 bin
 neigh_modify every 1 delay 0 check yes
-
-thermo_style custom step pe
-thermo 1
+compute pairpress all pressure NULL pair
+thermo_style custom step pe c_pairpress[1] c_pairpress[2] c_pairpress[3] c_pairpress[4] c_pairpress[5] c_pairpress[6] vol
+thermo_modify format float %.16g
 run 0
 ```
 
-Unlike `pair_style curator`, `mliap unified` does not take uncertainty keys on the `pair_style` line. It exposes whatever keys are already carried by the exported model.
+Check `Curator selected backend` in the LAMMPS log. For MD, set the time
+step and integrator explicitly, for example `timestep 0.001` followed by
+`fix integrate all nve` and `run 100`. After `read_restart`, specify the
+pair style and coefficients again. Keep the same package and element order.
 
-Scalar uncertainty example:
+## Choose an executor
 
-```lammps
-compute esd all uncertainty energy_sd
-compute fsd all uncertainty force_sd
-thermo_style custom step pe c_esd c_fsd
-```
-
-Per-atom uncertainty example:
-
-```lammps
-compute fsd_atom all uncertainty/atom force_sd_per_atom
-compute aesd_atom all uncertainty/atom atomic_energy_sd
-dump d1 all custom 1 dump.mliap id type x y z fx fy fz c_fsd_atom c_aesd_atom
-```
-
-Mahalanobis example:
-
-```lammps
-compute umaha all uncertainty maha_dist
-compute umaha_atom all uncertainty/atom maha_dist_per_atom
-```
-
-Use `maha_dist_per_atom` only when the exported Mahalanobis kernel is local, for example `local-full-g`, `local-ll-g`, or `local-gnn`.
-
-### 4. Supported Uncertainty Keys
-
-Current exported-model behavior is:
-
-| Deploy method | `pair_style curator` | `pair_style mliap unified` |
+| `--backend` | Payload and requirements | Supported execution |
 | --- | --- | --- |
-| `none` | energy and forces only | atomic energy and edge forces are written back as total energy and forces |
-| `ensemble` | scalar: `energy_max`, `energy_min`, `energy_var`, `energy_sd`, `force_var`, `force_sd`; per-atom: `force_sd_per_atom` | scalar: `energy_max`, `energy_min`, `energy_var`, `energy_sd`, `force_var`, `force_sd`; per-atom: `force_sd_per_atom`, `atomic_energy_sd` |
-| `mahalanobis` | scalar: `maha_dist`; per-atom: `maha_dist_per_atom` only for local TorchScript-safe kernels such as `local-gnn` | scalar: `maha_dist`; per-atom: `maha_dist_per_atom` for local kernels |
+| `auto` or `mliap` | Python model, PyTorch, ML-IAP with Python and the Curator bridge | CPU or Kokkos CUDA. The default for ensembles, uncertainty and selected domain heads. |
+| `torchscript` | Scripted potential with LibTorch | Single rank. A conservative, scriptable model with one head. Host neighbor construction. The Torch module may run on CPU or CUDA. |
+| `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Supported MTP, NEP, ACE, CACE and DPA4C Nano configurations. One GPU or experimental [single-node MPI](#native-mtp-and-nep-on-multiple-gpus). |
 
-Practical rules:
+- The default is ML-IAP. An explicit native export includes a reference
+  ML-IAP model unless you pass `--no-reference-fallback`. A launch without
+  the native executor or without Kokkos uses that packaged reference if
+  available. A missing library, a malformed package or a failed kernel is an
+  error. Look for `(packaged reference fallback)` in the log.
+- A standard single-domain JAX PaiNN run is converted once on CPU with the
+  EMA weights, merged LoRA updates and energy calibration. The deployed
+  calculation uses the selected Torch executor. An arbitrary JAX graph
+  cannot be embedded through this route.
+- A Torch multi-domain model needs `--head ID` and ML-IAP. Pass all ensemble
+  checkpoints explicitly. Use the original checkpoints to preserve training
+  metadata. When supplying an in-memory potential, make sure it was trained
+  without a neighbor cap. That information can be lost in bare weights.
+- Single-model PaiNN, MTP, NEP, ACE, CACE and DPA4C ML-IAP packages support
+  host MPI with `comm_style brick`, no uncertainty and no selected head.
+  ML-IAP on Kokkos, ensembles, uncertainty and TorchScript require one rank.
+  Check `runtime` in `model.json` for the capabilities of each package.
+  The CPU regression covers 1, 2 and 4 ranks on one node.
+- QEq, charge outputs and nonconservative forces are outside this package
+  contract. Do not exclude neighbors, limit the neighbor group or use
+  training-time `max_neighbors`. A system with explicit bonds must retain
+  all neighbors via `special_bonds lj/coul 1 1 1`.
 
-- only request keys that are actually present in the exported model
-- use `compute uncertainty <key>` for scalar outputs
-- use `compute uncertainty/atom <key>` for per-atom outputs
-- per-atom outputs can be sent to `dump custom` exactly like any other per-atom compute
+For native CUDA, export a trained FP32 model with one energy head and
+conservative derivatives. The exporter checks each representation before
+writing CDESC parameters. See the [descriptor guide](../docs/descriptor_training.md)
+for training options.
 
-### 5. Kokkos / `mliap/kk`
+- MTP, ACE and CACE require a Bessel basis with up to 32 radial weights
+  and a cosine or polynomial cutoff. ACE supports `l_max` up to 4 and
+  correlation orders 1–4.
+- CACE requires fixed Bessel frequencies, `l_max` up to 4, embedding
+  dimension 1–4 and up to 32 mixed radial channels. Use a scalar readout
+  with a uniform identity, SiLU or tanh hidden activation.
+- DPA4C supports Nano with `channels=8`, `l_max=2`, `radial_modes=0` and
+  three 96-wide SiLU hidden layers. Select ML-IAP for DPA4C Small.
 
-The same exported `mliap_model.pt` is used for `mliap/kk`.
-
-Typical launch pattern:
+Use the directory of the corresponding trained model in these examples.
 
 ```bash
-lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in in.mliap
+curator-deploy runs/mtp/model_path --target lammps --backend native_cuda \
+  --element-types Li O P Fe --target-path runs/lammps-mtp
+curator-deploy runs/nep/model_path --target lammps --backend native_cuda \
+  --element-types Li O P Fe --target-path runs/lammps-nep
+curator-deploy runs/dpa4c-nano/model_path --target lammps --backend native_cuda \
+  --element-types Li O P Fe --target-path runs/lammps-dpa4c
+curator-deploy runs/train/model_path --target lammps --backend torchscript \
+  --element-types Li O P Fe --target-path runs/lammps-script
 ```
 
-If `mliap/kk` is used, keep the same uncertainty commands:
+For a CUDA build on a single GPU, run one job at a time. The Kokkos
+settings below allow Newton pair communication. Curator requests a full
+directed neighbor list for its own calculation.
 
-- `compute uncertainty <key>`
-- `compute uncertainty/atom <key>`
+```bash
+lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in in.lammps
+```
 
-## Notes On mliap Uncertainty
+`CURATOR_CUDA_MEMORY_FRACTION` limits the Torch caching allocator on
+CUDA. Allow additional space for Kokkos, the driver, other allocations and
+the desktop. On a shared desktop check total free memory and monitor total
+usage throughout the run. To force CPU TorchScript use `CURATOR_FORCE_CPU=1`.
+ML-IAP follows the location of the LAMMPS buffers. It rejects CPU execution
+with CUDA buffers. With the current Kokkos bridge it passes contiguous FP32
+edge forces directly to the CUDA scatter and accumulates forces and virials
+in double precision. Existing builds continue to accept the FP64 buffer.
+Rerun the installer and rebuild LAMMPS to enable direct FP32 writeback.
 
-The `mliap` uncertainty path in this repo is intentionally kept minimal.
+PaiNN has two independent opt-ins for supported single-model configurations.
+`CURATOR_PAINN_SINGLE_RANK=1` maps periodic images to local owners when a
+valid map is available. `CURATOR_PAINN_FUSED=1` requests fused message
+passing where supported. Verify the reference trajectory before enabling
+either on a new model. See the [operator map](../docs/code-layout.md) and
+[benchmark commands](../scripts/benchmarks/README.md).
 
-It depends on:
+## Native MTP and NEP on multiple GPUs
 
-- `interface/compute_uncertainty.cpp/.h`
-- `interface/ML-IAP/mliap_data.h/.cpp`
-- `interface/ML-IAP/mliap_unified_couple.pyx`
-- `curator/simulate/lammps_mliap_interface.py`
+This experimental path uses one MPI rank per physical GPU on **one node**.
+It needs MPI 3 or newer, the native CUDA build and a new export with
+`runtime.mpi` and `runtime.mpi_single_node` both set to `true`. Older
+single-rank packages continue to run on one GPU. Re-export from the
+checkpoint to enable MPI. All ranks must read byte-identical `model.json`
+files and select the same backend. Use a shared package directory or copy
+the entire export unchanged to each location. The following example requires the native
+executor and avoids loading a reference model.
 
-## Notes On `data.tags`
+```bash
+curator-deploy runs/mtp/model_path --target lammps --backend native_cuda \
+  --element-types Li O P Fe --no-reference-fallback --target-path runs/mtp-mpi
+```
 
-The current `mliap` fallback path in `curator/simulate/lammps_mliap_interface.py` uses `data.tags` to map ghost neighbors back to locally owned atoms.
+Set `pair_coeff * * /absolute/path/to/runs/mtp-mpi/model.json Li O P Fe`
+in the input above. Within a two-GPU allocation where both ranks can see
+both devices, run
 
-That requires all three ML-IAP files to be patched together:
+```bash
+mpirun -n 2 lmp -k on g 2 -sf kk \
+  -pk kokkos neigh half newton on gpu/aware off -in in.lammps
+```
 
-- `interface/ML-IAP/mliap_data.h`
-- `interface/ML-IAP/mliap_data.cpp`
-- `interface/ML-IAP/mliap_unified_couple.pyx`
+If the launcher exposes a different GPU to each rank, use `-k on g 1`.
+Check the per-rank PCI device IDs in the log. Two ranks sharing a physical
+GPU, including MIG slices of one GPU, are rejected. Keep Kokkos classic
+host staging (`gpu/aware off`, `comm no`). Leave other communication
+options at their defaults. `comm host` uses a different path. Each rank
+computes local centers with ghost neighbors. LAMMPS returns ghost forces
+to the owners through Newton reverse communication.
 
-What each file does:
+With `curator-simulate`, specify the rank count in the launch command,
+for example `mpirun -n 2 lmp -sf kk`. The engine fills in missing GPU
+counts and package options. Supply `-k on g 1` explicitly when devices
+are masked per rank. The optional ML-IAP reference retains its own CPU
+MPI restrictions. See the [cluster check and scaling procedure](../scripts/benchmarks/README.md#single-node-multi-gpu-checks).
 
-- `mliap_data.h`: declares the `tags` field in `MLIAPData`
-- `mliap_data.cpp`: fills that field from `atom->tag`
-- `mliap_unified_couple.pyx`: exposes the field to Python as `data.tags`
+For `hybrid/overlay`, assign Curator to **all** type pairs, even if a
+second potential acts on a subset. Skipping a pair would change the
+descriptor. Curator rejects missing assignments and neighbor exclusions.
 
-If only the `.pyx` file is updated but `mliap_data.h/.cpp` are not, the install is incomplete and another machine will fail when the Python interface tries to access `data.tags`.
+## Physical outputs and package checks
 
-Current design rule:
+The export checks a small graph against the calibrated eager model and
+records the ordered species, cutoffs, dtype, calibration version, available
+outputs, runtime requirements and payload SHA-256 values. A changed file
+or a mismatched element order fails at load time. Checksums detect an
+inconsistent package. Only load trusted manifests and models, especially
+pickled ML-IAP payloads.
 
-- prefer changing CURATOR-owned interface files first
-- avoid changing official `pair_mliap_kokkos.cpp` unless there is no cleaner option
+- Energies are in eV and forces in eV/Å. Curator's global virial uses
+  `xx yy zz yz xz xy`. LAMMPS pressure uses `xx yy zz xy xz yz`.
+  Compare the pair contribution using `compute pressure NULL pair`.
+  Multiply pressure in bar by the cell volume in Å³ and divide by
+  1,602,176.5 to compare with the pair virial in eV in LAMMPS order.
+- Use `compute e all pe/atom pair` for atomic energies. ML-IAP and native
+  packages declaring `atomic_virial` support `compute s all stress/atom NULL pair`.
+  Each directed edge contributes half to each endpoint. Sum the six columns
+  with a minus sign to compare with pressure times volume. This partition
+  differs from a centroid construction. `centroid/stress/atom` is unsupported.
+- An old TorchScript artifact without a global virial must be exported
+  again for pressure or stress calculations. Curator reports the missing
+  output. A successful `run 0` does not establish the scientific suitability
+  of a fitted potential for production MD.
 
-## Interface/Spack Helpers
+### Native CUDA pressure
 
-User-facing Spack patch helpers now live here:
+The standard LAMMPS pressure compute works with all three executors.
+For a three-dimensional atomic system using only the native CUDA Curator
+pair, `curator/pressure/kk` can defer the virial transfer until the first
+pressure request. The following example uses the same temperature compute
+for the pressure and barostat.
 
-- `interface/spack/rebuild_curator_pytorch_patch.sh`
-- `interface/spack/README.md`
+```lammps
+compute t all temp
+compute p all curator/pressure/kk t
+fix integrate all npt temp 300 300 0.1 iso 0.0 0.0 1.0
+fix_modify integrate temp t press p
+thermo 10
+thermo_style custom step c_t c_p c_p[1] c_p[2] c_p[3] vol
+run 100
+unfix integrate
+thermo_style custom step temp press
+uncompute p
+uncompute t
+```
 
-These are the files a user should look at first if they want to maintain the CURATOR patch in their own Spack repo.
+Use `compute q all curator/pressure/kk NULL pair` to exclude the kinetic
+contribution. Scalar and tensor requests reuse the same global virial
+until the next force evaluation. The MPI path reduces six doubles on the
+host. A simultaneous standard pressure or global energy request retains
+the usual host tally. Some LAMMPS versions schedule every energy and pressure
+compute at each thermo output, even with a custom header. Use a thermo
+interval greater than one to allow deferred transfers between outputs.
+Set `CURATOR_PRESSURE_TIMING=1` to log refreshes, deferred copies and
+reduction time.
 
-## Legacy Helper
+Use standard pressure for hybrid pair styles, additional virials from
+fixes, bonded interactions, long-range solvers or tail corrections.
+A package running its ML-IAP fallback cannot use `curator/pressure/kk`.
 
-There is also an older helper:
+To check all five native descriptors and the pressure handoff, run the
+opt-in tests serially on a free GPU with a native CUDA build.
 
-- `interface/patch_lammps.sh`
+```bash
+CURATOR_TEST_LAMMPS_CUDA=1 CURATOR_LAMMPS_EXECUTABLE=/path/to/lmp \
+  CURATOR_CUDA_MEMORY_FRACTION=0.55 \
+  python -m pytest -q test/mliap/test_lammps_descriptor_cuda.py
+```
 
-Treat it as legacy. It is still useful for quick experiments, but the patch-generation path above is the intended workflow.
+For a build with ML-IAP Python support, also set
+`CURATOR_TEST_LAMMPS_MLIAP_CUDA=1` to include FP32 and FP64 force writeback
+tests. Set `CURATOR_LAMMPS_PYTHONPATH` if the embedded interpreter needs a
+different Python module search path.
+
+### Uncertainty
+
+```bash
+curator-deploy first.ckpt second.ckpt --target lammps --uncertainty ensemble \
+  --element-types Li O P Fe --target-path runs/lammps-ensemble
+curator-deploy model.ckpt --target lammps --uncertainty mahalanobis \
+  --dataset reference.traj --element-types Li O P Fe --target-path runs/lammps-maha
+```
+
+Read `capabilities.scalar_uncertainty` and `capabilities.per_atom_uncertainty`
+before requesting keys. For a packaged ensemble the following example
+requests one scalar and one array.
+
+```lammps
+compute fsd all uncertainty force_sd
+compute fsda all uncertainty/atom force_sd_per_atom
+thermo_style custom step pe c_fsd
+dump uq all custom 10 uq.dump id type x y z c_fsda
+```
+
+| Method | Scalars | Per-atom arrays |
+| --- | --- | --- |
+| Ensemble | `energy_min`, `energy_max`, `energy_sd`, `energy_var`, `force_sd`, `force_var` | `atomic_energy_sd`, `force_sd_per_atom` |
+| Mahalanobis | `maha_dist` | `maha_dist_per_atom` for local kernels |
+
+Configure detailed fitting through `--cfg_path` and `deploy.uncertainty`.
+Keep method setup in [the uncertainty registry](../curator/simulate/uncertainty/_deploy.py).
+Mahalanobis fitting uses the shared feature calculator. The LAMMPS bridge
+only receives the declared keys. For a periodic ensemble, the force
+uncertainty must include both endpoints of each edge. The bridge requires
+a valid owner mapping when ghost endpoints occur.
+
+## Build LAMMPS
+
+The [cluster build guide](../docs/lammps/hhu-build.md) provides reusable
+CPU, SM80 and SM86 CMake configurations, optional Kokkos launch hints,
+container and native launchers, and Environment Modules for these builds.
+
+The tested source is LAMMPS `stable_22Jul2025_update3`. Use a clean, writable
+copy and a new build directory. The installer updates the LAMMPS source tree
+in place from [the source inventory](sources.json). Use the same Python
+installation for Cython, NumPy, PyTorch and the embedded ML-IAP interpreter.
+Install its development headers, LibTorch, a C++17 compiler, CMake and
+OpenSSL development files. The example assumes a configured MPI toolchain.
+
+```bash
+export LAMMPS_SRC=/path/to/lammps-stable_22Jul2025_update3
+python interface/install_lammps.py "$LAMMPS_SRC"
+cmake -S "$LAMMPS_SRC/cmake" -B build/lmp-cpu \
+  -D CMAKE_BUILD_TYPE=Release -D BUILD_SHARED_LIBS=ON -D BUILD_MPI=ON \
+  -D PKG_CURATOR=ON -D PKG_ML-SNAP=ON -D PKG_ML-IAP=ON \
+  -D PKG_PYTHON=ON -D MLIAP_ENABLE_PYTHON=ON \
+  -D Python_EXECUTABLE="$(command -v python)" \
+  -D Torch_DIR="$(python -c 'import torch; print(torch.utils.cmake_prefix_path + "/Torch")')"
+cmake --build build/lmp-cpu --target lmp --parallel 2
+export PATH="$PWD/build/lmp-cpu:$PATH"
+export PYTHONPATH="$LAMMPS_SRC/python:$PWD:$PYTHONPATH"
+lmp -h
+```
+
+For TorchScript alone use `PKG_CURATOR=ON`, `Torch_DIR` and the common
+build flags. ML-IAP, Python, ML-SNAP, MPI and Kokkos may all be disabled.
+For a CUDA build use a CUDA-enabled PyTorch, matching CUDA toolkit and a
+Kokkos architecture for your GPU. The example below targets Blackwell SM120.
+Use the same Python and Torch options as above in a fresh build directory.
+
+```bash
+cmake -S "$LAMMPS_SRC/cmake" -B build/lmp-gpu \
+  -D CMAKE_BUILD_TYPE=Release -D BUILD_SHARED_LIBS=ON -D BUILD_MPI=ON \
+  -D PKG_CURATOR=ON -D PKG_ML-SNAP=ON -D PKG_ML-IAP=ON \
+  -D PKG_PYTHON=ON -D MLIAP_ENABLE_PYTHON=ON \
+  -D Python_EXECUTABLE="$(command -v python)" \
+  -D Torch_DIR="$(python -c 'import torch; print(torch.utils.cmake_prefix_path + "/Torch")')" \
+  -D CMAKE_CXX_COMPILER="$LAMMPS_SRC/lib/kokkos/bin/nvcc_wrapper" \
+  -D PKG_KOKKOS=ON -D Kokkos_ENABLE_CUDA=ON -D Kokkos_ARCH_BLACKWELL120=ON \
+  -D CMAKE_CUDA_ARCHITECTURES=120 -D CURATOR_NATIVE_CUDA=ON
+cmake --build build/lmp-gpu --target lmp --parallel 2
+```
+
+When updating an existing build, repeat the installer and rebuild all
+affected sources, including the ML-IAP Cython bindings. For Spack see the
+[installation notes](SPACK_INSTALL_LAMMPS_CURATOR.md) and the
+[command list](SPACK_INSTALL_LAMMPS_CURATOR_COMMANDS.md).
+
+Run the optional executable tests with a CPU ML-IAP build.
+
+```bash
+export CURATOR_LAMMPS_EXECUTABLE="$PWD/build/lmp-cpu/lmp"
+export CURATOR_LAMMPS_PYTHONPATH="$PWD:$LAMMPS_SRC/python:$PYTHONPATH"
+export CURATOR_LAMMPS_MPIEXEC="mpirun"
+python -m pytest -q test/mliap test/simulation/test_lammps_engine.py
+```
+
+## Legacy files
+
+Existing naked payloads use their original LAMMPS commands. Choose the
+matching row and put `newton` before `read_data`. Keep the element mapping
+consistent with the data file.
+
+| Export | Newton | Pair style | Coefficients |
+| --- | --- | --- | --- |
+| `curator-deploy model.ckpt --target-path raw.pt` | `off` | `pair_style curator` | `pair_coeff * * raw.pt 3 8 15 26` |
+| `curator-deploy model.ckpt --mliap --element-types Li O P Fe --target-path raw.pt` | `on` | `pair_style mliap unified raw.pt 0` | `pair_coeff * * Li O P Fe` |
+
+Use `pair_style curator uncertainty KEY ...` only with raw TorchScript
+artifacts that include the requested outputs. For a versioned package
+the manifest supplies the keys. Raw ML-IAP models use `mliap unified`
+directly. They bypass the package checks and require the patched bridge
+for uncertainty, tags and distributed feature communication.

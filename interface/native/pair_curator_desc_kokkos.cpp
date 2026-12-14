@@ -1,0 +1,665 @@
+/* ----------------------------------------------------------------------
+   CURATOR descriptor-model fast path for LAMMPS/Kokkos.
+
+   The LAMMPS-facing code owns only topology/geometry/scatter.  Descriptor
+   mathematics is compiled from CURATOR's existing native CUDA source.
+------------------------------------------------------------------------- */
+
+#include "pair_curator_desc_kokkos.h"
+
+#include "atom_kokkos.h"
+#include "atom_masks.h"
+#include "comm.h"
+#include "compute_curator_pressure_kokkos.h"
+#include "error.h"
+#include "force.h"
+#include "kokkos.h"
+#include "memory.h"
+#include "memory_kokkos.h"
+#include "modify.h"
+#include "neigh_request.h"
+#include "neighbor.h"
+#include "update.h"
+#include "utils.h"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+#include "descriptor_model.h"
+
+#include <torch/types.h>
+#include "curator_cuda.h"
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <type_traits>
+#include <unordered_map>
+
+using namespace LAMMPS_NS;
+namespace {
+
+// CommKokkos copies these flags after pair initialization. The classic
+// reverse path explicitly syncs forces to the host before the MPI send.
+bool host_staging(const KokkosLMP &kk)
+{
+  return !kk.gpu_aware_flag && kk.exchange_comm_classic && kk.forward_comm_classic &&
+      kk.reverse_comm_classic;
+}
+
+constexpr const char *host_staging_error =
+    "Native Curator MPI requires Kokkos host staging (-pk kokkos neigh half newton on gpu/aware off comm no)";
+
+template <class View>
+torch::Tensor tensor_from_view(const View &view, at::IntArrayRef shape,
+                               const torch::TensorOptions &options)
+{
+#if __has_include(<ATen/ops/from_blob.h>)
+  // Kokkos owns these views on the device checked in compute(). Supply it
+  // explicitly so LibTorch need not query each borrowed pointer's attributes.
+  return at::for_blob(view.data(), shape).options(options).target_device(options.device()).make_tensor();
+#else
+  return torch::from_blob(view.data(), shape, options);
+#endif
+}
+
+size_t tensor_bytes(const torch::Tensor &tensor)
+{
+  return tensor.defined() ? tensor.numel() * tensor.element_size() : 0;
+}
+
+struct CalibratedEnergy {
+  const float *values;
+  const int64_t *types;
+  const float *shifts;
+  float scale;
+
+  KOKKOS_INLINE_FUNCTION float operator()(int i) const
+  {
+    return scale * values[i] + shifts[types[i]];
+  }
+};
+
+}  // namespace
+
+template <class DeviceType>
+PairCuratorDescKokkos<DeviceType>::PairCuratorDescKokkos(LAMMPS *lmp) : Pair(lmp)
+{
+  if (!lmp->kokkos)
+    throw std::runtime_error("Native Curator requires Kokkos enabled with -k on");
+  const DeviceType exec;
+  gpu_ = exec.cuda_device();
+  if (comm->nprocs > 1) validate_mpi_devices();
+  const c10::cuda::CUDAGuard device_guard(gpu_);
+  restartinfo = 0;
+  respa_enable = 0;
+  manybody_flag = 1;
+  one_coeff = 1;
+  no_virial_fdotr_compute = 1;
+  kokkosable = 1;
+  reverse_comm_device = 1;
+  execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
+  datamask_read = X_MASK | F_MASK | TYPE_MASK;
+  datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
+  centroidstressflag = CENTROID_NOTAVAIL;
+  const auto enabled = [lmp](const char *name) {
+    const auto *value = std::getenv(name);
+    return value && *value && utils::logical(FLERR, value, true, lmp);
+  };
+  if (const char *mode = std::getenv("CURATOR_DESC_NEIGHBORS"); mode && *mode) {
+    if (std::strcmp(mode, "full") == 0) neighbor_mode_ = NeighborMode::Full;
+    else if (std::strcmp(mode, "auto") == 0) neighbor_mode_ = NeighborMode::Auto;
+    else if (std::strcmp(mode, "exact") != 0)
+      throw std::runtime_error("CURATOR_DESC_NEIGHBORS must be exact, full or auto");
+  }
+  report_memory_ = enabled("CURATOR_DESC_REPORT_MEMORY");
+  report_neighbor_stats_ = enabled("CURATOR_DESC_REPORT_NEIGHBOR_STATS") && comm->me == 0;
+  if (report_neighbor_stats_)
+    d_exact_sizes_ = Kokkos::View<int32_t *, DeviceType>("curator_desc:exact_sizes", 3);
+  profile_stages_ = enabled("CURATOR_DESC_PROFILE_STAGES");
+  benchmark_device_virial_ = enabled("CURATOR_DESC_BENCHMARK_DEVICE_VIRIAL");
+  single_enable = 0;
+  pressure_.timing = enabled("CURATOR_PRESSURE_TIMING");
+  if (profile_stages_) {
+    for (auto &event : profile_events_) {
+      cudaEvent_t created = nullptr;
+      const cudaError_t status = cudaEventCreateWithFlags(&created, cudaEventDefault);
+      if (status != cudaSuccess) {
+        // The destructor will not run if this constructor fails.
+        for (auto previous : profile_events_)
+          if (previous) cudaEventDestroy(previous);
+        throw std::runtime_error(fmt::format("Could not create curator/kk profiling event: {}",
+                                             cudaGetErrorString(status)));
+      }
+      event = created;
+    }
+  }
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::validate_mpi_devices() const
+{
+#if defined(MPI_VERSION) && MPI_VERSION >= 3
+  MPI_Comm node = MPI_COMM_NULL;
+  if (MPI_Comm_split_type(world, MPI_COMM_TYPE_SHARED, comm->me, MPI_INFO_NULL, &node) != MPI_SUCCESS ||
+      node == MPI_COMM_NULL)
+    throw std::runtime_error("Could not determine the native Curator MPI shared-memory domain");
+  int ranks = 0;
+  const int status = MPI_Comm_size(node, &ranks);
+  if (MPI_Comm_free(&node) != MPI_SUCCESS || status != MPI_SUCCESS)
+    throw std::runtime_error("Could not check the native Curator MPI node size");
+  if (ranks != comm->nprocs)
+    throw std::runtime_error("Native Curator MPI requires all ranks on a single node");
+
+  // CUDA_VISIBLE_DEVICES can map a different physical GPU to ordinal 0 on
+  // each rank. Reject sharing a physical GPU, including separate MIG slices.
+  struct Binding {
+    int ordinal;
+    char pci[32];
+    int staging;
+  };
+  // Report local configuration failures after the collective on every rank.
+  Binding local{gpu_, {}, host_staging(*lmp->kokkos)};
+  if (cudaDeviceGetPCIBusId(local.pci, sizeof(local.pci), gpu_) != cudaSuccess)
+    local.pci[0] = '\0';
+  std::vector<Binding> bindings(ranks);
+  if (MPI_Allgather(&local, sizeof(local), MPI_BYTE, bindings.data(), sizeof(local), MPI_BYTE, world)
+      != MPI_SUCCESS)
+    throw std::runtime_error("Could not gather native Curator MPI device mappings");
+
+  for (int i = 0; i < ranks; ++i) {
+    if (!bindings[i].staging)
+      throw std::runtime_error(fmt::format("{} on rank {}", host_staging_error, i));
+    if (!bindings[i].pci[0])
+      throw std::runtime_error(fmt::format(
+          "Could not read PCI bus ID for Kokkos device {} on rank {}", bindings[i].ordinal, i));
+    for (int j = 0; j < i; ++j)
+      if (std::strcmp(bindings[i].pci, bindings[j].pci) == 0)
+        throw std::runtime_error(fmt::format(
+            "Native Curator MPI requires one GPU per rank. Ranks {} and {} share PCI device {}",
+            j, i, bindings[i].pci));
+  }
+  if (comm->me == 0)
+    for (int i = 0; i < ranks; ++i)
+      utils::logmesg(lmp, "Curator native_cuda MPI rank {}/{} Kokkos device {} PCI {} (gpu/aware off)\n",
+                     i, ranks, bindings[i].ordinal, bindings[i].pci);
+#else
+  throw std::runtime_error("Native Curator multi-rank execution requires MPI 3 or newer");
+#endif
+}
+
+template <class DeviceType>
+PairCuratorDescKokkos<DeviceType>::~PairCuratorDescKokkos()
+{
+  if (pressure_.timing && comm->me == 0)
+    std::fprintf(stderr, "curator/pressure/kk timing: refreshes=%lld deferred_copies=%lld "
+                         "allreduce=%.3fms copy=%.3fms\n",
+                 pressure_.refreshes, pressure_.copies, pressure_.reduce_ms, pressure_.copy_ms);
+  if (report_neighbor_stats_ && comm->me == 0) {
+    const char *mode = neighbor_mode_ == NeighborMode::Exact ? "exact" :
+        neighbor_mode_ == NeighborMode::Full ? "full" : "auto";
+    const char *path = !global_rebuilds_ ? "unused" :
+        geometry_path_ == GeometryPath::ZeroSkin ? "zero_skin" :
+        geometry_path_ == GeometryPath::Full ? "full" : "exact";
+    // Uncompacted paths measure submitted candidates, not active edges.
+    // Only exact steps contribute to the exact min/max across multiple runs.
+    const bool exact = exact_compactions_ && geometry_path_ == GeometryPath::Exact;
+    const auto sizes = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_exact_sizes_);
+    std::printf(
+        "CURATOR_DESC_NEIGHBOR_STATS {\"mode\":\"%s\",\"path\":\"%s\","
+        "\"full_edges\":%d,\"processed_edges\":%d,\"exact_edges\":%s,"
+        "\"min_exact_edges\":%s,\"max_exact_edges\":%s,"
+        "\"global_rebuilds\":%llu,\"exact_compactions\":%llu,"
+        "\"skin_zero_fast_path_steps\":%llu,\"full_skin_steps\":%llu}\n",
+        mode, path, num_full_edges_, exact ? sizes(0) : num_full_edges_,
+        exact ? std::to_string(sizes(0)).c_str() : "null",
+        exact_compactions_ ? std::to_string(sizes(1)).c_str() : "null",
+        exact_compactions_ ? std::to_string(sizes(2)).c_str() : "null",
+        static_cast<unsigned long long>(global_rebuilds_),
+        static_cast<unsigned long long>(exact_compactions_),
+        static_cast<unsigned long long>(skin_zero_fast_path_steps_),
+        static_cast<unsigned long long>(full_skin_steps_));
+    std::fflush(stdout);
+  }
+  if (profile_stages_ && comm->me == 0) {
+    const double rebuild_average = profile_rebuild_steps_
+        ? profile_topology_ms_ / profile_rebuild_steps_
+        : 0.0;
+    const double fast_average = profile_fast_steps_
+        ? profile_fast_geometry_ms_ / profile_fast_steps_
+        : 0.0;
+    const double full_average = profile_full_steps_
+        ? profile_full_geometry_ms_ / profile_full_steps_
+        : 0.0;
+    const double compact_average = profile_compact_steps_
+        ? profile_compact_geometry_ms_ / profile_compact_steps_
+        : 0.0;
+    const double model_average = profile_steps_ ? profile_model_ms_ / profile_steps_ : 0.0;
+    const double output_average = profile_steps_ ? profile_output_ms_ / profile_steps_ : 0.0;
+    std::printf(
+        "CURATOR_DESC_STAGE_PROFILE {\"steps\":%llu,\"rebuild_steps\":%llu,"
+        "\"skin_zero_fast_path_steps\":%llu,\"exact_compact_steps\":%llu,"
+        "\"full_skin_steps\":%llu,\"topology_ingest_ms_per_rebuild\":%.9f,"
+        "\"full_skin_geometry_ms_per_step\":%.9f,"
+        "\"skin_zero_geometry_ms_per_step\":%.9f,"
+        "\"exact_compact_geometry_ms_per_step\":%.9f,"
+        "\"model_ms_per_step\":%.9f,\"output_ms_per_step\":%.9f}\n",
+        static_cast<unsigned long long>(profile_steps_),
+        static_cast<unsigned long long>(profile_rebuild_steps_),
+        static_cast<unsigned long long>(profile_fast_steps_),
+        static_cast<unsigned long long>(profile_compact_steps_),
+        static_cast<unsigned long long>(profile_full_steps_), rebuild_average,
+        full_average, fast_average, compact_average, model_average, output_average);
+    std::fflush(stdout);
+  }
+  for (auto &event : profile_events_) {
+    if (event) cudaEventDestroy(event);
+    event = nullptr;
+  }
+  if (allocated) {
+    memory->destroy(setflag);
+    memory->destroy(cutsq);
+    memory->destroy(type_to_model_);
+  }
+  memoryKK->destroy_kokkos(k_eatom_, eatom);
+  memoryKK->destroy_kokkos(k_vatom_, vatom);
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::settings(int narg, char **)
+{
+  if (narg != 0) throw std::runtime_error("Illegal pair_style curator/kk command");
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::allocate()
+{
+  allocated = 1;
+  const int n = atom->ntypes;
+  memory->create(setflag, n + 1, n + 1, "pair:setflag");
+  memory->create(cutsq, n + 1, n + 1, "pair:cutsq");
+  memory->create(type_to_model_, n + 1, "curator_desc:type_to_model");
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::load_model(const std::string &path)
+{
+  const torch::Device device(torch::kCUDA, gpu_);
+  curator::set_cuda_allocator_limit(gpu_);
+
+  try {
+    using curator::cdesc::read_cdesc;
+    using curator::cdesc::required_field;
+    using curator::cdesc::scalar_field;
+    const auto file = read_cdesc(path);
+    const auto &fields = file.fields;
+    model_kind_ = file.model_kind;
+    species_ = file.species;
+    parameter_sha256_hex_ = file.parameter_sha256;
+    cutoff_ = scalar_field<float>(fields, 1, 1);
+    angular_cutoff_ = model_kind_ == ModelKind::NEP ? scalar_field<float>(fields, 2, 1) : cutoff_;
+    energy_scale_ = scalar_field<float>(fields, 8, 1);
+    const auto &shifts = required_field(fields, 9);
+    species_shift_.resize(species_.size());
+    std::memcpy(species_shift_.data(), shifts.data.data(), shifts.data.size());
+
+    params_ = std::make_unique<curator::cdesc::DescriptorModel>(file, device);
+    model_bytes_ = species_shift_.size() * sizeof(float) + params_->bytes();
+    model_loaded_ = true;
+  } catch (const std::exception &e) {
+    throw std::runtime_error(fmt::format("Could not load native Curator model: {}", e.what()));
+  }
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::validate_payload(
+    const std::vector<std::string> &elements, const std::string &digest) const
+{
+  if (elements != species_ || digest != parameter_sha256_hex_)
+    throw std::runtime_error("Native Curator parameters or species order disagree with the manifest");
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::coeff(int narg, char **arg)
+{
+  if (!allocated) allocate();
+  if (narg != atom->ntypes + 3 || std::strcmp(arg[0], "*") != 0 ||
+      std::strcmp(arg[1], "*") != 0)
+    throw std::runtime_error("Incorrect args for pair coefficients");
+
+  const DeviceType exec;
+  if (exec.cuda_device() != gpu_)
+    throw std::runtime_error("Kokkos CUDA device changed before loading native Curator");
+  // CUDAStreamGuard selects both the stream and its device for the weights
+  // and subsequent Kokkos type/shift allocations.
+  const c10::cuda::CUDAStreamGuard guard(at::cuda::getStreamFromExternal(exec.cuda_stream(), gpu_));
+  load_model(arg[2]);
+  topology_list_ = nullptr;
+
+  std::unordered_map<std::string, int> species_index;
+  for (int i = 0; i < static_cast<int>(species_.size()); ++i)
+    species_index[species_[i]] = i;
+  type_to_model_[0] = -1;
+  for (int type = 1; type <= atom->ntypes; ++type) {
+    const auto found = species_index.find(arg[type + 2]);
+    if (found == species_index.end())
+      throw std::runtime_error(fmt::format("Element {} is not present in curator/kk model", arg[type + 2]));
+    type_to_model_[type] = found->second;
+  }
+
+  for (int i = 1; i <= atom->ntypes; ++i)
+    for (int j = i; j <= atom->ntypes; ++j) {
+      setflag[i][j] = 1;
+      cutsq[i][j] = std::max(cutoff_, angular_cutoff_) *
+          std::max(cutoff_, angular_cutoff_);
+    }
+
+  d_type_to_model_ =
+      Kokkos::View<int64_t *, DeviceType>("curator_desc:type_map", atom->ntypes + 1);
+  auto h_map = Kokkos::create_mirror_view(d_type_to_model_);
+  for (int type = 0; type <= atom->ntypes; ++type) h_map(type) = type_to_model_[type];
+  Kokkos::deep_copy(d_type_to_model_, h_map);
+  d_species_shift_ =
+      Kokkos::View<float *, DeviceType>("curator_desc:species_shift", species_shift_.size());
+  auto h_shift = Kokkos::create_mirror_view(d_species_shift_);
+  for (int type = 0; type < static_cast<int>(species_shift_.size()); ++type)
+    h_shift(type) = species_shift_[type];
+  Kokkos::deep_copy(d_species_shift_, h_shift);
+}
+
+template <class DeviceType>
+double PairCuratorDescKokkos<DeviceType>::init_one(int, int)
+{
+  return std::max(cutoff_, angular_cutoff_);
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::init_style()
+{
+  if (!model_loaded_) error->one(FLERR, "Pair style curator/kk model is not loaded");
+  if (comm->nprocs > 1 && !host_staging(*lmp->kokkos))
+    error->one(FLERR, host_staging_error);
+  if (!std::is_same_v<DeviceType, LMPDeviceType>)
+    error->one(FLERR, "Pair style curator/kk has no host implementation");
+  if (!force->newton_pair)
+    error->one(FLERR, "Pair style curator/kk requires newton pair on");
+  if (lmp->kokkos->neighflag == FULL)
+    error->one(FLERR,
+               "Pair style curator/kk requires Kokkos half neighbor storage "
+               "from which it requests a full list");
+
+  // Rebuild the list of consumers on each run so uncompute restores the
+  // ordinary pressure path. Never retain pointers to user-owned computes.
+  pressure_.enabled = false;
+  for (auto *item : modify->get_compute_list())
+    if (dynamic_cast<ComputeCuratorPressureKokkos *>(item)) pressure_.enabled = true;
+  if ((pressure_.enabled || benchmark_device_virial_) && !d_virial_.data())
+    d_virial_ = Kokkos::View<EV_FLOAT, DeviceType>("curator_desc:device_virial");
+
+  topology_list_ = nullptr;
+  auto request = neighbor->add_request(this, NeighConst::REQ_FULL);
+  request->set_kokkos_device(true);
+  request->set_kokkos_host(false);
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::compute(int eflag, int vflag)
+{
+  const DeviceType exec;
+  if (exec.cuda_device() != gpu_)
+    error->one(FLERR, "Curator Kokkos views and model parameters must use the same CUDA device");
+  const c10::cuda::CUDAStreamGuard guard(at::cuda::getStreamFromExternal(exec.cuda_stream(), gpu_));
+  ev_init(eflag, vflag, 0);
+  if (!force->newton_pair)
+    error->one(FLERR, "Pair style curator/kk requires newton pair on");
+
+  auto *atom_kk = static_cast<AtomKokkos *>(atom);
+  atom_kk->sync(execution_space, X_MASK | F_MASK | TYPE_MASK);
+  const int nlocal = atom->nlocal;
+  const int nall = atom->nlocal + atom->nghost;
+  const bool profile = profile_stages_;
+  if (profile) cudaEventRecord(profile_events_[0], exec.cuda_stream());
+  // Neighbor::ncalls is monotonic within one run, but Neighbor::init resets it
+  // before a new setup.  A same-timestep `run 0` can therefore rebuild the
+  // LAMMPS list with the same (ncalls,lastcall) pair and new ghost indices.
+  // Invalidate on setup, migration and sorting even when the shape is unchanged.
+  const bool topology_rebuilt = update->setupflag || topology_ncalls_ != neighbor->ncalls ||
+      topology_lastcall_ != neighbor->lastcall || topology_nextsort_ != atom->nextsort ||
+      topology_list_ != list || cached_nlocal_ != nlocal || cached_nall_ != nall ||
+      geometry_path_ != choose_geometry_path();
+  if (topology_rebuilt)
+    rebuild_topology();
+  if (profile) cudaEventRecord(profile_events_[1], exec.cuda_stream());
+  update_geometry_and_types();
+  if (profile) cudaEventRecord(profile_events_[2], exec.cuda_stream());
+
+  const auto options = torch::TensorOptions().device(torch::Device(torch::kCUDA, gpu_));
+  const auto float_options = options.dtype(torch::kFloat32);
+
+  const bool compact = geometry_path_ == GeometryPath::Exact;
+  const int32_t *edge_end = compact ? d_row_offsets_.data() + nlocal : nullptr;
+  std::vector<torch::Tensor> output;
+  size_t temporary_bytes = 0;
+  if (nlocal == 0) {
+    // Empty MPI subdomains contribute no descriptor work, but must continue
+    // through the zero-length virial/reduction path below so every rank obeys
+    // the same pressure and force communication contract.
+    output = {torch::empty({0}, float_options),
+              torch::empty({0, 3}, float_options)};
+  } else {
+    const auto long_options = options.dtype(torch::kInt64);
+    const auto edge_diff = tensor_from_view(d_edge_diff_, {edge_slots_, 3}, float_options);
+    const auto atom_types = tensor_from_view(d_atom_types_, {nall}, long_options);
+    if (model_kind_ == ModelKind::NEP) {
+      const auto int_options = options.dtype(torch::kInt32);
+      const auto row_offsets = tensor_from_view(d_row_offsets_, {nlocal + int(compact)}, int_options);
+      const auto row_centers = tensor_from_view(d_row_centers_, {nlocal}, int_options);
+      const auto centers = tensor_from_view(d_centers_, {edge_slots_}, int_options);
+      const auto neighbors = tensor_from_view(d_neighbors_, {edge_slots_}, int_options);
+      output = params_->evaluate(row_offsets, centers, neighbors, edge_diff, atom_types,
+                                 nlocal, temporary_bytes, row_centers);
+    } else {
+      const auto row_ptr64 = tensor_from_view(d_row_ptr64_, {nlocal + 1}, long_options);
+      const auto centers64 = tensor_from_view(d_centers64_, {edge_slots_}, long_options);
+      const auto neighbors64 = tensor_from_view(d_neighbors64_, {edge_slots_}, long_options);
+      output = params_->evaluate(row_ptr64, centers64, neighbors64, edge_diff, atom_types,
+                                 nlocal, temporary_bytes);
+    }
+  }
+  if (profile) cudaEventRecord(profile_events_[3], exec.cuda_stream());
+
+  const torch::Tensor &atomic_energy = output[0];
+  const torch::Tensor &edge_gradient = output[1];
+  auto f = atom_kk->k_f.template view<DeviceType>();
+  using UnmanagedGradient =
+      Kokkos::View<float **, Kokkos::LayoutRight, DeviceType,
+                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+  UnmanagedGradient gradient(edge_gradient.data_ptr<float>(), edge_slots_, 3);
+  auto edge_diff_view = d_edge_diff_;
+  auto centers_view = d_centers_;
+  auto neighbors_view = d_neighbors_;
+
+  if (vflag_atom) {
+    if (k_vatom_.extent(0) < static_cast<size_t>(maxvatom)) {
+      memoryKK->destroy_kokkos(k_vatom_, vatom);
+      memoryKK->create_kokkos(k_vatom_, vatom, maxvatom, 6, "pair:vatom");
+    }
+    Kokkos::deep_copy(exec, k_vatom_.template view<DeviceType>(), 0.0);
+  }
+  auto d_vatom = k_vatom_.template view<DeviceType>();
+  const bool tally_atom_virial = vflag_atom;
+  const float force_scale = energy_scale_;
+
+  Kokkos::parallel_for(
+      "curator_desc:scatter_force_virial",
+      Kokkos::RangePolicy<DeviceType>(exec, 0, edge_slots_),
+      KOKKOS_LAMBDA(const int edge) {
+        if (edge_end && edge >= *edge_end) return;
+        const int i = centers_view(edge);
+        const int j = neighbors_view(edge);
+        const double gx = gradient(edge, 0) * force_scale;
+        const double gy = gradient(edge, 1) * force_scale;
+        const double gz = gradient(edge, 2) * force_scale;
+        Kokkos::atomic_add(&f(i, 0), gx);
+        Kokkos::atomic_add(&f(i, 1), gy);
+        Kokkos::atomic_add(&f(i, 2), gz);
+        Kokkos::atomic_add(&f(j, 0), -gx);
+        Kokkos::atomic_add(&f(j, 1), -gy);
+        Kokkos::atomic_add(&f(j, 2), -gz);
+
+        if (tally_atom_virial) {
+          const double dx = edge_diff_view(edge, 0);
+          const double dy = edge_diff_view(edge, 1);
+          const double dz = edge_diff_view(edge, 2);
+          const double values[6] = {
+              -dx * gx, -dy * gy, -dz * gz, -dx * gy, -dx * gz, -dy * gz};
+          for (int k = 0; k < 6; ++k) {
+            Kokkos::atomic_add(&d_vatom(i, k), 0.5 * values[k]);
+            Kokkos::atomic_add(&d_vatom(j, k), 0.5 * values[k]);
+          }
+        }
+      });
+
+  const CalibratedEnergy energy{
+      (eflag_global || eflag_atom) ? atomic_energy.data_ptr<float>() : nullptr,
+      d_atom_types_.data(), d_species_shift_.data(), energy_scale_};
+  // Share one host result for energy and virial without narrowing the double
+  // energy accumulator in single-precision LAMMPS builds.
+  const bool fuse_energy = eflag_global && vflag_global && std::is_same_v<E_FLOAT, double>;
+  const int energy_count = fuse_energy ? nlocal : 0;
+  const int edge_count = edge_slots_;
+  const auto reduce_ev = KOKKOS_LAMBDA(const int edge, EV_FLOAT &sum) {
+    // Index owned atoms and edges independently, including isolated atoms.
+    if (edge < energy_count) sum.evdwl += energy(edge);
+    if (edge >= edge_count || (edge_end && edge >= *edge_end)) return;
+    const double gx = gradient(edge, 0) * force_scale;
+    const double gy = gradient(edge, 1) * force_scale;
+    const double gz = gradient(edge, 2) * force_scale;
+    const double dx = edge_diff_view(edge, 0);
+    const double dy = edge_diff_view(edge, 1);
+    const double dz = edge_diff_view(edge, 2);
+    sum.v[0] -= dx * gx;
+    sum.v[1] -= dy * gy;
+    sum.v[2] -= dz * gz;
+    sum.v[3] -= dx * gy;
+    sum.v[4] -= dx * gz;
+    sum.v[5] -= dy * gz;
+  };
+  pressure_.step = vflag_global ? update->ntimestep : -1;
+  pressure_.cached = false;
+  pressure_.pending = vflag_global && device_pressure_only();
+  if (vflag_global && !pressure_.pending) {
+    EV_FLOAT ev;
+    Kokkos::parallel_reduce(
+        fuse_energy ? "curator_desc:global_energy_virial" : "curator_desc:global_virial",
+        Kokkos::RangePolicy<DeviceType>(exec, 0, std::max(edge_count, energy_count)),
+        reduce_ev, ev);
+    if (fuse_energy) eng_vdwl += ev.evdwl;
+    for (int k = 0; k < 6; ++k) virial[k] += ev.v[k];
+  } else if (pressure_.pending || benchmark_device_virial_) {
+    Kokkos::parallel_reduce(
+        pressure_.pending ? "curator_desc:device_virial" : "curator_desc:benchmark_device_virial",
+        Kokkos::RangePolicy<DeviceType>(exec, 0, edge_slots_), reduce_ev, d_virial_);
+  }
+
+  if (eflag_global && !fuse_energy) {
+    double local_energy = 0.0;
+    Kokkos::parallel_reduce(
+        "curator_desc:global_energy", Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
+        KOKKOS_LAMBDA(const int i, double &sum) { sum += energy(i); }, local_energy);
+    eng_vdwl += local_energy;
+  }
+  if (eflag_atom) {
+    if (k_eatom_.extent(0) < static_cast<size_t>(maxeatom)) {
+      memoryKK->destroy_kokkos(k_eatom_, eatom);
+      memoryKK->create_kokkos(k_eatom_, eatom, maxeatom, "pair:eatom");
+    }
+    auto d_eatom = k_eatom_.template view<DeviceType>();
+    Kokkos::deep_copy(exec, d_eatom, 0.0);
+    Kokkos::parallel_for(
+        "curator_desc:atomic_energy", Kokkos::RangePolicy<DeviceType>(exec, 0, nlocal),
+        KOKKOS_LAMBDA(const int i) { d_eatom(i) = energy(i); });
+    k_eatom_.template modify<DeviceType>();
+    k_eatom_.template sync<LMPHostType>();
+  }
+  if (vflag_atom) {
+    k_vatom_.template modify<DeviceType>();
+    k_vatom_.template sync<LMPHostType>();
+  }
+
+  if (profile) {
+    cudaEventRecord(profile_events_[4], exec.cuda_stream());
+    const cudaError_t sync_status = cudaEventSynchronize(profile_events_[4]);
+    if (sync_status != cudaSuccess)
+      error->one(FLERR, fmt::format("Could not synchronize curator/kk profiling "
+                                   "event: {}", cudaGetErrorString(sync_status)));
+    float topology_ms = 0.0f;
+    float geometry_ms = 0.0f;
+    float model_ms = 0.0f;
+    float output_ms = 0.0f;
+    cudaEventElapsedTime(&topology_ms, profile_events_[0], profile_events_[1]);
+    cudaEventElapsedTime(&geometry_ms, profile_events_[1], profile_events_[2]);
+    cudaEventElapsedTime(&model_ms, profile_events_[2], profile_events_[3]);
+    cudaEventElapsedTime(&output_ms, profile_events_[3], profile_events_[4]);
+    ++profile_steps_;
+    if (topology_rebuilt) {
+      ++profile_rebuild_steps_;
+      profile_topology_ms_ += topology_ms;
+    }
+    if (geometry_path_ == GeometryPath::ZeroSkin) {
+      ++profile_fast_steps_;
+      profile_fast_geometry_ms_ += geometry_ms;
+    } else if (geometry_path_ == GeometryPath::Full) {
+      ++profile_full_steps_;
+      profile_full_geometry_ms_ += geometry_ms;
+    } else {
+      ++profile_compact_steps_;
+      profile_compact_geometry_ms_ += geometry_ms;
+    }
+    profile_model_ms_ += model_ms;
+    profile_output_ms_ += output_ms;
+  }
+
+  workspace_bytes_ = temporary_bytes;
+  for (const auto &tensor : output) workspace_bytes_ += tensor_bytes(tensor);
+  // Include temporary adjoints in the workspace estimate, independently
+  // of the live outputs. The CUDA allocator can reserve additional memory.
+  if (model_kind_ == ModelKind::NEP && output.size() >= 6) {
+    workspace_bytes_ += tensor_bytes(output[4]) + tensor_bytes(output[5]);
+  }
+  atom_kk->modified(execution_space, F_MASK);
+  report_memory_once();
+}
+
+template <class DeviceType>
+void PairCuratorDescKokkos<DeviceType>::report_memory_once()
+{
+  persistent_bytes_ = neighbor_bytes_ + d_type_to_model_.size() * sizeof(int64_t) +
+      k_eatom_.d_view.size() * sizeof(double) + k_vatom_.d_view.size() * sizeof(double);
+  if (d_virial_.data()) persistent_bytes_ += sizeof(EV_FLOAT);
+  if (!report_memory_ || memory_reported_) return;
+  memory_reported_ = true;
+  const size_t total = model_bytes_ + workspace_bytes_ + persistent_bytes_;
+  std::printf(
+      "CURATOR_DESC_MEMORY {\"rank\":%d,\"model_bytes\":%zu,"
+      "\"persistent_bytes\":%zu,\"workspace_bytes\":%zu,"
+      "\"neighbor_bytes\":%zu,\"total_bytes\":%zu,"
+      "\"parameter_sha256\":\"%s\"}\n",
+      comm->me, model_bytes_, persistent_bytes_, workspace_bytes_, neighbor_bytes_, total,
+      parameter_sha256_hex_.c_str());
+  std::fflush(stdout);
+}
+
+template <class DeviceType>
+double PairCuratorDescKokkos<DeviceType>::memory_usage()
+{
+  const size_t persistent = neighbor_bytes_ + d_type_to_model_.size() * sizeof(int64_t) +
+      k_eatom_.d_view.size() * sizeof(double) + k_vatom_.d_view.size() * sizeof(double);
+  return static_cast<double>(model_bytes_ + workspace_bytes_ + persistent +
+                             (d_virial_.data() ? sizeof(EV_FLOAT) : 0));
+}
+
+template class PairCuratorDescKokkos<LMPDeviceType>;

@@ -1,5 +1,6 @@
 "keys to access properties of structures"
 
+from collections.abc import Mapping
 from typing import Final, Dict, Set, List, Optional, Union, Literal
 import torch
 from dataclasses import dataclass
@@ -27,10 +28,15 @@ edge_diff: Final[str] = "_edge_difference"           # R_j - R_i
 edge_dist: Final[str] = "_edge_distance"           # distance between R_i and R_j
 n_pairs: Final[str] = "_n_pairs"               # number of pairs
 cell_displacements: Final[str] = "_cell_displacements"     # cell displacements used to reconstruct neighbor list for gradients calculation
+cell_shift: Final[str] = "_cell_shift"  # integer shifts in the original lattice
+edge_ptr: Final[str] = "_edge_ptr"  # CSR row pointers for a complete batch
+precomputed_edge_energy_gradient: Final[str] = "_precomputed_edge_energy_gradient"
+precomputed_forces: Final[str] = "_precomputed_forces"
 
 # chemical properties
 energy: Final[str] = "energy"
 forces: Final[str] = "forces"
+energy_gradient_forces: Final[str] = "energy_gradient_forces"
 energy_hessian: Final[str] = "energy_hessian"
 energy_hessian_sampled: Final[str] = "energy_hessian_sampled"
 energy_hessian_sample_indices: Final[str] = "energy_hessian_sample_indices"
@@ -49,7 +55,14 @@ atomic_energy_sd: Final[str] = "atomic_energy_sd"
 fermi_level: Final[str] = "fermi_level"
 ewald_energy: Final[str] = "ewald_energy"
 ewald_forces: Final[str] = "ewald_forces"
-residual_forces: Final[str] = "residual_forces"     # residual forces from chi and hardness, this is meaningless
+onsite_energy: Final[str] = "onsite_energy"
+qeq_energy: Final[str] = "qeq_energy"
+ewald_virial: Final[str] = "ewald_virial"
+ewald_stress: Final[str] = "ewald_stress"
+chemical_potential: Final[str] = "chemical_potential"
+chemical_potential_residual: Final[str] = "chemical_potential_residual"
+chemical_potential_residual_normalized: Final[str] = "chemical_potential_residual_normalized"
+residual_forces: Final[str] = "residual_forces"
 
 # uncertainties
 e_var: Final[str] = "energy_var"      # energy variance
@@ -80,6 +93,9 @@ edge_dist_embedding: Final[str] = "_edge_dist_embedding"        # this will not 
 node_embedding: Final[str] = "_node_embedding"                  # this is typically generated from node embedding block in the model, and will not change once generated
 node_attr: Final[str] = "_node_attribute"                       # this will not change during forward once generated
 node_feat: Final[str] = "_node_feature"
+node_final_feature: Final[str] = "_node_final_feature"
+node_feature_distill: Final[str] = "node_feature_distill"
+teacher_node_features: Final[str] = "teacher_node_features"
 node_vect: Final[str] = "_node_vector"
 sc: Final[str] = "_skip_connection"
 
@@ -98,6 +114,10 @@ _DEFAULT_INDEX_FIELDS: Set[str] = {
 _DEFAULT_NODE_FIELDS: Set[str] = {
     positions,
     node_feat,
+    node_final_feature,
+    node_feature_distill,
+    teacher_node_features,
+    node_vect,
     node_attr,
     symbols,
     atomic_numbers,
@@ -105,6 +125,11 @@ _DEFAULT_NODE_FIELDS: Set[str] = {
     atomic_energy,
     atomic_energy_sd,
     forces,
+    energy_gradient_forces,
+    atomic_charge,
+    chemical_potential,
+    chemical_potential_residual,
+    chemical_potential_residual_normalized,
     force_sd_per_atom,
     maha_dist_per_atom,
     image_idx,
@@ -116,6 +141,7 @@ _DEFAULT_EDGE_FIELDS: Set[str] = {
     edge_diff_embedding,
     edge_dist_embedding,
     cell_displacements,
+    cell_shift,
 }
 
 _DEFAULT_GRAPH_FIELDS: Set[str] = {
@@ -127,6 +153,11 @@ _DEFAULT_GRAPH_FIELDS: Set[str] = {
     cell,
     n_atoms,
     n_pairs,
+    onsite_energy,
+    qeq_energy,
+    ewald_energy,
+    ewald_virial,
+    ewald_stress,
     e_var,
     e_sd,
     e_max,
@@ -263,7 +294,7 @@ def resolve_heads(heads: List[Union[str, HeadConfig, Dict]]) -> List[HeadConfig]
             if h not in HEAD_PRESETS:
                 raise KeyError(f"Unknown head preset '{h}'. Available: {list(HEAD_PRESETS.keys())}")
             resolved.append(HeadConfig(**HEAD_PRESETS[h].__dict__.copy()))
-        elif isinstance(h, dict):
+        elif isinstance(h, Mapping):
             key = h.get("key")
             if key in HEAD_PRESETS:
                 base = HEAD_PRESETS[key].__dict__.copy()
@@ -274,6 +305,21 @@ def resolve_heads(heads: List[Union[str, HeadConfig, Dict]]) -> List[HeadConfig]
         else:
             raise TypeError(f"Unsupported head spec type: {type(h)}")
     return resolved
+
+
+def resolve_rescale_heads(heads, rescale_shift_heads) -> List[HeadConfig]:
+    """Select calibration heads once for both initialization and logging."""
+    if isinstance(heads, str):
+        heads = [heads]
+    configured = {head.key: head for head in resolve_heads(heads or [])}
+    selected = {}
+    for spec in [energy, *(rescale_shift_heads or [])]:
+        if isinstance(spec, str) and spec in configured:
+            head = configured[spec]
+        else:
+            head = resolve_heads([spec])[0]
+        selected[head.key] = head
+    return list(selected.values())
 
 
 class HeadConfigFactory:

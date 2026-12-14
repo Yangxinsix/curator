@@ -20,14 +20,21 @@ _TARGET_KEY_ALIASES: Dict[str, str] = {
     "dipole": properties.dipole,
     "total_magmom": properties.total_magmom,
     "atomic_energy": properties.atomic_energy,
+    "teacher_node_features": properties.teacher_node_features,
 }
 
 _ATOMWISE_TARGETS = {
     properties.forces,
+    properties.energy_gradient_forces,
     properties.atomic_charge,
     properties.atomic_energy,
+    properties.teacher_node_features,
+    properties.node_feature_distill,
     properties.ewald_forces,
     properties.residual_forces,
+    properties.chemical_potential,
+    properties.chemical_potential_residual,
+    properties.chemical_potential_residual_normalized,
 }
 
 

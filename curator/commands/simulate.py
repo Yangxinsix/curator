@@ -1,28 +1,33 @@
+from __future__ import annotations
+
 import os
 import socket
+from pathlib import Path
+from typing import Union
 
-import hydra
 from omegaconf import DictConfig, OmegaConf
 
-from .common import CONFIGS_PATH, configure_cli_logger, ensure_resolvers, log, log_logo, prepare_cli_environment, prepare_run_path
+from .common import (
+    configure_cli_logger,
+    ensure_resolvers,
+    log,
+    log_logo,
+    prepare_cli_environment,
+    prepare_run_path,
+)
 
 
-@hydra.main(config_path=CONFIGS_PATH, config_name="simulate", version_base=None)
-def simulate(config: DictConfig):
+def run_simulation_config(config: DictConfig, *, stream: bool = True) -> dict:
     prepare_cli_environment()
     ensure_resolvers()
     from hydra.utils import instantiate
     from pytorch_lightning import seed_everything
 
-    from ..config_utils import normalize_config_sequences, prune_config_targets, read_user_config
+    from ..config_utils import command_config
     from ..simulate.sim_logging import log_simulation_summary
     from ..utils import CustomFormatter
 
-    if config.cfg is not None:
-        config = read_user_config(config.cfg, config_path="configs", config_name="simulate")
-    else:
-        normalize_config_sequences(config)
-        prune_config_targets(config, logger=log)
+    config = command_config(config, "simulate")
     prepare_run_path(config.run_path)
 
     OmegaConf.save(config, f"{config.run_path}/config.yaml", resolve=False)
@@ -30,7 +35,7 @@ def simulate(config: DictConfig):
         log,
         os.path.join(config.run_path, "simulation.log"),
         CustomFormatter(),
-        stream=True,
+        stream=stream,
     )
     log_logo(log)
     log.debug("Running on host: " + str(socket.gethostname()))
@@ -43,3 +48,26 @@ def simulate(config: DictConfig):
 
     simulator = instantiate(config.simulator)
     simulator.run()
+    ctx = getattr(simulator, "ctx", None)
+    state = getattr(ctx, "state", {})
+    dynamics = getattr(getattr(simulator, "engine", None), "dyn", None)
+    requested = OmegaConf.select(config, "simulator.run_kwargs.steps")
+    steps = getattr(dynamics, "nsteps", None)
+    stopped = bool(state.get("early_stop_reason")) or isinstance(state.get("exception"), StopIteration)
+    if steps is not None and requested is not None:
+        stopped = stopped or steps < requested
+    return {
+        "steps": steps if steps is not None else getattr(ctx, "step", None),
+        "early_stopped": stopped,
+    }
+
+
+def run_simulation_config_file(config_path: Union[str, os.PathLike], *, stream: bool = True) -> dict:
+    return run_simulation_config(OmegaConf.load(Path(config_path).expanduser()), stream=stream)
+
+
+def run_simulate_config(config: DictConfig):
+    return run_simulation_config(config, stream=True)
+
+
+from .hydra_entrypoints import simulate

@@ -6,9 +6,10 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-test/*
-!test/test_native_neighborlist.py
-!test/test_direct_birch_selection.py
+test/**
+!test/**/
+!test/*.py
+!test/**/*.py
 scripts/
 
 # model files

@@ -1,3 +1,5 @@
+"""Upgrade the stored modules and state dictionaries of legacy Curator checkpoints."""
+
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -9,8 +11,10 @@ import torch
 from curator.data import properties
 from curator.data.properties import HEAD_PRESETS, HeadConfig
 from curator.layer import AtomwiseNN, GlobalRescaleShift
+from curator.layer._rescale import PerSpeciesScale
 
-from .conversion import convert_single_to_multi_domain
+from .compat import _register_legacy_outputspec
+from .multi_domain import convert_single_to_multi_domain
 
 
 def _upgrade_legacy_atomwise_module(module: AtomwiseNN) -> None:
@@ -62,6 +66,27 @@ def _upgrade_legacy_rescale_transforms(module: GlobalRescaleShift) -> None:
 
 
 def _upgrade_legacy_rescale_module(module: GlobalRescaleShift) -> None:
+    # The head-based format predates per-species multiplicative scales. Its
+    # existing transform buffers can contain fitted/trained values that differ
+    # from the head's initial configuration, and must not be reconstructed via
+    # the older output_keys/scale_by migration below.
+    if (all(hasattr(module, name) for name in ("heads", "scales", "shifts", "atomic_shifts"))
+            and not hasattr(module, "atomic_scales")):
+        reference = next((value for value in module.buffers() if value.is_floating_point()), None)
+        if reference is None:
+            reference = next(module.parameters(), None)
+        additions = torch.nn.ModuleList([
+            PerSpeciesScale(
+                head.key,
+                values=(getattr(head, "per_species_scale", None)
+                        if isinstance(getattr(head, "per_species_scale", None), dict) else None),
+                data_key=GlobalRescaleShift._preferred_data_key(head),
+            )
+            for head in module.heads
+        ])
+        if reference is not None:
+            additions.to(device=reference.device, dtype=reference.dtype)
+        module.atomic_scales = additions
     if all(hasattr(module, name) for name in ("heads", "scales", "shifts", "atomic_scales", "atomic_shifts")):
         _upgrade_legacy_rescale_transforms(module)
         module._configure_reduced_outputs()
@@ -176,6 +201,14 @@ def _upgrade_legacy_checkpoint_model(model: torch.nn.Module) -> torch.nn.Module:
                 module.cutoff_fn = None
             if not hasattr(module, "radial_basis"):
                 module.radial_basis = None
+        if module.__class__.__name__ == "PainnUpdate":
+            # Legacy PaiNN checkpoints used affine maps on Cartesian vector
+            # channels.  Their learned fixed-vector biases break rotations and
+            # must not feed an architecture-independent direct-force head.
+            for name in ("update_U", "update_V"):
+                linear = getattr(module, name, None)
+                if linear is not None and getattr(linear, "bias", None) is not None:
+                    linear.register_parameter("bias", None)
         if isinstance(module, AtomwiseNN):
             _upgrade_legacy_atomwise_module(module)
         if isinstance(module, GlobalRescaleShift):
@@ -183,41 +216,11 @@ def _upgrade_legacy_checkpoint_model(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-def _register_legacy_outputspec() -> None:
-    try:
-        import curator.layer._atomwise_nn as atomwise
-    except Exception:
-        return
-    if hasattr(atomwise, "OutputSpec"):
-        return
-
-    class OutputSpec:
-        def __init__(
-            self,
-            key: str,
-            dim: int = 1,
-            is_atomwise: bool = False,
-            reduction: Optional[str] = "sum",
-            atomwise_key: Optional[str] = None,
-            write_atomwise: bool = False,
-        ) -> None:
-            self.key = key
-            self.dim = dim
-            self.is_atomwise = is_atomwise
-            self.reduction = reduction
-            self.atomwise_key = atomwise_key
-            self.write_atomwise = write_atomwise
-
-    atomwise.OutputSpec = OutputSpec
-
-
 def upgrade_checkpoint(
     ckpt_path: Union[str, Path],
     output_path: Optional[Union[str, Path]] = None,
     device: Optional[Union[str, torch.device]] = None,
 ) -> Path:
-    import curator.model.compat
-
     ckpt_path = Path(ckpt_path)
     if device is None:
         device = torch.device("cpu")

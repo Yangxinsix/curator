@@ -40,14 +40,14 @@ Every stage can run independently, while [MyQueue](https://myqueue.readthedocs.i
 
 | | Where CURATOR is strongest |
 |---|---|
-| **Models** | **PaiNN · NequIP · MACE · Allegro · eSEN · MatGL.** Train CURATOR's native architectures, attach CURATOR heads to external backbones, or bring pretrained models into the same workflow through dedicated adapters. |
-| **Training** | **Train, adapt, or compress.** PyTorch Lightning powers distributed training and composite energy/force/virial/Hessian objectives; full, head-only, and LoRA **fine-tuning** sit alongside hessian-based **knowledge distillation**. |
+| **Models** | **PaiNN · NequIP · MACE · Allegro · eSEN · ACE · CACE · DPA4C · MTP · NEP.** Train native architectures and [local descriptor models](docs/descriptor_training.md) or adapt external backbones such as MatGL. |
+| **Training** | Train with PyTorch Lightning or the [native JAX engine](docs/jax.md). Both share validation and checkpoint management. Torch supports LoRA, [direct forces](docs/direct-force.md) and [node-feature and Hessian distillation](docs/torch-distillation.md). |
 | **Exploration** | Run ASE or **TorchSim** directly, or use **`pair_style curator`** and **`pair_style mliap unified`** in LAMMPS. |
 | **Uncertainty** | **Uncertainty-aware simulation** Ensemble disagreement and Mahalanobis distance can be evaluated at run time, globally or per atom. |
-| **Selection** | **Model-aware data curation.** Build feature space from gradient-based or learned latent features, then collect structures with active learning algorithms like **LCMD** or **DIRECT/BIRCH**,  Max-distance, max-determinant, and CUR.
+| **Selection** | Select structures using gradient or latent features with LCMD, DIRECT/BIRCH, MaxDist, MaxDet or CUR. [KME v2](curator/select/README.md) adds pool-calibrated Q5 maps and anchored selection. |
 | **Labeling** | VASP and GPAW adapters for DFT labeling. |
 | **Evaluation** | Built-in energy/force metrics and diagnostic plots support. |
-| **Deployment** | Produce TorchScript for `pair_style curator` or ML-IAP models for `mliap`; augment a trained model with **uncertainty** (ensemble or Mahalanobis); **cuEquivariance** or **OpenEquivariance** backends. |
+| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript or native CUDA kernels for ACE, CACE, DPA4C Nano, MTP and NEP. ML-IAP supports ensembles and Mahalanobis distance. |
 
 All stages use the same YAML configuration system without requiring the full workflow to run as one monolith.
 
@@ -85,6 +85,33 @@ The current development branch requires Python 3.10 or newer.
 > [!NOTE]
 > GPU packages are platform-specific. Confirm that the PyTorch, CUDA, and cuEquivariance builds are compatible before installing acceleration extras.
 
+For the source checkout, see [training, data and deployment checks](docs/integration.md)
+for shared frame IDs, checkpoint compatibility and reproducible comparisons.
+Use `.[selection]` for DIRECT, `.[kme]` for the KME v2 selectors and `.[mcp]` for the [MCP servers](docs/direct-tools.md).
+
+### Optional JAX training
+
+Install the JAX extra and run [the CPU example](example/train/jax.yaml) from a source checkout.
+
+```bash
+python -m pip install -e '.[jax]'
+(cd example/train && JAX_PLATFORMS=cpu curator-train cfg=jax.yaml)
+```
+
+The eight-step example writes NPZ checkpoints to `runs/jax-painn/checkpoints/`.
+Select PaiNN, MACE, NequIP, MTP, NEP, Allegro or eSEN with
+`model/representation`. Use `model=qeq` for Gaussian charge equilibration.
+The [JAX guide](docs/jax.md) covers model differences, physical targets,
+fine-tuning, local devices, resume and evaluation. Start with the YAML for
+[custom data](example/train/jax_custom.yaml), [MACE](example/train/jax_mace.yaml),
+[stress](example/train/jax_stress.yaml), [multiple domains](example/train/jax_multi_domain.yaml)
+or [distillation](example/train/jax_distill.yaml).
+The JAX preset uses the same Lightning CSV logger and configured validation
+metrics as Torch. Use `monitor: val_forces_rmse_global` to compare force
+errors across domains. Read `manifest.json` for the ranking metric, units
+and checkpoint paths. See [logging and callback support](docs/jax.md#lightning-loggers-callbacks-and-metrics).
+The quick start below uses the default Torch backend.
+
 ## Quick start
 
 ### 1. Train a LiFePO₄ model on CPU
@@ -121,6 +148,8 @@ runs/evaluate/LiFePO4/
 
 Add `--save-data` to also write `results.npz`, or `--no-plot` for metrics-only evaluation.
 
+**Using an older checkpoint?** Energy-derived forces now share the energy scale in training and inference. Recheck force and stress errors on held-out data and re-export existing TorchScript and ML-IAP models from their original checkpoints. See [energy scaling and checkpoint migration](docs/source/tutorials/training.rst#energy-scaling-and-checkpoint-migration) for a comparison with historical predictions.
+
 ### 3. Run the active-learning stages
 
 The following commands are templates. Supply your own YAML paths, point each stage to the preceding artifacts, and configure the electronic-structure calculator before running the labeling stage.
@@ -142,32 +171,47 @@ Ready-to-edit examples live in [`example/`](example/), while reusable defaults a
 
 ## Command-line tools
 
-Installing CURATOR provides the following commands:
+See [Direct tools](docs/direct-tools.md) for a CPU quick start using Python, CLI or the optional MCP server. Run `curator-doctor --json` to check the active installation. Add `--dry-run --json` to preview a single configured job before execution.
+
+For variable-size structures, preview real graph costs with `curator-inspect buckets DATA --batch-size 16 --cutoff 5 --json`. Set `data.batching=auto` to use [automatic graph buckets](docs/auto-bucketing.md) in Torch or JAX training. Use `curator-train --tune-buckets --help` for optional throughput trials.
 
 | Command | Purpose |
 |---|---|
+| `curator-doctor` | Show interpreter, package, revision, command paths and optional dependencies. |
+| `curator-inspect` | Inspect a dataset, preview graph buckets or query a model or the offline foundation catalog. |
+| `curator-predict` | Predict properties for unlabeled structures or stream results to JSONL. |
 | `curator-train` | Train, resume, or fine-tune a potential; optionally deploy the best checkpoint. |
-| `curator-simulate` | Run configured MD, optimization, NEB, TorchSim, or LAMMPS exploration. |
+| `curator-tmptrain` | Run the lightweight training loop with the shared model and loss definitions. |
+| `curator-simulate` | Run supported ASE, TorchSim and [LAMMPS](interface/README.md) tasks. See the [simulation inventory](docs/selection_and_branch_inventory.md) for engine limits. |
+| `curator-mcp` | Run the full MCP service, including training, deployment, simulation and the direct tools. |
+| `curator-mcp-direct` | Expose only the seven isolated direct operations over stdio. |
 | `curator-select` | Compute features and select an informative batch from a structure pool. |
 | `curator-label` | Label selected structures with a configured electronic-structure calculator. |
 | `curator-evaluate` | Evaluate checkpoints or ensembles and export metrics, plots, and predictions. |
-| `curator-deploy` | Export TorchScript or LAMMPS ML-IAP models, including uncertainty-aware ensembles. |
+| `curator-deploy` | Export a versioned LAMMPS package, raw TorchScript or an ML-IAP model. |
 | `curator-convert` | Upgrade checkpoints or convert model backends, formats, and domain structure. |
 | `curator-workflow` | Submit the iterative pipeline through MyQueue. |
 
-Two useful post-training commands are:
+After the quick start, export a model package and run three NVE steps using
+a [Curator-enabled LAMMPS build](interface/README.md#build-lammps).
 
 ```bash
-# Export a TorchScript model
-curator-deploy runs/train/model_path --target_path compiled_model.pt
-
-# Export a LAMMPS ML-IAP model
-curator-deploy runs/train/model_path --mliap \
-  --element-types Fe Li O P \
-  --target_path mliap_model.pt
+curator-deploy runs/train/model_path --target lammps \
+  --element-types Li O P Fe --target-path runs/lammps-painn
+(cd example/simulate/lammps && CUDA_VISIBLE_DEVICES="" curator-simulate cfg=simulate.yaml)
 ```
 
+The default executor is ML-IAP. A standard single-domain JAX PaiNN run can
+replace `runs/train/model_path` with `runs/jax-painn`. Use `--backend native_cuda`
+for supported conservative FP32 ACE, CACE, DPA4C Nano, MTP and NEP models.
+[DPA4C Small](docs/dpa4c.md) can use TorchScript or ML-IAP. The [interface guide](interface/README.md)
+covers the element order, MPI and CUDA limits, virial conventions, uncertainty
+outputs and legacy exports.
+
 Use `--help` with the stage, evaluation, conversion, and deployment commands. The MyQueue workflow entry point reads `user_cfg.yaml` from the working directory. Hydra-driven commands also accept direct overrides such as `device=cpu`, `run_path=runs/train`, or `trainer.max_epochs=10`.
+
+For KME selection, try the [offline CPU notebook](notebooks/select_with_external_models.ipynb)
+or use the [one-round checkpoint example](curator/select/README.md#kme-v2-in-one-round).
 
 ## Configuration and outputs
 
@@ -198,6 +242,14 @@ curator/configs/
 
 - [Documentation](https://curator-gnn.readthedocs.io/en/latest/)
 - [Training tutorial](https://curator-gnn.readthedocs.io/en/latest/tutorials/training.html)
+- [Code map and import compatibility](docs/code-layout.md)
+- [Python API, CLI and MCP](docs/direct-tools.md)
+- [Automatic graph buckets](docs/auto-bucketing.md)
+- [Training Curator models with JAX](docs/jax.md)
+- [Local descriptors and CUDA training](docs/descriptor_training.md)
+- [Direct and conservative force heads](docs/direct-force.md)
+- [Torch teacher labels, projections and loss schedules](docs/torch-distillation.md)
+- [Charge supervision](docs/charge-supervision.md)
 - [Fine-tuning and knowledge distillation](https://curator-gnn.readthedocs.io/en/latest/tutorials/fine_tuning_and_distillation.html)
 - [LAMMPS interface guide](interface/README.md)
 - [LAMMPS ML-IAP documentation](docs/source/interface/lammps_mliap.rst)

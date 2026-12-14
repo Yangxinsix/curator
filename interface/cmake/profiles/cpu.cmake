@@ -1,0 +1,3 @@
+include("${CMAKE_CURRENT_LIST_DIR}/common.cmake")
+set(PKG_KOKKOS OFF CACHE BOOL "")
+set(CURATOR_NATIVE_CUDA OFF CACHE BOOL "")
