@@ -138,6 +138,8 @@ class _UnboundDirectForceHead(nn.Module):
 class DirectForceOutput(ForceOutput):
     """Write direct atomic-force predictions from representation features."""
 
+    is_prediction_head = True
+
     def __init__(
         self,
         hidden_channels: Optional[int] = None,

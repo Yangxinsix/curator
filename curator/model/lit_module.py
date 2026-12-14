@@ -517,9 +517,28 @@ class LitNNP(pl.LightningModule):
         adapter_groups = collect_adapter_parameter_groups(self.model)
         adapter_param_ids = {id(param) for group in adapter_groups for param in group.params}
 
+        # Direct-force and projection readouts live outside the representation.
+        # Split them from trainable calibration only for the head-only policy.
+        prediction_ids = set()
+        if getattr(self, "config", {}).get("finetune") == "head_only":
+            prediction_ids = {
+                id(param) for module in self.model.output_modules
+                if getattr(module, "is_prediction_head", False)
+                for param in module.parameters()
+            }
         groups: List[ParameterGroup] = []
         for group in self.model.parameter_groups():
             params = [param for param in group.params if id(param) not in adapter_param_ids]
+            if prediction_ids and group.name in ("output_modules", "output_shared"):
+                heads = [param for param in params if id(param) in prediction_ids]
+                if heads:
+                    defaults = dict(group.defaults or {})
+                    defaults.update(self.optimizer_groups.get("readout", {}))
+                    defaults.update(self.optimizer_groups.get("output_modules", {}))
+                    defaults.update(self.optimizer_groups.get(group.name, {}))
+                    name = group.name if len(heads) == len(params) else "prediction_heads"
+                    groups.append(ParameterGroup(name=name, params=heads, defaults=defaults))
+                    params = [param for param in params if id(param) not in prediction_ids]
             if params:
                 groups.append(
                     ParameterGroup(

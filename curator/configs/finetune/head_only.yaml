@@ -3,7 +3,7 @@
 # Head-only fine-tuning mode:
 # - set `model_path.mode: weights` when you want checkpoint weight loading
 # - freeze non-readout groups by setting the base optimizer lr to zero
-# - keep the representation readout trainable via an explicit group override
+# - keep the representation readout and prediction heads trainable
 finetune: head_only
 
 task:

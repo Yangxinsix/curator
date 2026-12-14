@@ -208,7 +208,8 @@ def _disable_internal_neighborlists(model_obj) -> int:
             module.compute_neighbor_list = False
             module.batch_nl = None
             module.compute_distance_from_R = False
-            module.compute_forces = True
+            # Preserve the potential's derivative policy. Direct-force models
+            # do not require a graph through the supplied edge vectors.
             disabled += 1
     return disabled
 
