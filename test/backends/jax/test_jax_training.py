@@ -22,6 +22,10 @@ from curator.backends.jax import runner
     ({"model_path": "mace:other"}, "model_path"),
     ({"trainer": {"strategy": "ddp"}}, "trainer.strategy"),
     ({"model": {"output_modules": [{"_target_": "curator.layer.DirectForce"}]}}, "output_modules"),
+    ({"model": {"output_modules": [{"_target_": "curator.layer.DirectForceOutput"}]}}, "output_modules"),
+    ({"model": {"representation": {"atom_embedding": {"_target_": "custom"}}}}, "atom_embedding"),
+    ({"model": {"representation": {"norm_eps": 1e-5}}}, "norm_eps"),
+    ({"model": {"representation": {"layer_scales": [1.5]}}}, "layer_scales"),
     ({"task": {"optimizer": {"lr": 0}}}, "task.optimizer"),
     ({"data": {"max_neighbors": -1}}, "max_neighbors"),
 ])

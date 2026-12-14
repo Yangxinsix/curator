@@ -59,6 +59,18 @@ def _model(cfg):
     _require(math.isfinite(cutoff) and 0 < cutoff <= data.setdefault("cutoff", cutoff),
              "data.cutoff", "must cover the positive model cutoff")
     if name in ("painn", "qeq"):
+        # These Torch options change PaiNN's numerical model without
+        # necessarily changing the shapes of its learned tensors.
+        for key, default in {
+            "num_elements": 119, "atomic_number_offset": 0, "atom_embedding": None,
+            "activation": None, "scalar_norm": None, "message_residual_scale": 1.,
+            "state_vector_scale": 1., "message_vector_scale": 1., "inner_product_scale": 1.,
+            "scalar_update_scale": 1., "norm_eps": 1e-8, "vector_bias": False,
+            "update_scalar_first": False, "layer_scales": None, "linear_initializer": None,
+            "cutoff_before_filter": False,
+        }.items():
+            _require(rep.get(key, default) == default, "model.representation." + key,
+                     "requires the standard PaiNN configuration on JAX")
         if name == "painn":
             _require(not rep.get("readout"), "model.representation.readout", "requires the default readout")
         for key in ("num_features", "num_interactions", "num_basis"):
