@@ -289,6 +289,9 @@ def _compile_torchscript(model, uncertainty_spec, *, lammps: bool):
 
 def prepare_lammps_torchscript(model, *, uncertainty_spec=None):
     """Prepare an eager model in place for a LAMMPS package and its graph probe."""
+    from ..simulate.lammps_package.export import require_conservative_forces
+
+    require_conservative_forces(model)
     _disable_internal_neighborlists(model)
     scripted = _compile_torchscript(model, uncertainty_spec, lammps=True)
     return scripted, list(model.model_outputs)

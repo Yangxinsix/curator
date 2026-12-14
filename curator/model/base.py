@@ -317,25 +317,45 @@ class NeuralNetworkPotential(nn.Module):
         self.bind_energy_derivatives()
 
     def bind_energy_derivatives(self) -> None:
-        """Identify derivative outputs and where they acquire the energy scale."""
-        from curator.layer import EnergyHessianOutput, GlobalRescaleShift, GradientOutput
+        """Associate each derivative with the head it actually differentiates."""
+        from curator.layer import DirectForceOutput, EnergyHessianOutput, GlobalRescaleShift, GradientOutput
 
         self.configure_force_outputs()
         producers = {}
+        force_derivatives = {}
+        direct_index = None
+        needs_positions = False
         for index, output in enumerate(self.output_modules):
+            if isinstance(output, DirectForceOutput):
+                direct_index = index
+                continue
             if isinstance(output, GradientOutput):
                 output.requires_higher_order = False
                 keys = set(output.model_outputs) & {
                     properties.forces, properties.stress, properties.virial, properties.edge_forces,
                 }
+                if output.compute_edge_forces_only:
+                    keys.discard(properties.forces)
                 if properties.stress in keys:
                     keys.add(properties.virial)
-            elif isinstance(output, EnergyHessianOutput) and properties.forces in producers:
-                self.output_modules[producers[properties.forces]].requires_higher_order = True
+            elif getattr(output, "is_energy_gradient_auxiliary", False):
+                needs_positions = True
+                keys = {output.output_key}
+            elif isinstance(output, EnergyHessianOutput):
+                needs_positions = True
                 keys = set(output.model_outputs) & {
                     properties.energy_hessian, properties.energy_hessian_sampled,
                     properties.energy_hessian_projected,
                 }
+                if direct_index is not None:
+                    # The negative Jacobian of a direct force is independent
+                    # of the energy head, even when training both together.
+                    force_derivatives.update(dict.fromkeys(keys, index))
+                    continue
+                if properties.forces not in producers:
+                    continue
+                if not getattr(output, "only_train", False):
+                    self.output_modules[producers[properties.forces]].requires_higher_order = True
             else:
                 continue
             producers.update(dict.fromkeys(keys, index))
@@ -345,7 +365,9 @@ class NeuralNetworkPotential(nn.Module):
             self.representation.compute_edge_derivatives = bool(producers)
         for module in self.input_modules:
             if getattr(module, "infer_derivatives", False):
-                module.compute_forces = bool(producers)
+                module.compute_forces = bool(producers) or needs_positions
+                if needs_positions:
+                    module.compute_distance_from_R = True
 
         if self.energy_derivative_scaling_version == 0:
             producers.clear()
@@ -356,6 +378,13 @@ class NeuralNetworkPotential(nn.Module):
                     module.energy_derivatives = sorted(producers)
                     module._derivatives_before_scale = sorted(
                         key for key, position in producers.items() if position < index
+                    )
+                    if direct_index is not None and index < direct_index:
+                        if any(sc.key == properties.forces for sc in module.scales):
+                            raise ValueError("An independent force scale must follow DirectForceOutput.")
+                    module.force_derivatives = sorted(force_derivatives)
+                    module._force_derivatives_before_scale = sorted(
+                        key for key, position in force_derivatives.items() if position < index
                     )
 
     def extract_outputs(self, data: properties.Type) -> properties.Type:

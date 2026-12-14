@@ -266,6 +266,8 @@ class GlobalRescaleShift(nn.Module):
     _atomwise_output_keys: Dict[str, bool]
     energy_derivatives: List[str]
     _derivatives_before_scale: List[str]
+    force_derivatives: List[str]
+    _force_derivatives_before_scale: List[str]
 
     def __init__(
         self,
@@ -282,7 +284,18 @@ class GlobalRescaleShift(nn.Module):
         self.heads = resolve_heads(heads)
         self.energy_derivatives = []
         self._derivatives_before_scale = []
+        self.force_derivatives = []
+        self._force_derivatives_before_scale = []
         self._initialize_transforms(scale_trainable=scale_trainable, shift_trainable=shift_trainable)
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if "force_derivatives" not in state:
+            self.force_derivatives = []
+            self._force_derivatives_before_scale = []
+
+    def _is_derivative(self, key: str) -> bool:
+        return key in self.energy_derivatives or key in self.force_derivatives
 
     def _initialize_transforms(
         self,
@@ -426,7 +439,7 @@ class GlobalRescaleShift(nn.Module):
 
     def _sync_reduced_outputs(self, data: properties.Type) -> properties.Type:
         for head_key, atomwise_key, reduction in self._reduced_outputs:
-            if head_key in self.energy_derivatives or atomwise_key not in data:
+            if self._is_derivative(head_key) or atomwise_key not in data:
                 continue
             if not self._ensure_image_idx(data, atomwise_key):
                 continue
@@ -455,20 +468,19 @@ class GlobalRescaleShift(nn.Module):
                     data[key] = _mask_rows(data[key], valid)
         return data
 
-    def _scale_energy_derivatives(
-        self, data: properties.Type, keys: List[str], inverse: bool = False,
+    def _scale_derivatives(
+        self, data: properties.Type, keys: List[str], parent: str, inverse: bool = False,
     ) -> properties.Type:
-        # A constant offset has zero derivative. Share the actual energy tensor
-        # so a trainable scale and a restored checkpoint always use its live value.
+        # A constant offset has zero derivative. Share the live scale tensor.
         for sc, atomic_sc in zip(self.scales, self.atomic_scales):
-            if sc.key == properties.energy:
+            if sc.key == parent:
                 for key in keys:
                     if key not in data:
                         continue
                     if atomic_sc.enabled:
                         raise ValueError(
-                            "Cannot rescale energy derivatives with per-species energy scales. "
-                            "Use a shared global energy scale for derivative labels."
+                            f"Cannot rescale {parent} derivatives with per-species {parent} scales. "
+                            "Use a shared global scale for derivative labels."
                         )
                     value = data[key]
                     if not torch.jit.is_scripting() and isinstance(value, list):
@@ -491,16 +503,16 @@ class GlobalRescaleShift(nn.Module):
             return data
         # scale then shifts
         for sc in self.scales:
-            if sc.key not in self.energy_derivatives:
+            if not self._is_derivative(sc.key):
                 data = sc(data)
         for sc in self.atomic_scales:
-            if sc.key not in self.energy_derivatives:
+            if not self._is_derivative(sc.key):
                 data = sc(data)
         for sh in self.atomic_shifts:
-            if sh.key not in self.energy_derivatives:
+            if not self._is_derivative(sh.key):
                 data = sh(data)
         for sh in self.shifts:
-            if sh.key not in self.energy_derivatives:
+            if not self._is_derivative(sh.key):
                 data = sh(data)
         # Later gradients already differentiate the scaled energy. Training
         # metrics (force_process) instead receive all outputs in normalized units.
@@ -511,7 +523,10 @@ class GlobalRescaleShift(nn.Module):
         # the module or include these caches in label unscaling.
         if properties.precomputed_edge_energy_gradient in data or properties.precomputed_forces in data:
             keys = keys + [properties.precomputed_edge_energy_gradient, properties.precomputed_forces]
-        data = self._scale_energy_derivatives(data, keys)
+        data = self._scale_derivatives(data, keys, properties.energy)
+        if self.force_derivatives:
+            force_keys = self.force_derivatives if force_process else self._force_derivatives_before_scale
+            data = self._scale_derivatives(data, force_keys, properties.forces)
         return self._sync_reduced_outputs(data)
 
     def unscale(
@@ -525,7 +540,7 @@ class GlobalRescaleShift(nn.Module):
 
         # undo shifts (structure + atomwise)
         for sh in self.shifts:
-            if sh.key in self.energy_derivatives:
+            if self._is_derivative(sh.key):
                 continue
             target_key = sh.data_key if getattr(sh, "data_key", sh.key) in data else sh.key
             if target_key not in data:
@@ -540,11 +555,11 @@ class GlobalRescaleShift(nn.Module):
                 data[target_key] = data[target_key] - sh.shift
 
         for sh in self.atomic_shifts:
-            if sh.key not in self.energy_derivatives:
+            if not self._is_derivative(sh.key):
                 data = sh.apply(data, sign=-1.0)
 
         for sc in self.atomic_scales:
-            if sc.key in self.energy_derivatives:
+            if self._is_derivative(sc.key):
                 continue
             target_key = sc.data_key if getattr(sc, "data_key", sc.key) in data else sc.key
             if not sc.enabled or target_key not in data:
@@ -558,13 +573,15 @@ class GlobalRescaleShift(nn.Module):
 
         # undo scale
         for sc in self.scales:
-            if sc.key in self.energy_derivatives:
+            if self._is_derivative(sc.key):
                 continue
             target_key = sc.data_key if getattr(sc, "data_key", sc.key) in data else sc.key
             if target_key in data:
                 data[target_key] = data[target_key] / sc.scale
 
-        data = self._scale_energy_derivatives(data, self.energy_derivatives, inverse=True)
+        data = self._scale_derivatives(data, self.energy_derivatives, properties.energy, inverse=True)
+        if self.force_derivatives:
+            data = self._scale_derivatives(data, self.force_derivatives, properties.forces, inverse=True)
         return self._sync_reduced_outputs(data)
 
     @torch.no_grad()
