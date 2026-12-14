@@ -1,0 +1,8 @@
+defaults:
+  - dpa4c
+  - _self_
+
+channels: 32
+l_max: 3
+radial_modes: 4
+readout_hidden_features: [128, 128, 128]

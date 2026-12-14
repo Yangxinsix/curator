@@ -1,7 +1,7 @@
 """Typed descriptions of representation features used by output heads."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 
 import torch
 from e3nn import o3
@@ -68,4 +68,4 @@ class IrrepsFeatureSpec:
         object.__setattr__(self, "irreps", irreps)
 
 
-__all__ = ["ScalarVectorFeatureSpec", "IrrepsFeatureSpec"]
+__all__ = ["IrrepsFeatureSpec", "ScalarVectorFeatureSpec"]
