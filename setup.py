@@ -56,12 +56,14 @@ class BuildExt(build_ext):
     """Apply compiler-specific C++17 flags to native extensions."""
 
     def build_extensions(self) -> None:
+        # The native half-list must use the same rounding as Torch's
+        # separate multiplies and sums for periodic wraps and distance ties.
         compiler = self.compiler.compiler_type
         if compiler == "msvc":
-            compile_args = ["/std:c++17", "/O2", "/EHsc"]
+            compile_args = ["/std:c++17", "/O2", "/EHsc", "/fp:strict"]
             link_args = []
         elif compiler in {"unix", "mingw32", "cygwin"}:
-            compile_args = ["-std=c++17", "-O3"]
+            compile_args = ["-std=c++17", "-O3", "-ffp-contract=off"]
             link_args = []
             if sys.platform.startswith("linux"):
                 compile_args.append("-pthread")

@@ -151,9 +151,10 @@ def _assert_periodic_graph(data, atoms, cutoff):
     ref_i, ref_j, ref_offsets = neighbor_list("ijS", atoms, cutoff, self_interaction=False)
     inverse = torch.linalg.inv(data[properties.cell].double())
     integer_shifts = (shifts.double() @ inverse).round().to(torch.long)
-    assert sorted(zip(i.tolist(), j.tolist(), map(tuple, integer_shifts.tolist()))) == sorted(
-        zip(ref_i.tolist(), ref_j.tolist(), map(tuple, ref_offsets.tolist()))
-    )
+    torch.testing.assert_close(data[properties.cell_shift], integer_shifts)
+    edges = sorted(zip(i.tolist(), j.tolist(), map(tuple, integer_shifts.tolist())))
+    assert edges == sorted(zip(ref_i.tolist(), ref_j.tolist(), map(tuple, ref_offsets.tolist())))
+    return edges
 
 
 @pytest.mark.parametrize("backend", [NativeNeighborList, TorchNeighborList])
@@ -230,10 +231,12 @@ def test_recompute_from_positions_preserves_periodic_shifts_in_batch():
 
 # Coordinates from C-GAP-20U validation 149/224 and training 46, respectively.
 @pytest.mark.parametrize(
-    "dtype,energy_tol,force_tol",
+    "dtype,energy_atol,energy_rtol,force_tol",
     [
-        pytest.param(torch.float32, 3e-6, 8e-5, id="fp32"),
-        pytest.param(torch.float64, 1e-12, 1e-11, id="fp64"),
+        # Rounding rotated coordinates and summing FP32 messages can shift
+        # the extensive energy by several ulps even with identical images.
+        pytest.param(torch.float32, 0., 4 * torch.finfo(torch.float32).eps, 8e-5, id="fp32"),
+        pytest.param(torch.float64, 1e-12, 0., 1e-11, id="fp64"),
     ],
 )
 @pytest.mark.parametrize(
@@ -260,7 +263,9 @@ def test_recompute_from_positions_preserves_periodic_shifts_in_batch():
     ],
     ids=["4-atom", "8-atom", "training-frame-46"],
 )
-def test_painn_small_periodic_cells_rotate_with_their_edges(positions, cell, dtype, energy_tol, force_tol):
+def test_painn_small_periodic_cells_rotate_with_their_edges(
+    positions, cell, dtype, energy_atol, energy_rtol, force_tol,
+):
     cutoff = 5.0
     native = NativeNeighborList(cutoff, return_distance=True, return_cell_displacements=True)
     reader = AseDataReader(cutoff=cutoff, transforms=[native], default_dtype=dtype)
@@ -273,7 +278,7 @@ def test_painn_small_periodic_cells_rotate_with_their_edges(positions, cell, dty
         ).to(dtype).eval()
     atoms = Atoms("C" * len(positions), positions=positions, cell=cell, pbc=True)
     unrotated = reader(atoms)
-    _assert_periodic_graph(unrotated, atoms, cutoff)
+    original_edges = _assert_periodic_graph(unrotated, atoms, cutoff)
     original = model(unrotated)
 
     for axis, angle in [(np.array([1., 2., 3.]), .83), (np.array([-2., 1., 4.]), 1.21)]:
@@ -283,10 +288,10 @@ def test_painn_small_periodic_cells_rotate_with_their_edges(positions, cell, dty
         basis.rotate(np.degrees(angle), axis)
         rotation = torch.tensor(basis.positions, dtype=dtype)
         rotated = reader(rotated_atoms)
-        _assert_periodic_graph(rotated, rotated_atoms, cutoff)
+        assert _assert_periodic_graph(rotated, rotated_atoms, cutoff) == original_edges
         prediction = model(rotated)
         torch.testing.assert_close(
-            prediction[properties.energy], original[properties.energy], rtol=0, atol=energy_tol
+            prediction[properties.energy], original[properties.energy], rtol=energy_rtol, atol=energy_atol
         )
         # FP32 accumulation on these nearly symmetric cells is cancellation-sensitive.
         torch.testing.assert_close(
