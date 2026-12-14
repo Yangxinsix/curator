@@ -280,3 +280,14 @@ def test_nano_rejects_corrupt_probe_indices(field):
     getattr(rep, field).view(-1)[0] = 7
     with pytest.raises(ValueError, match="bispectrum probe indices"):
         rep._materialize_native(step=0.5)
+
+
+@pytest.mark.parametrize("degrees,slot", [("112", 0), ("222", 1)])
+def test_nano_rejects_unordered_equal_degree_probes(degrees, slot):
+    rep = _model().representation
+    # The flattened lookup agrees and stays in bounds, but the equal-degree
+    # slots violate the order required by the compressed descriptor reader.
+    getattr(rep, f"bispectrum_probe_{degrees}")[0, slot] = 1
+    getattr(rep, f"bispectrum_index_{degrees}")[0] = 8 if slot == 0 else 2
+    with pytest.raises(ValueError, match="bispectrum probe indices"):
+        rep._materialize_native(step=0.5)
