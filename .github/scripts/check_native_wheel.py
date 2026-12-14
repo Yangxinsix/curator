@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.machinery
 from importlib.resources import files
+import os
 import sys
 
 import numpy as np
@@ -42,6 +43,10 @@ for resource in (
     "configs/model/representation/dpa4c.yaml", "configs/model/representation/dpa4c_small.yaml",
 ):
     assert files("curator").joinpath(resource).is_file(), resource
+
+if expected := os.environ.get("CURATOR_GIT_COMMIT"):
+    revision = files("curator").joinpath("_revision.txt").read_text(encoding="utf-8").strip()
+    assert revision == expected, (revision, expected)
 
 native_module = importlib.import_module("curator.native._neighbors")
 module_path = str(native_module.__file__)

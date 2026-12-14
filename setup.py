@@ -8,6 +8,40 @@ import sys
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
+from setuptools.command.sdist import sdist
+
+
+def _source_revision() -> str:
+    root = Path(__file__).resolve().parent
+    if (root / ".git").exists():
+        try:
+            return subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True,
+                stderr=subprocess.DEVNULL, timeout=3,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # A wheel built from the source distribution has no Git checkout.
+    recorded = root / "curator" / "_revision.txt"
+    if recorded.is_file():
+        value = recorded.read_text(encoding="utf-8").strip()
+        if value:
+            return value
+    return os.environ.get("CURATOR_GIT_COMMIT", "")
+
+
+def _write_revision(destination: Path) -> None:
+    revision = _source_revision()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # setuptools can use hard links when constructing a release tree.
+    destination.unlink(missing_ok=True)
+    destination.write_text(revision + "\n", encoding="utf-8")
+
+
+class SourceDistribution(sdist):
+    def make_release_tree(self, base_dir, files):
+        super().make_release_tree(base_dir, files)
+        _write_revision(Path(base_dir) / "curator" / "_revision.txt")
 
 
 class BuildPy(build_py):
@@ -15,19 +49,7 @@ class BuildPy(build_py):
 
     def run(self):
         super().run()
-        root = Path(__file__).resolve().parent
-        revision = os.environ.get("CURATOR_GIT_COMMIT")
-        if (root / ".git").exists():
-            try:
-                revision = subprocess.check_output(
-                    ["git", "rev-parse", "HEAD"], cwd=root, text=True,
-                    stderr=subprocess.DEVNULL, timeout=3,
-                ).strip()
-            except (OSError, subprocess.SubprocessError):
-                pass
-        destination = Path(self.build_lib) / "curator" / "_revision.txt"
-        destination.write_text((revision or "") + "\n", encoding="utf-8")
-
+        _write_revision(Path(self.build_lib) / "curator" / "_revision.txt")
 
 
 class BuildExt(build_ext):
@@ -67,5 +89,5 @@ setup(
             language="c++",
         )
     ],
-    cmdclass={"build_ext": BuildExt, "build_py": BuildPy},
+    cmdclass={"build_ext": BuildExt, "build_py": BuildPy, "sdist": SourceDistribution},
 )

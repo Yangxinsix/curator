@@ -216,10 +216,15 @@ def test_sdist_installs_the_same_sources_as_a_checkout(tmp_path):
     for name in ("local.yaml", "spack/package.py", "examples/model.pt", "ML-IAP/mliap_unified_couple.cpp"):
         _write(source / "interface" / name, "local files must stay out of the source release\n")
 
-    subprocess.run([sys.executable, "setup.py", "-q", "sdist"], cwd=source, check=True)
+    revision = "ab" * 20
+    subprocess.run(
+        [sys.executable, "setup.py", "-q", "sdist"], cwd=source,
+        env={**os.environ, "CURATOR_GIT_COMMIT": revision}, check=True,
+    )
     with tarfile.open(next((source / "dist").glob("*.tar.gz"))) as archive:
         archive.extractall(tmp_path / "unpacked", filter="data")
     (unpacked,) = (tmp_path / "unpacked").iterdir()
+    assert (unpacked / "curator" / "_revision.txt").read_text().strip() == revision
     shipped = {str(p.relative_to(unpacked)) for p in (unpacked / "interface").rglob("*") if p.is_file()}
     assert shipped == {p for p in required if p.startswith("interface/")}
     for name in required:
