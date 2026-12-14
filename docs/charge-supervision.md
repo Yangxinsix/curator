@@ -32,3 +32,22 @@ differ from the negative derivative of the full predicted energy.
 This preset supports energy, forces, charges and the scalar penalty.
 The JAX `qeq` model uses its own Gaussian charge solver and rejects the
 Torch stationarity option.
+
+## Grow a local MACE model
+
+Use the `qeq_task_growth` entry in `model_path.transform` to copy a
+single-domain Curator MACE energy model, retain its fitted readout and
+calibration, and add a zero-initialized charge output. The initial
+neutral-cell energy and forces match the source. The transform expects
+precomputed periodic neighbors with the same cutoff as `data.cutoff`.
+
+```yaml
+model_path:
+  path: model.pt
+  mode: model
+  transform:
+    - type: qeq_task_growth
+      cutoff: 13.2
+data:
+  cutoff: 13.2
+```

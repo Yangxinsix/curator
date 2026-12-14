@@ -65,6 +65,7 @@ from .mace import (
     _create_curator_mace_representation,
     _load_official_mace_energy_head,
     _load_official_mace_model,
+    transform_mace_to_qeq,
 )
 from .nequip import (
     _create_model_from_nequip_impl,
@@ -390,6 +391,7 @@ MODEL_TRANSFORM_REGISTRY = {
     "multi_to_single_domain": convert_multi_to_single_domain,
     "multi_to_selected_domains": convert_multi_to_selected_domains,
     "direct_force": transform_model_to_direct_force,
+    "qeq_task_growth": transform_mace_to_qeq,
     "model_wrapper": convert_model_wrapper,
     "wrapper": convert_model_wrapper,
     "e3nn_to_cueq": convert_e3nn_to_cueq,
@@ -500,4 +502,5 @@ __all__ = [
     'load_official_nequip_as_curator',
     'load_pretrained_weights_from_model',
     'transform_model_to_direct_force',
+    'transform_mace_to_qeq',
 ]

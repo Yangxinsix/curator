@@ -586,3 +586,90 @@ def _build_mace_from_curator_impl(curator_model):
         )
         load_readout(idx, mace_model, source_hidden_readouts, source_final_readout)
     return mace_model
+
+
+def transform_mace_to_qeq(
+    model: torch.nn.Module,
+    *,
+    cutoff: float = 13.2,
+    target_dtype: torch.dtype | None = None,
+) -> NeuralNetworkPotential:
+    """Add a zero-initialized charge head to a single-domain local MACE.
+
+    Keep the fitted trunk, energy readout and actual calibration buffers.
+    Supply periodic graphs covering the Ewald cutoff when using this model.
+    """
+    from curator.data.properties import resolve_heads
+    from curator.layer import ChargeEquilibration, Dense
+    from curator.layer.wrappers.utils import temporary_default_dtype
+
+    if not isinstance(model, NeuralNetworkPotential) or not isinstance(model.representation, MACE):
+        raise TypeError("qeq_task_growth requires a Curator MACE potential")
+    source = model.representation.readout
+    if not isinstance(source, MACEAtomwiseNN) or [h.key for h in source.heads] != [properties.energy]:
+        raise ValueError("qeq_task_growth requires a single energy readout")
+    scales = [m for m in model.output_modules if isinstance(m, GlobalRescaleShift)]
+    if len(scales) != 1 or not any(h.key == properties.energy for h in scales[0].heads):
+        raise ValueError("qeq_task_growth requires one calibrated energy head")
+    if (any(not isinstance(m, PairwiseDistance) for m in model.input_modules)
+            or any(not isinstance(m, (GradientOutput, GlobalRescaleShift, PairRepulsionEnergy))
+                   for m in model.output_modules)
+            or set(model.model_outputs) - {properties.energy, properties.atomic_energy, properties.forces}):
+        raise ValueError("qeq_task_growth supports local energy and force predictions only")
+    if not (float(model.representation.cutoff) <= cutoff < float("inf")):
+        raise ValueError("The QEq cutoff must be finite and cover the MACE cutoff")
+
+    parameter = next(model.parameters())
+    dtype = target_dtype or parameter.dtype
+    representation = copy.deepcopy(model.representation)
+    heads = [copy.deepcopy(source.heads[0]), resolve_heads([properties.atomic_charge])[0]]
+    representation.heads = heads
+    with temporary_default_dtype(dtype):
+        readout = MACEAtomwiseNN(
+            num_interactions=source.num_interactions, hidden_irreps=source.hidden_irreps,
+            MLP_irreps=source.MLP_irreps, heads=heads, separate_heads=True,
+        )
+        charge = ChargeEquilibration(
+            num_features=representation.node_irreps.dim, cutoff=cutoff, stationarity=True,
+        )
+    # Reuse the copied readout modules, including any fitted activations.
+    # MACE's public readouts aliases the primary head's layerwise modules.
+    readout.readouts = representation.readout.readouts
+    readout.readouts_by_head[properties.energy] = readout.readouts[:-1]
+    readout.final_readouts[properties.energy] = readout.readouts[-1]
+    with torch.no_grad():
+        for tensor in readout.readouts_by_head[properties.atomic_charge].parameters():
+            tensor.zero_()
+        final = readout.final_readouts[properties.atomic_charge]
+        last = [m for m in final.modules() if isinstance(m, Dense)][-1]
+        for tensor in last.parameters():
+            tensor.zero_()
+    representation.readout = readout
+    fitted = scales[0]
+    calibration = GlobalRescaleShift(
+        heads=copy.deepcopy(fitted.heads),
+        scale_trainable=any(isinstance(m.scale, torch.nn.Parameter) for m in fitted.scales),
+        shift_trainable=any(isinstance(m.shift, torch.nn.Parameter) for m in fitted.shifts),
+        physical_contributions=[
+            dict(source=properties.qeq_energy, destination=properties.energy, scale_like=properties.energy),
+            dict(source=properties.ewald_forces, destination=properties.forces, scale_like=properties.forces),
+        ],
+        normalized_copies=[dict(source=properties.chemical_potential_residual,
+                                destination=properties.chemical_potential_residual_normalized,
+                                scale_like=properties.energy)],
+    ).to(dtype=dtype)
+    calibration.load_state_dict(fitted.state_dict())
+    calibration._initialized = fitted._initialized
+    repulsion = [copy.deepcopy(m) for m in model.output_modules if isinstance(m, PairRepulsionEnergy)]
+    grown = NeuralNetworkPotential(
+        representation=representation,
+        input_modules=[PairwiseDistance(compute_distance_from_R=True, cutoff=cutoff)],
+        output_modules=[
+            *repulsion, GradientOutput(grad_on_positions=True, grad_on_edge_diff=False),
+            charge, calibration,
+        ],
+        model_outputs=list(model.model_outputs),
+        heads=heads,
+    ).to(device=parameter.device, dtype=dtype)
+    grown._initialized = model._initialized
+    return grown.train(model.training)

@@ -30,7 +30,7 @@ from .multi_domain import (
 )
 
 # External models and conversion
-from .conversion import build_mace_from_curator, create_model_from_mace
+from .conversion import build_mace_from_curator, create_model_from_mace, transform_mace_to_qeq
 from .external import (
     AllegroRepresentation,
     ESENRepresentation,
