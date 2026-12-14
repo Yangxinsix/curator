@@ -1,10 +1,11 @@
-"""Opt-in single-GPU regression for the native MTP/NEP LAMMPS executor.
+"""Opt-in single-GPU regression for the native CDESC LAMMPS executor.
 
 Set CURATOR_LAMMPS_EXECUTABLE and CURATOR_TEST_LAMMPS_CUDA=1. Run serially
 on one available GPU. Only the lmp subprocess should open a CUDA context.
 """
 import json
 import os
+import re
 import subprocess
 
 import numpy as np
@@ -19,6 +20,7 @@ pytestmark = pytest.mark.skipif(
     not EXECUTABLE or os.getenv("CURATOR_TEST_LAMMPS_CUDA") != "1" or os.getenv("CUDA_VISIBLE_DEVICES") == "",
     reason="requires CURATOR_TEST_LAMMPS_CUDA=1 and a CUDA-enabled CURATOR_LAMMPS_EXECUTABLE",
 )
+FAMILIES = ["mtp", "nep", "ace", "cace", "dpa4c"]
 SPECIES = ["Si", "O"]  # LAMMPS and descriptor element indices are in opposite orders.
 CUTOFF = 4.
 BAR_A3_PER_EV = 1.6021765e6
@@ -29,13 +31,21 @@ def _model(family):
     import torch
     from curator.data.properties import HeadConfig
     from curator.layer import GlobalRescaleShift, GradientOutput, PairwiseDistance
-    from curator.model import MTP, NEP, NeuralNetworkPotential
+    from curator.model import ACE, CACE, DPA4C, MTP, NEP, NeuralNetworkPotential
 
     options = dict(species=SPECIES, cutoff=CUTOFF, avg_num_neighbors=2.)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(19)
         if family == "mtp":
             rep = MTP(**options, n_max=2, max_level=8)
+        elif family == "ace":
+            rep = ACE(**options, n_max=2, l_max=2, correlation=3)
+        elif family == "cace":
+            rep = CACE(**options, num_raw_radial=3, num_radial=2, embedding_dim=2,
+                       l_max=2, correlation=3, readout_hidden_features=[12, 8])
+        elif family == "dpa4c":
+            rep = DPA4C(species=SPECIES, cutoff=CUTOFF, channels=8, n_radial=4,
+                        readout_hidden_features=[96, 96, 96])
         else:
             rep = NEP(**options, n_max_radial=2, n_max_angular=2, l_max=2,
                       angular_cutoff=3.7, num_neurons=8, typewise_network=True)
@@ -126,7 +136,8 @@ def _frames(folder, stdout, counts):
 
 def _run_native(tmp_path, monkeypatch, family, mode):
     env = dict(os.environ, CURATOR_DESC_NEIGHBORS=mode, CURATOR_DESC_REPORT_NEIGHBOR_STATS="1")
-    env.setdefault("CURATOR_CUDA_MEMORY_FRACTION", "0.55")
+    fraction = float(env.get("CURATOR_CUDA_MEMORY_FRACTION", "0.55"))
+    env["CURATOR_CUDA_MEMORY_FRACTION"] = str(min(fraction, 0.55))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     import torch
     from curator.simulate.lammps_package import export_lammps_package
@@ -143,7 +154,7 @@ def _run_native(tmp_path, monkeypatch, family, mode):
     return model, result.stdout
 
 
-@pytest.mark.parametrize("family", ["mtp", "nep"])
+@pytest.mark.parametrize("family", FAMILIES)
 def test_descriptor_hybrid_overlay(tmp_path, monkeypatch, family):
     # Establish the LJ term first, then load one native model on the same geometry.
     coefficients = "0.02 2.9"
@@ -161,7 +172,7 @@ pair_coeff * * lj/cut {coefficients}"""
                                    err_msg=key)
 
 
-@pytest.mark.parametrize("family", ["mtp", "nep"])
+@pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("mode", ["exact", "full"])
 def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, mode):
     # The moving atom crosses both cutoffs without moving half the skin. Each
@@ -200,3 +211,85 @@ def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, 
     assert stats["exact_compactions"] == (sum(counts) if mode == "exact" else 0)
     exact = (stats["min_exact_edges"], stats["max_exact_edges"], stats["exact_edges"])
     assert exact == ((0, 4, 4) if mode == "exact" else (None, None, None))
+
+
+def _pressure_columns(name):
+    return " ".join([f"c_{name}"] + [f"c_{name}[{i}]" for i in range(1, 7)])
+
+
+def _pressure_rows(stdout, phase, columns, steps):
+    lines = stdout.split(f"CURATOR_TEST {phase}\n", 1)[1].split("Loop time", 1)[0]
+    rows = [line.split() for line in lines.splitlines() if len(line.split()) == columns
+            and line.split()[0].isdigit()]
+    values = np.asarray(rows, dtype=float)
+    assert values.shape == (steps + 1, columns), stdout
+    assert np.isfinite(values).all()
+    np.testing.assert_array_equal(np.diff(values[:, 0]), np.ones(steps))
+    return values
+
+
+@pytest.mark.parametrize("family", ["mtp", "nep"])
+def test_descriptor_device_pressure(tmp_path, monkeypatch, family):
+    """Mixed requests, Nose-Hoover half-steps, same-step refreshes and uncompute."""
+    write(tmp_path / "system.data", INITIAL, format="lammps-data", specorder=SPECIES, masses=True)
+    h, d, conf = map(_pressure_columns, ("host", "device", "conf"))
+    # Request no energy during NPT so the pressure-only branch runs. At setup
+    # global energy is also requested and the executor uses a fused reduction.
+    (tmp_path / "run.in").write_text(f"""units metal
+atom_style atomic
+boundary p p p
+newton on
+read_data system.data
+pair_style curator
+pair_coeff * * model.json Si O
+neighbor 0.4 bin
+neigh_modify every 1 delay 0 check yes
+timestep 0.0001
+compute t all temp
+compute host all pressure t
+compute device all curator/pressure/kk t
+compute conf all curator/pressure/kk NULL pair
+thermo 1
+thermo_style custom step {h} {d} {conf} vol
+thermo_modify format float %.16g
+velocity all create 10.0 437119 mom yes rot no dist gaussian
+fix drift all nve
+print "CURATOR_TEST mixed"
+run 2
+unfix drift
+fix barostat all npt temp 10.0 10.0 0.1 iso 0.0 0.0 1.0
+fix_modify barostat temp t press device
+thermo_style custom step {d} {conf} vol
+thermo_modify format float %.16g
+print "CURATOR_TEST npt"
+run 4
+unfix barostat
+print "CURATOR_TEST before"
+run 0
+thermo_style custom step {h} vol
+thermo_modify format float %.16g
+uncompute device
+uncompute conf
+print "CURATOR_TEST after"
+run 0
+""")
+    monkeypatch.setenv("CURATOR_PRESSURE_TIMING", "1")
+    model, stdout = _run_native(tmp_path, monkeypatch, family, "exact")
+    mixed = _pressure_rows(stdout, "mixed", 23, 2)
+    np.testing.assert_allclose(mixed[:, 1:8], mixed[:, 8:15], atol=2e-6, rtol=2e-6)
+    _, expected = _reference(model, INITIAL)
+    np.testing.assert_allclose(mixed[0, 16:22] * mixed[0, -1] / BAR_A3_PER_EV,
+                               expected["virial"], atol=3e-5, rtol=3e-5)
+    assert np.linalg.norm(mixed[0, 16:22]) > 1e-4
+    npt = _pressure_rows(stdout, "npt", 16, 4)
+    for start in (1, 8):
+        np.testing.assert_allclose(npt[:, start], npt[:, start + 1:start + 4].mean(axis=1),
+                                   atol=1e-6, rtol=1e-6)
+    before = _pressure_rows(stdout, "before", 16, 0)
+    after = _pressure_rows(stdout, "after", 9, 0)
+    np.testing.assert_allclose(before[:, :8], after[:, :8], atol=3e-5, rtol=3e-5)
+    timing = re.search(r"refreshes=(\d+) deferred_copies=(\d+)", stdout)
+    assert timing and int(timing[2]) > 0, stdout
+    # All scalar, vector and configurational consumers share one virial per
+    # force call. The final run after uncompute should add no refreshes.
+    assert int(timing[1]) == len(mixed) + len(npt) + len(before)

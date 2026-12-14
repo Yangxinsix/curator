@@ -234,7 +234,7 @@ def _records(data):
     return records
 
 
-@pytest.mark.parametrize("kind", ["mtp", "nep"])
+@pytest.mark.parametrize("kind", ["mtp", "nep", "ace", "cace", "dpa4c"])
 def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
     path = tmp_path / "model.cdesc"
     export_cdesc(_model(kind), path)
@@ -262,19 +262,20 @@ def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
     reject(original[:16], "truncated")
     reject(original[:-8], "file size")
     change(12, "I", 0x04030201, "endian")
-    change(16, "I", 2, "model kind")
+    change(16, "I", 99, "model kind")
     change(20, "I", 2**32 - 1, "species count")
     change(24, "I", len(fields) + 1, "field count")
     change(49, "B", 1, "padding")
     change(64, "B", ord("H"), "species")
     change(fields[1][0] + 4, "B", 9, "invalid or duplicate")
     change(fields[3][0], "I", 1, "duplicate")
-    change(fields[8][0], "I", 501, "missing required")
+    change(fields[8][0], "I", 999, "missing required")
     change(fields[9][0] + 8, "Q", 2**64 - 1, "byte count")
     change(fields[9][0] + 24, "Q", 2**64 - 1, "shape")
     change(fields[9][1], "f", float("nan"), "non-finite")
     change(fields[10][1], "B", original[fields[10][1]] ^ 1, "parameter_sha256")
-    first = fields[400 if kind == "mtp" else 100][1]
+    floats = {"nep": 100, "ace": 200, "cace": 300, "mtp": 400, "dpa4c": 503}
+    first = fields[floats[kind]][1]
     change(first, "B", original[first] ^ 1, "parameter_sha256")
     change(first, "f", float("inf"), "non-finite", rehash=True)
     if kind == "mtp":
@@ -283,6 +284,24 @@ def test_native_reader_rejects_invalid_payloads(cdesc_reader, tmp_path, kind):
         change(fields[404][1], "i", 4, "basis index", rehash=True)
         change(fields[404][1] + 4, "i", 0, "basis index", rehash=True)
         change(fields[405][1], "i", 33, "radial metadata", rehash=True)
+    elif kind == "ace":
+        change(fields[203][1], "i", -1, "channel index", rehash=True)
+        change(fields[204][1] + 4, "i", -1, "offsets", rehash=True)
+        change(fields[205][1], "i", 100, "angular index", rehash=True)
+        change(fields[205][1] + 16, "i", -1, "path index", rehash=True)
+        change(fields[208][1], "i", 0, "path counts", rehash=True)
+    elif kind == "cace":
+        change(fields[303][1], "i", 9, "exponent", rehash=True)
+        change(fields[304][1], "i", 10, "angular degree", rehash=True)
+        change(fields[305][1], "i", -1, "term index", rehash=True)
+        change(fields[308][1], "i", 5, "angular term", rehash=True)
+        change(fields[317][1], "i", 0, "readout width", rehash=True)
+    elif kind == "dpa4c":
+        change(fields[500][1], "i", 16, "profile", rehash=True)
+        change(fields[502][1], "f", 0.0, "radial table", rehash=True)
+        change(fields[512][1], "i", -1, "bispectrum index", rehash=True)
+        change(fields[515][1], "f", 0.0, "calibration", rehash=True)
+        change(fields[518][1], "i", 71, "readout width", rehash=True)
     else:
         change(fields[4][1], "i", 5, "angular metadata")
         change(fields[5][1], "B", 2, "boolean")
