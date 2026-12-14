@@ -45,112 +45,144 @@ def is_offline_distill_output(cfg: DictConfig) -> bool:
     return teacher_output_property != student_property
 
 
+def _force_index(model):
+    from curator.layer import ForceOutput
+
+    return next((i for i, output in enumerate(model.output_modules)
+                 if isinstance(output, ForceOutput) and output.produces_forces), None)
+
+
+def _enable_position_gradients(model, *, required=True):
+    from curator.layer import PairwiseDistance
+
+    pairwise = next((m for m in getattr(model, "input_modules", [])
+                     if isinstance(m, PairwiseDistance)), None)
+    if pairwise is None:
+        if required:
+            raise ValueError("Position derivatives require a PairwiseDistance input module.")
+        # A teacher can differentiate positions directly without graph inputs.
+        return
+    pairwise.compute_distance_from_R = True
+    pairwise.compute_forces = True
+    builder = getattr(getattr(pairwise, "batch_nl", None), "neighbor_list", None)
+    if hasattr(builder, "return_cell_displacements"):
+        builder.return_cell_displacements = True
+
+
+def add_hessian_output(model, module, *, append=False):
+    """Insert the Hessian after the primary force head, preserving all other outputs."""
+    from curator.layer import EnergyHessianOutput
+
+    if not isinstance(module, EnergyHessianOutput):
+        raise TypeError(f"Expected EnergyHessianOutput, got {type(module)}.")
+    outputs = model.output_modules
+    if any(isinstance(out, EnergyHessianOutput) for out in outputs):
+        raise ValueError("Model already has an EnergyHessianOutput.")
+    index = _force_index(model)
+    if index is None:
+        raise ValueError("EnergyHessianOutput requires an atomic force-producing output.")
+    _enable_position_gradients(model)
+    # During fine-tuning an appended head leaves the indices of calibrated
+    # parameters unchanged, matching the Hydra preset on checkpoint resume.
+    outputs.insert(len(outputs) if append else index + 1, module.train(model.training))
+    return model
+
+
+def configure_distillation_outputs(model, model_config):
+    """Attach explicitly requested auxiliary heads to a loaded student."""
+    from hydra.utils import instantiate
+    from curator.layer import EnergyGradientOutput, EnergyHessianOutput, FeatureProjection, GradientOutput
+
+    configs = model_config.get("output_modules") or []
+    if isinstance(configs, (DictConfig, dict)):
+        configs = configs.values()
+    for cfg in configs:
+        if not hasattr(cfg, "get"):
+            continue
+        kind = str(cfg.get("_target_", "")).rsplit(".", 1)[-1]
+        if kind not in {"EnergyHessianOutput", "EnergyGradientOutput", "FeatureProjection"}:
+            continue
+        outputs = model.output_modules
+        if kind == "EnergyHessianOutput":
+            current = next((m for m in outputs if isinstance(m, EnergyHessianOutput)), None)
+            if current is None:
+                add_hessian_output(model, instantiate(cfg, _convert_="all"), append=True)
+            elif not set(cfg.get("model_outputs") or [properties.energy_hessian]) <= set(current.model_outputs):
+                raise ValueError(
+                    "The checkpoint has a different EnergyHessianOutput. "
+                    "Use model_path.mode=weights to select another Hessian task."
+                )
+        elif kind == "EnergyGradientOutput":
+            index = _force_index(model)
+            if index is None or isinstance(outputs[index], GradientOutput):
+                raise ValueError(
+                    "Energy gradient supervision needs direct forces. Select "
+                    "model_path.transform=[direct_force] or use model_path.mode=weights."
+                )
+            _enable_position_gradients(model)
+            if not any(isinstance(m, EnergyGradientOutput) for m in outputs):
+                outputs.append(instantiate(cfg, _convert_="all").train(model.training))
+        elif not any(isinstance(m, FeatureProjection) for m in outputs):
+            projection = instantiate(cfg, _convert_="all")
+            width = getattr(model.representation, "num_features", None)
+            if width and projection.linear.in_features != width:
+                raise ValueError(
+                    f"Set model.representation.num_features={width} to match the student checkpoint."
+                )
+            outputs.append(projection.train(model.training))
+
+
 def prepare_teacher_model_for_offline_distillation(
     model,
     output_columns: Dict[str, str],
     *,
     projected_hessian: Optional[DictConfig] = None,
 ) -> None:
-    def projected_option(name: str, default):
-        if projected_hessian is None:
-            return default
-        if isinstance(projected_hessian, dict):
-            return projected_hessian.get(name, default)
-        return OmegaConf.select(projected_hessian, name, default=default)
-
-    hessian_outputs_requested = [
-        properties.energy_hessian,
-        properties.energy_hessian_projected,
-        properties.energy_hessian_probe_vectors,
-    ]
-    requested_hessian_outputs = [
-        key for key in hessian_outputs_requested if key in output_columns
-    ]
-    # Internal representation features are normally omitted by extract_outputs.
-    # Do not expose arbitrary missing labels from the teacher input as predictions.
+    # Internal features are normally omitted by extract_outputs. Avoid
+    # exposing arbitrary missing labels from the teacher input as predictions.
     if (properties.node_final_feature in output_columns
             and properties.node_final_feature not in model.model_outputs):
         model.model_outputs = [*model.model_outputs, properties.node_final_feature]
-    if not requested_hessian_outputs:
+
+    requested = [key for key in (properties.energy_hessian, properties.energy_hessian_projected,
+                                properties.energy_hessian_probe_vectors) if key in output_columns]
+    if not requested:
         return
-    if any(
-        not hasattr(model, attr) for attr in ("output_modules", "model_outputs", "register_callbacks")
-    ):
-        raise TypeError(
-            "Offline Hessian distillation requires teacher models with mutable output modules."
-        )
-    from curator.layer import EnergyHessianOutput, GradientOutput, PairwiseDistance
+    if any(not hasattr(model, attr) for attr in ("output_modules", "model_outputs", "register_callbacks")):
+        raise TypeError("Offline Hessian distillation requires teacher models with mutable output modules.")
+    from curator.layer import EnergyHessianOutput, GradientOutput
 
-    # Hessian distill needs forces differentiable w.r.t. positions.
-    # Direct-force teachers need both switches on; energy teachers also work with these defaults.
-    pairwise_module = None
-    for module in getattr(model, "input_modules", []):
-        if isinstance(module, PairwiseDistance):
-            pairwise_module = module
-            break
-    if pairwise_module is None:
-        log.warning("Hessian distill requested, but teacher model has no PairwiseDistance input module.")
+    _enable_position_gradients(model, required=False)
+    outputs = model.output_modules
+    force_index = _force_index(model)
+    if force_index is None and properties.forces not in model.model_outputs:
+        force_index = len(outputs)
+        outputs.append(GradientOutput(grad_on_edge_diff=False, grad_on_positions=True).train(model.training))
+    if force_index is not None and isinstance(outputs[force_index], GradientOutput):
+        # Keep an edge derivative path for teachers that also emit strain
+        # or edge outputs. PairwiseDistance already connects edges to positions.
+        gradient = outputs[force_index]
+        if not set(gradient.model_outputs).intersection(
+            {properties.stress, properties.virial, properties.edge_forces}
+        ):
+            gradient.grad_on_edge_diff = False
+            gradient.grad_on_positions = True
+
+    hessian = next((m for m in outputs if isinstance(m, EnergyHessianOutput)), None)
+    if hessian is None:
+        hessian = EnergyHessianOutput(model_outputs=requested)
+        outputs.insert(len(outputs) if force_index is None else force_index + 1, hessian.train(model.training))
     else:
-        pairwise_module.compute_distance_from_R = True
-        pairwise_module.compute_forces = True
-        log.info(
-            "Prepared Hessian distill teacher: enabled PairwiseDistance("
-            "compute_distance_from_R=True, compute_forces=True)."
-        )
+        # A training-only student may subsequently become an evaluation-mode teacher.
+        hessian.only_train = False
+        hessian.update_model_outputs([key for key in requested if key not in hessian.model_outputs])
+    hessian.vectorize = False
+    if properties.energy_hessian_projected in requested:
+        options = projected_hessian or {}
+        hessian.num_probes = options.get("num_probes")
+        hessian.normalize_probes = bool(options.get("normalize", False))
+        hessian.probe_distribution = str(options.get("distribution", "gaussian"))
 
-    gradient_module = None
-    gradient_index = None
-    for i, module in enumerate(model.output_modules):
-        if isinstance(module, GradientOutput) and not getattr(module, "compute_edge_forces_only", False):
-            gradient_module = module
-            gradient_index = i
-            break
-    teacher_has_forces = properties.forces in getattr(model, "model_outputs", [])
-    if gradient_module is None and not teacher_has_forces:
-        insert_at = len(model.output_modules)
-        model.output_modules.insert(
-            insert_at,
-            GradientOutput(
-                grad_on_edge_diff=False,
-                grad_on_positions=True,
-                model_outputs=[properties.forces],
-            )
-        )
-        gradient_index = insert_at
-        log.info("Prepared Hessian distill teacher: inserted GradientOutput for force derivatives.")
-    elif gradient_module is None:
-        log.info("Prepared Hessian distill teacher: using teacher-provided forces without GradientOutput.")
-    elif gradient_module is not None:
-        gradient_module.grad_on_edge_diff = False
-        gradient_module.grad_on_positions = True
-        if properties.forces not in gradient_module.model_outputs:
-            gradient_module.update_model_outputs(properties.forces)
-        log.info("Prepared Hessian distill teacher: configured existing GradientOutput for position forces.")
-
-    hessian_module = None
-    for module in model.output_modules:
-        if isinstance(module, EnergyHessianOutput):
-            hessian_module = module
-            break
-    if hessian_module is None:
-        insert_at = len(model.output_modules) if gradient_index is None else gradient_index + 1
-        model.output_modules.insert(
-            insert_at,
-            EnergyHessianOutput(model_outputs=requested_hessian_outputs),
-        )
-        hessian_module = model.output_modules[insert_at]
-    else:
-        missing_hessian_outputs = [
-            key for key in requested_hessian_outputs
-            if key not in hessian_module.model_outputs
-        ]
-        if missing_hessian_outputs:
-            hessian_module.update_model_outputs(missing_hessian_outputs)
-    hessian_module.vectorize = False
-    if properties.energy_hessian_projected in requested_hessian_outputs:
-        hessian_module.num_probes = projected_option("num_probes", None)
-        hessian_module.normalize_probes = bool(projected_option("normalize", False))
-        hessian_module.probe_distribution = str(projected_option("distribution", "gaussian"))
 
 # Collect the mapping of student properties to teacher properties from the distillation outputs.
 def collect_distill_output_columns(outputs: Optional[DictConfig]) -> Dict[str, str]:

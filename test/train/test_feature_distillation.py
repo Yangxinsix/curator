@@ -192,6 +192,15 @@ def test_feature_config_online_exposes_teacher_without_gradients(monkeypatch):
     assert x.grad is None
     assert student.grad.abs().sum() > 0
     assert properties.node_final_feature in teacher.model_outputs
+    # A live teacher held only by a loss must not inflate or constrain a
+    # student's checkpoints. This local class cannot be pickled.
+    import io
+    buffer = io.BytesIO()
+    torch.save(output, buffer)
+    buffer.seek(0)
+    restored = torch.load(buffer, weights_only=False)
+    assert not restored._teacher_state
+    assert output._teacher_state["model"] is teacher
 
 
 def test_offline_painn_features_match_online_teacher_across_frame_sizes(tmp_path):
@@ -243,5 +252,6 @@ def test_offline_painn_features_match_online_teacher_across_frame_sizes(tmp_path
     loss.backward()
     projection = next(m for m in student.output_modules if isinstance(m, FeatureProjection))
     assert projection.linear.weight.grad.abs().sum() > 0
+    assert properties.node_feature_distill not in student.eval()(batch)
     with pytest.raises(ValueError, match="task.teacher_node_features"):
         output.calculate_loss({properties.node_feature_distill: expected.T}, batch)

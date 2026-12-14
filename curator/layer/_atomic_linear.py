@@ -18,6 +18,7 @@ class FeatureProjection(torch.nn.Module):
         out_features: int,
         input_key: str = properties.node_final_feature,
         output_key: str = properties.node_feature_distill,
+        only_train: bool = False,
     ) -> None:
         super().__init__()
         if min(in_features, out_features) < 1:
@@ -25,9 +26,12 @@ class FeatureProjection(torch.nn.Module):
         self.linear = torch.nn.Linear(in_features, out_features)
         self.input_key = input_key
         self.output_key = output_key
+        self.only_train = bool(only_train)
         self.model_outputs = [output_key]
 
     def forward(self, data: properties.Type) -> properties.Type:
+        if getattr(self, "only_train", False) and not self.training:
+            return data
         if self.input_key not in data:
             raise KeyError(f"Student representation did not provide '{self.input_key}'.")
         data[self.output_key] = self.linear(data[self.input_key])
