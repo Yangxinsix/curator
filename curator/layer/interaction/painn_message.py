@@ -15,7 +15,7 @@ except ImportError:
 class PainnMessage(Interaction):
     """Message function"""
     def __init__(
-        self, 
+        self,
         num_features: int,
         num_basis: int,
         cutoff: float,
@@ -31,7 +31,7 @@ class PainnMessage(Interaction):
         cutoff_before_filter: bool = False,
     ):
         super().__init__()
-        
+
         self.num_basis = num_basis
         self.num_features = num_features
         self.cutoff = cutoff
@@ -40,20 +40,20 @@ class PainnMessage(Interaction):
         self.message_vector_scale = float(message_vector_scale)
         self.scalar_norm = nn.Identity() if scalar_norm is None else scalar_norm
         self.cutoff_before_filter = bool(cutoff_before_filter)
-        
+
         if cutoff_fn is None:
             cutoff_fn = CosineCutoff(cutoff=self.cutoff)
         if radial_basis is None:
             radial_basis = SineBasis(cutoff=self.cutoff, num_basis=self.num_basis)
         self.cutoff_fn = cutoff_fn
         self.radial_basis = radial_basis
-        
+
         self.scalar_message_mlp = nn.Sequential(
             ScalarLinear(num_features, num_features, bias=True),
             nn.SiLU() if activation is None else activation,
             ScalarLinear(num_features, num_features * 3, bias=True),
         )
-        
+
         self.filter_layer = ScalarLinear(num_basis, num_features * 3, bias=True)
         if linear_initializer is not None:
             for layer in (self.scalar_message_mlp[0], self.scalar_message_mlp[2], self.filter_layer):
@@ -122,7 +122,7 @@ class PainnMessage(Interaction):
         return torch.cat([residual_scalar, residual_vector], dim=-1)
 
     def forward(
-        self, 
+        self,
         node_feat,
         edge_idx,
         edge_dist,

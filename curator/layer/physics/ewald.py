@@ -116,7 +116,7 @@ class EwaldSummation(nn.Module):
         """
         Compute the real-space (short-range) part of the Ewald sum:
 
-            E_real = (1/2) sum_{i != j} sum_{n in images} 
+            E_real = (1/2) sum_{i != j} sum_{n in images}
                        q_i q_j erfc(alpha * r_nij) / r_nij
 
         Neighbor list is obtained from elsewhere
@@ -140,7 +140,7 @@ class EwaldSummation(nn.Module):
         return 2.0 * math.pi / volume
 
     def reciprocal_space_energy(
-        self, 
+        self,
         cell,
         num_atoms,
         positions,
@@ -189,8 +189,8 @@ class EwaldSummation(nn.Module):
 
         E_recip = torch.stack(E_recip_list)
         return E_recip * self.CONV_FACT
-    
-    def self_energy(self, atomic_charges) -> torch.Tensor: 
+
+    def self_energy(self, atomic_charges) -> torch.Tensor:
         """
         Self-energy correction:
 
@@ -280,7 +280,7 @@ class EwaldSummation(nn.Module):
     def get_reciprocal_k_vectors(cell: torch.Tensor, k_cut: float):
         """
         Generate all reciprocal vectors k = n @ B such that |k| <= k_cut.
-        
+
         Parameters
         ----------
         cell : torch.Tensor, shape (3, 3)
