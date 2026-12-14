@@ -21,7 +21,9 @@ def _active_nodes(data: properties.Type) -> Optional[torch.Tensor]:
 
 class EwaldSummation(nn.Module):
     """
-    Calculate Ewald summation given atomic charges.
+    Three-dimensional Ewald energy for fixed point charges, in eV.
+    Set ``neutralizing_background=True`` for a charged periodic cell with a
+    uniform compensating background. Older Curator models omit this term.
     """
     __constants__ = ["CONV_FACT"]
     CONV_FACT = 1e10 * constants.e / (4 * math.pi * constants.epsilon_0)        # convert units to eV
@@ -31,6 +33,7 @@ class EwaldSummation(nn.Module):
         k_cutoff=None,
         alpha=0.4,
         acc_factor=12.0,
+        neutralizing_background: bool = False,
         *args,
         **kwargs,
     ):
@@ -40,6 +43,12 @@ class EwaldSummation(nn.Module):
         self.alpha = alpha
         self.cutoff = cutoff or self.accf / self.alpha
         self.k_cutoff = float(k_cutoff or 2 * self.alpha * self.accf)
+        self.neutralizing_background = neutralizing_background
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if not hasattr(self, "neutralizing_background"):
+            self.neutralizing_background = False
 
     def forward(self, data: properties.Type, ewald_kernel: Optional[torch.Tensor] = None) -> torch.Tensor:
         if properties.cell not in data:
@@ -64,7 +73,30 @@ class EwaldSummation(nn.Module):
         )
         local = scatter_add(real + self.self_energy(charges), data[properties.image_idx],
                             dim=0, dim_size=counts.numel())
+        if self.neutralizing_background:
+            valid = counts > 0
+            if "graph_mask" in data:
+                valid = valid & data["graph_mask"]
+            local = local + self.background_energy(data[properties.cell], data[properties.image_idx],
+                                                   charges, valid)
         return local + reciprocal
+
+    def background_energy(
+        self, cell: torch.Tensor, image_idx: torch.Tensor, atomic_charges: torch.Tensor,
+        valid: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Uniform background for each active cell with the zero mode omitted."""
+        cell = cell.reshape(-1, 3, 3)
+        if not self.neutralizing_background:
+            return cell.new_zeros(cell.shape[0])
+        if valid is not None:
+            eye = torch.eye(3, dtype=cell.dtype, device=cell.device)
+            cell = torch.where(valid[:, None, None], cell, eye)
+        volume = torch.linalg.det(cell).abs()
+        total = scatter_add(atomic_charges, image_idx, dim=0, dim_size=cell.shape[0])
+        if valid is not None:
+            total = torch.where(valid, total, 0.0)
+        return -math.pi * self.CONV_FACT * total.square() / (2.0 * self.alpha**2 * volume)
 
     def _screened_inverse(self, distances: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
         # Dummy self edges can be exactly zero. Mask before division, since
@@ -237,6 +269,9 @@ class EwaldSummation(nn.Module):
                 dtype=edge_dist.dtype,
                 device=edge_dist.device,
             ) * (-2.0 * self.alpha / math.sqrt(math.pi))
+            if self.neutralizing_background:
+                # 0.5 q.T @ K_bg @ q = -pi Q^2 / (2 alpha^2 V).
+                kernel_matrix = kernel_matrix - p / (2.0 * self.alpha**2)
             kernel_list.append(kernel_matrix * self.CONV_FACT)
 
         return kernel_list
@@ -244,7 +279,7 @@ class EwaldSummation(nn.Module):
     @staticmethod
     def get_reciprocal_k_vectors(cell: torch.Tensor, k_cut: float):
         """
-        Generate all reciprocal vectors k = B @ n such that |k| <= k_cut.
+        Generate all reciprocal vectors k = n @ B such that |k| <= k_cut.
         
         Parameters
         ----------
@@ -261,12 +296,10 @@ class EwaldSummation(nn.Module):
             Squared magnitudes of the returned k_vectors.
         """
 
-        recip_cell = 2.0 * math.pi * torch.inverse(cell).T
-        
-        # 1. Estimate max integer index n_max to capture all k up to k_cut
-        #    We'll use the minimum norm of B's columns as a guide.
-        b_col_norms = torch.norm(recip_cell, dim=0)  # length of each reciprocal-lattice vector
-        n_range_list = torch.ceil(k_cut / b_col_norms).long()
+        # With lattice vectors as rows, n_i = a_i dot k / (2 pi).
+        # This bound keeps all modes even for strongly skew cells.
+        recip_cell = 2.0 * math.pi * torch.linalg.inv(cell).T
+        n_range_list = torch.ceil(k_cut * torch.linalg.vector_norm(cell, dim=1) / (2.0 * math.pi)).long()
         n_range = [torch.arange(-n, n + 1, device=cell.device, dtype=cell.dtype) for n in n_range_list]
 
         # 2. Build integer grid: n_x, n_y, n_z in [-n_max, ..., n_max]
@@ -275,9 +308,9 @@ class EwaldSummation(nn.Module):
         ny_flat = ny.flatten()
         nz_flat = nz.flatten()
 
-        # 3. Convert (n_x, n_y, n_z) -> k = B @ n
-        n_xyz = torch.stack([nx_flat, ny_flat, nz_flat], dim=0)  # (3, N^3)
-        k_matrix = (recip_cell @ n_xyz).T  # (N^3, 3)
+        # 3. Convert (n_x, n_y, n_z) -> k = n @ B
+        n_xyz = torch.stack([nx_flat, ny_flat, nz_flat], dim=1)  # (N^3, 3)
+        k_matrix = n_xyz @ recip_cell
 
         # 4. Compute squared magnitude and filter by k_cut and exclude k=0
         k_sq_full = (k_matrix**2).sum(dim=1)
