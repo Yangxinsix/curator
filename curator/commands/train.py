@@ -64,6 +64,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         apply_model_transforms,
         convert_model_wrapper,
         load_pretrained_weights_from_model,
+        restore_checkpoint_force_output,
     )
     from ..model.external import (
         format_external_model_spec,
@@ -240,7 +241,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         else:
             model = instantiate_model(config.model)
         return LoadedModel(
-            model=model,
+            model=restore_checkpoint_force_output(model, checkpoint_data),
             resume_from=model_path,
             wrapper_from_checkpoint=wrapper_from_checkpoint,
         )
@@ -272,6 +273,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
             if wrapper_from_checkpoint is not None:
                 model = convert_model_wrapper(model, wrapper_from_checkpoint, target_dtype=build_dtype)
                 model = mark_external_checkpoint_metadata(model, external_spec)
+            model = restore_checkpoint_force_output(model, checkpoint_data)
             model.load_state_dict(
                 checkpoint_state_dict(checkpoint_data, context="external model reconstruction"),
                 strict=True,
@@ -301,6 +303,7 @@ def _load_model(config: DictConfig, *, build_dtype=None) -> LoadedModel:
         model = instantiate_model(config_context.model)
         if wrapper_from_checkpoint is not None:
             model = convert_model_wrapper(model, wrapper_from_checkpoint, target_dtype=build_dtype)
+        model = restore_checkpoint_force_output(model, checkpoint_data)
         model.load_state_dict(
             checkpoint_state_dict(checkpoint_data, context="native model reconstruction"),
             strict=False,

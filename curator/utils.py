@@ -134,7 +134,7 @@ def load_trained_model(
     from curator.layer.wrappers import get_config_wrapper_config, get_model_wrapper_config
     from curator.layer.wrappers.utils import temporary_default_dtype
     from curator.model.checkpoint_upgrade import _register_legacy_outputspec, _upgrade_legacy_checkpoint_model
-    from curator.model.conversion import convert_model_wrapper
+    from curator.model.conversion import convert_model_wrapper, restore_checkpoint_force_output
     from curator.model.external import is_external_model_spec, load_external_model
 
     model_file = Path(model_file)
@@ -252,6 +252,7 @@ def load_trained_model(
 
     if stored_wrapper is not None:
         model = convert_model_wrapper(model, stored_wrapper, target_dtype=saved_dtype)
+    model = restore_checkpoint_force_output(model, obj)
     if is_external:
         model._curator_external_model_spec = external_spec
         model._curator_checkpoint_save_mode = "state_dict"

@@ -49,3 +49,44 @@ def test_deploy_retains_bound_force_policy(selection):
     model = instantiate(cfg.model)
     assert _disable_internal_neighborlists(model) == 1
     assert model.input_modules[0].compute_forces == (selection == "gradient")
+
+
+def test_state_only_checkpoint_restores_transformed_direct_head(tmp_path):
+    from omegaconf import OmegaConf
+
+    from curator.commands.train import _load_model
+    from curator.layer import DirectForceOutput
+    from curator.model import LitNNP
+    from curator.model.conversion import transform_model_to_direct_force
+    from curator.utils import load_trained_model
+
+    cfg = OmegaConf.create({
+        "data": None,
+        "model": {
+            "_target_": "curator.model.NeuralNetworkPotential",
+            "representation": {
+                "_target_": "curator.model.Painn",
+                "num_interactions": 1, "num_features": 8, "cutoff": 4.0,
+            },
+            "input_modules": [{"_target_": "curator.layer.PairwiseDistance"}],
+            "output_modules": [{"_target_": "curator.layer.GradientOutput"}],
+        },
+    })
+    model = transform_model_to_direct_force(instantiate(cfg.model))
+    task = LitNNP(model, [], torch.optim.Adam, save_entire_model=False)
+    task.save_configuration(cfg)
+    checkpoint = {"state_dict": task.state_dict()}
+    task.on_save_checkpoint(checkpoint)
+    assert "model" not in checkpoint
+    path = tmp_path / "direct.ckpt"
+    torch.save(checkpoint, path)
+    cfg.model_path = {"path": str(path), "mode": "model"}
+    for loaded in (load_trained_model(path, device="cpu"), _load_model(cfg).model):
+        assert isinstance(loaded.output_modules[0], DirectForceOutput)
+        torch.testing.assert_close(loaded.state_dict(), model.state_dict())
+    cfg.model_path.mode = "resume"
+    assert isinstance(_load_model(cfg).model.output_modules[0], DirectForceOutput)
+    del checkpoint["state_dict"][next(k for k in checkpoint["state_dict"] if ".head." in k)]
+    torch.save(checkpoint, path)
+    with pytest.raises(ValueError, match="Cannot restore direct force head"):
+        load_trained_model(path, device="cpu")

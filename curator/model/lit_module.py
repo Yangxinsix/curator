@@ -24,7 +24,7 @@ from curator.model.base import (
     ParameterGroup,
     collect_unique_parameters,
 )
-from curator.layer import PainnUpdate
+from curator.layer import DirectForceOutput, PainnUpdate
 from curator.layer.wrappers import collect_adapter_parameter_groups, get_model_wrapper_config
 
 class LitNNP(pl.LightningModule):
@@ -498,6 +498,10 @@ class LitNNP(pl.LightningModule):
             checkpoint["pending_microbatches"] = len(self._pending_batches)
         checkpoint['data_params'] = self.config.data
         checkpoint['model_params'] = self.config.model
+        if any(isinstance(m, DirectForceOutput) for m in getattr(self.model, "output_modules", ())):
+            # A runtime transform can replace GradientOutput after Hydra built
+            # the source config. Reconstruct that replacement before loading.
+            checkpoint["force_output_strategy"] = "direct"
         if hasattr(self.model, "energy_derivative_scaling_version"):
             checkpoint["energy_derivative_scaling_version"] = self.model.energy_derivative_scaling_version
         checkpoint['wrapper_config'] = get_model_wrapper_config(self.model).to_dict()
