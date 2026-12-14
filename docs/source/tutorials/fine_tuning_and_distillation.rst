@@ -205,6 +205,33 @@ appropriate only when the model built by the CURATOR config is structurally
 compatible with the source tensors.
 
 
+MatGL defaults to a differentiable potential. To train its native PyTorch
+linear layers with LoRA, use the standard wrapper settings and keep the
+default wrapper backend. The MatGL graph backend is set separately in the
+model spec.
+
+.. code-block:: yaml
+
+   model_path: "matgl:TensorNet?calc_stresses=true"
+   wrapper:
+     adapter: lora
+     lora_rank: 4
+     lora_alpha: 4.0
+     lora_freeze_base: true
+     lora_target_groups: [readout]
+
+The MatGL adapter targets the readout by default. You can also select
+``[backbone]`` or ``[backbone, readout]``. With ``lora_freeze_base: true``,
+the entire pretrained MatGL representation stays frozen while its LoRA
+parameters train. Keep the original model resource reachable when reloading
+a fine-tuned checkpoint.
+
+For inference through MatGL's ASE ``PESCalculator``, use
+``matgl:TensorNet?as_calculator=true``. This mode returns stress in
+eV/Å³ by default. Add ``&calc_stresses=false`` to skip stress computation.
+Use the differentiable path for training, feature extraction and Hessians.
+
+
 Knowledge distillation
 ----------------------
 

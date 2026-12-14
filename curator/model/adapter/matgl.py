@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Optional
 
@@ -13,7 +14,7 @@ from curator.data import properties
 from curator.data.properties import HeadConfig
 from curator.layer import GlobalRescaleShift
 from curator.layer.wrappers.config import WrapperConfig
-from curator.model.base import NeuralNetworkPotential
+from curator.model.base import NeuralNetworkPotential, ParameterGroup, collect_unique_parameters
 from curator.model.utils import (
     batch_to_atoms,
     bind_target_layer_aliases,
@@ -22,6 +23,7 @@ from curator.model.utils import (
     split_batch_structures,
 )
 
+from .ase import ASECalculatorAdapter
 from .utils import (
     ExternalModelSpec,
     build_representation,
@@ -30,6 +32,10 @@ from .utils import (
     register_adapter_loader,
 )
 
+
+_READOUT_NAMES = (
+    "final_layer", "readout", "readout_layer", "output_layer", "output_layers", "energy_readout", "energy_head",
+)
 
 _MATGL_MODEL_ALIASES = {
     "M3GNet": "M3GNet-PES-MatPES-PBE-2025.2",
@@ -122,6 +128,33 @@ class _MatGLAtoms2GraphFallback:
         )
 
 
+def _configure_potential(
+    model: nn.Module, *, use_potential: bool, calc_forces: bool, calc_stresses: bool, calc_hessian: bool,
+) -> tuple[nn.Module | None, list[str]]:
+    from matgl.apps.pes import Potential
+
+    outputs = [properties.energy]
+    if isinstance(model, Potential):
+        potential = model
+        potential.calc_forces = calc_forces
+        potential.calc_stresses = calc_stresses
+        potential.calc_hessian = calc_hessian
+    elif use_potential:
+        potential = Potential(
+            model=model, calc_forces=calc_forces, calc_stresses=calc_stresses, calc_hessian=calc_hessian,
+        )
+    else:
+        return None, outputs
+
+    if calc_forces:
+        outputs.append(properties.forces)
+    if calc_stresses:
+        outputs.append(properties.stress)
+    if calc_hessian:
+        outputs.append(properties.energy_hessian)
+    return potential, outputs
+
+
 class MatGLAdapter(nn.Module):
     """Adapter that lets MatGL models run on CURATOR atoms batches."""
 
@@ -140,34 +173,11 @@ class MatGLAdapter(nn.Module):
         self.target_layer = target_layer
         self.model = model
 
-        from matgl.apps.pes import Potential
-
-        if isinstance(model, Potential):
-            self.potential = model
-            self.core_model = model.model
-        elif use_potential:
-            self.potential = Potential(
-                model=model,
-                calc_forces=calc_forces,
-                calc_stresses=calc_stresses,
-                calc_hessian=calc_hessian,
-            )
-            self.core_model = self.potential.model
-        else:
-            self.potential = None
-            self.core_model = model
-
-        if self.potential is not None:
-            self.potential.calc_forces = calc_forces
-            self.potential.calc_stresses = calc_stresses
-            self.potential.calc_hessian = calc_hessian
-        self.model_outputs = [properties.energy]
-        if self.potential is not None and calc_forces:
-            self.model_outputs.append(properties.forces)
-        if self.potential is not None and calc_stresses:
-            self.model_outputs.append(properties.stress)
-        if self.potential is not None and calc_hessian:
-            self.model_outputs.append(properties.energy_hessian)
+        self.potential, self.model_outputs = _configure_potential(
+            model, use_potential=use_potential, calc_forces=calc_forces,
+            calc_stresses=calc_stresses, calc_hessian=calc_hessian,
+        )
+        self.core_model = self.potential.model if self.potential is not None else model
 
         element_types = getattr(self.core_model, "element_types", None)
         cutoff = getattr(self.core_model, "cutoff", None)
@@ -175,7 +185,8 @@ class MatGLAdapter(nn.Module):
             raise ValueError("MatGL model must define 'element_types' and 'cutoff'.")
         if self.backend not in {"DGL", "PYG"}:
             raise ValueError(f"Unsupported MatGL backend: {self.backend}")
-        self.graph_converter = self._build_graph_converter(tuple(element_types), float(cutoff))
+        self.species = tuple(element_types)
+        self.graph_converter = self._build_graph_converter(self.species, float(cutoff))
         self.cutoff = float(cutoff)
         self.representation = build_representation(float(cutoff))
         type_map = torch.full((119,), -1, dtype=torch.long)
@@ -185,9 +196,34 @@ class MatGLAdapter(nn.Module):
         target_module = resolve_target_layer(
             self.core_model,
             target_layer,
-            ("final_layer", "readout"),
+            _READOUT_NAMES,
         )
         bind_target_layer_aliases(self, target_layer, target_module)
+
+    def _readouts(self) -> list[nn.Module]:
+        modules = [self.readout, *(getattr(self.core_model, name, None) for name in _READOUT_NAMES)]
+        return list(dict.fromkeys(module for module in modules if isinstance(module, nn.Module)))
+
+    def parameter_groups(self) -> list[ParameterGroup]:
+        seen: set[int] = set()
+        readout = collect_unique_parameters(self._readouts(), seen=seen)
+        backbone = collect_unique_parameters([self], seen=seen)
+        return [
+            ParameterGroup(name=name, params=params)
+            for name, params in (("backbone", backbone), ("readout", readout))
+            if params
+        ]
+
+    def clone_with_wrappers(self, model: NeuralNetworkPotential, cfg: WrapperConfig) -> NeuralNetworkPotential:
+        """Keep the pretrained graph and its readout aliases tied together."""
+        from ._linear_lora import configure_linear_lora
+
+        if cfg.backend != "e3nn":
+            raise ValueError("Use the default wrapper.backend and select the MatGL graph backend in the model spec.")
+        clone = deepcopy(model)
+        rep = clone.representation
+        configure_linear_lora(clone, rep, rep._readouts(), cfg)
+        return clone
 
     def _build_graph_converter(self, element_types: tuple[str, ...], cutoff: float):
         try:
@@ -195,9 +231,12 @@ class MatGLAdapter(nn.Module):
                 from matgl.ext._ase_dgl import Atoms2Graph
             else:
                 try:
-                    from matgl.ext._ase_pyg import Atoms2Graph
-                except ModuleNotFoundError:
-                    from matgl.ext._ase import Atoms2Graph
+                    from matgl.ext.ase import Atoms2Graph
+                except ImportError:
+                    try:
+                        from matgl.ext._ase_pyg import Atoms2Graph
+                    except ModuleNotFoundError:
+                        from matgl.ext._ase import Atoms2Graph
             return Atoms2Graph(element_types, cutoff)
         except Exception:
             return _MatGLAtoms2GraphFallback(element_types, cutoff, self.backend)
@@ -303,11 +342,36 @@ def _load_matgl(spec: ExternalModelSpec, device: Optional[torch.device]) -> nn.M
     target_layer = spec.params.get("target_layer", "final_layer")
     use_potential = parse_bool(spec.params.get("use_potential"), True)
     calc_forces = parse_bool(spec.params.get("calc_forces"), True)
-    calc_stresses = parse_bool(spec.params.get("calc_stresses"), False)
+    as_calculator = parse_bool(spec.params.get("as_calculator"), False)
+    calc_stresses = parse_bool(spec.params.get("calc_stresses"), as_calculator)
     calc_hessian = parse_bool(spec.params.get("calc_hessian"), False)
 
-    matgl.set_backend(backend)
+    if backend not in {"PYG", "DGL"}:
+        raise ValueError(f"Unsupported MatGL backend: {backend}")
+    major = str(getattr(matgl, "__version__", "")).partition(".")[0]
+    if (major.isdigit() and int(major) >= 4) or not hasattr(matgl, "set_backend"):
+        if backend == "DGL":
+            raise ValueError("The installed MatGL version only supports the PyG backend.")
+    else:
+        matgl.set_backend(backend)
+    if as_calculator and calc_hessian:
+        raise ValueError("MatGL Hessian output requires as_calculator=false.")
     model = matgl.load_model(_matgl_resource(spec.resource))
+    if as_calculator:
+        from matgl.ext.ase import PESCalculator
+
+        potential, outputs = _configure_potential(
+            model, use_potential=use_potential, calc_forces=calc_forces,
+            calc_stresses=calc_stresses, calc_hessian=False,
+        )
+        if potential is None:
+            raise ValueError("MatGL PESCalculator requires a Potential or use_potential=true.")
+        potential.to(device or torch.device("cpu")).eval()
+        calculator = PESCalculator(potential=potential, stress_unit="eV/A3")
+        adapter = ASECalculatorAdapter(calculator, cutoff=potential.model.cutoff, model_outputs=outputs)
+        adapter.species = tuple(potential.model.element_types)
+        return adapter.eval()
+
     adapter = MatGLAdapter(
         model=model,
         backend=backend,
