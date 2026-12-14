@@ -36,6 +36,9 @@ from .nonlinearities import ShiftedSoftPlus
 from .activation import ScaledSiLU
 from .norm import safe_norm
 from .gated_equivariant import GatedEquivariantBlock
+from .initialization import reset_linear
+from .residual import ResidualAdd
+from .variance_scale import VarianceScale
 
 # Message passing and physical energy terms
 from . import interaction, physics
@@ -113,6 +116,7 @@ __all__ = [
     "AtomwiseLinear", "AtomwiseNonLinear", "AtomwiseNN", "Dense", "MACEAtomwiseNN",
     "MultiDomainAtomwiseNN", "MultiDomainMACEAtomwiseNN", "AtomwiseReduce",
     "MACEReadoutAdapter", "ShiftedSoftPlus", "ScaledSiLU", "safe_norm", "GatedEquivariantBlock",
+    "reset_linear", "ResidualAdd", "VarianceScale",
     "DirectForceOutput", "ForceOutput", "IrrepsForceHead", "ScalarVectorForceHead",
     "ConvNetLayer", "EquivariantProductBasisBlock", "InteractionLayer", "PainnMessage",
     "PainnUpdate", "RealAgnosticDensityInteractionBlock", "RealAgnosticDensityResidualInteractionBlock",
