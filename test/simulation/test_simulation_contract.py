@@ -336,3 +336,31 @@ def test_torchsim_batched_virials_are_divided_by_per_frame_volume():
     torch.testing.assert_close(result["stress"][0], -2.0 * torch.ones(3, 3))
     torch.testing.assert_close(result["stress"][1], -0.25 * torch.ones(3, 3))
     assert CuratorTorchSimAdapter._resolve_dtype("float64") is torch.float64
+
+
+def test_torchsim_recipe_reads_state_without_attaching_an_ase_calculator(tmp_path):
+    from types import SimpleNamespace
+
+    from ase import Atoms
+    from hydra.utils import instantiate
+
+    from curator.api.config import prepare_config
+    from curator.simulate.core.context import SimContext
+
+    cfg = prepare_config(
+        "simulate", {"run_path": str(tmp_path)}, overrides=["simulator=torchsim", "device=cpu"]
+    )
+    callbacks = cfg.simulator.callbacks
+    assert not any(cb._target_.endswith(".CalculatorAssign") for cb in callbacks)
+    summary = instantiate(next(cb for cb in callbacks if cb._target_.endswith(".SimulationSummaryWriter")))
+    ctx = SimContext(atoms=Atoms("Ar"))
+    summary.on_sim_start(ctx)
+    for step in (1, 2):
+        ctx.step = step
+        ctx.state["sim_state"] = SimpleNamespace(energy=[-step], n_atoms=1)
+        summary.on_step(ctx)
+    summary.on_sim_end(ctx)
+
+    payload = json.loads((tmp_path / "simulation_summary.json").read_text())
+    assert payload["steps_completed"] == payload["callback_steps"] == 2
+    assert payload["thermo"]["epot_eV"]["last"] == -2.0
