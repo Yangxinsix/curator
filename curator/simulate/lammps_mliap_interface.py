@@ -101,6 +101,9 @@ class LAMMPS_MLIAP(MLIAPUnified):
 
             if isinstance(model, LitNNP):
                 base_model = model.model
+        from .lammps_package.export import require_conservative_forces
+
+        require_conservative_forces(base_model)
         reference_model = base_model.models[0] if isinstance(base_model, EnsembleModel) else base_model
         self.config = CURATORLammpsConfig()
         self.element_types = element_types or reference_model.representation.species

@@ -9,6 +9,17 @@ from pathlib import Path
 from .manifest import SCHEMA, VERSION, _FORMATS, _sha256, manifest_path, read_manifest
 
 
+def require_conservative_forces(model):
+    """Never silently replace an independent force prediction with edge gradients."""
+    from curator.layer import DirectForceOutput
+
+    if any(isinstance(m, DirectForceOutput) for m in model.modules()):
+        raise ValueError(
+            "LAMMPS requires conservative edge gradients. A DirectForceOutput "
+            "cannot be substituted by the energy derivative."
+        )
+
+
 def _prepare_model(model, species, head, backend, uncertainty_spec):
     import torch
     from ase.data import atomic_numbers
@@ -22,6 +33,7 @@ def _prepare_model(model, species, head, backend, uncertainty_spec):
     members = list(model.models) if isinstance(model, EnsembleModel) else [model]
     if not members or not all(isinstance(m, NeuralNetworkPotential) for m in members):
         raise TypeError("Export requires a Curator potential or ensemble, before scripting.")
+    require_conservative_forces(model)
     if any(isinstance(m, ChargeEquilibration) for m in model.modules()) or any(
         p.atomic_charge in m.model_outputs for m in members
     ):

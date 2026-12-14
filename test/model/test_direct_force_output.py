@@ -269,3 +269,46 @@ def test_mace_direct_force_uses_irreps_feature_adapter():
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+def test_direct_force_is_not_silently_replaced_by_lammps_edge_gradients():
+    from curator.commands.deploy import prepare_lammps_torchscript
+    from curator.simulate.lammps_mliap_interface import LAMMPS_MLIAP
+    from curator.simulate.lammps_package.export import _prepare_model
+
+    model = _painn_direct(GradientOutput(model_outputs=[properties.virial]))
+    with pytest.raises(ValueError, match="DirectForceOutput"):
+        prepare_lammps_torchscript(model)
+    with pytest.raises(ValueError, match="DirectForceOutput"):
+        LAMMPS_MLIAP(model, element_types=["H", "C", "O"])
+    with pytest.raises(ValueError, match="DirectForceOutput"):
+        _prepare_model(model, ["H", "C", "O"], None, "mliap", None)
+    assert not model.output_modules[1].produces_forces
+
+
+def test_direct_force_checkpoint_roundtrip_is_idempotent_and_preserves_dtype(tmp_path):
+    original = NeuralNetworkPotential(
+        Painn(1, 8, 5.),
+        [PairwiseDistance(compute_distance_from_R=True)],
+        [GradientOutput()],
+    ).double().eval()
+    direct = transform_model_to_direct_force(original)
+    assert not direct.input_modules[0].compute_forces
+    assert original.input_modules[0].compute_forces
+    assert not direct.training
+    assert all(p.dtype == torch.float64 for p in direct.parameters())
+    data = _batch(torch.tensor([[0., 0., 0.], [1.1, .2, 0.], [.1, 1., .3]], dtype=torch.float64))
+    scripted_path = tmp_path / "direct.pt"
+    torch.jit.script(direct).save(str(scripted_path))
+    with torch.no_grad():
+        expected = direct(data)
+        torch.testing.assert_close(transform_model_to_direct_force(direct)(data), expected)
+        torch.testing.assert_close(torch.jit.load(str(scripted_path))(data), expected)
+
+
+def test_scalar_only_feature_spec_rejects_direct_forces():
+    from curator.layer import ScalarVectorForceHead
+    from curator.model import ScalarVectorFeatureSpec
+
+    with pytest.raises(ValueError, match="polar-vector"):
+        ScalarVectorForceHead(ScalarVectorFeatureSpec("s", "", 4, 0))
