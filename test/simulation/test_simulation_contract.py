@@ -364,3 +364,31 @@ def test_torchsim_recipe_reads_state_without_attaching_an_ase_calculator(tmp_pat
     payload = json.loads((tmp_path / "simulation_summary.json").read_text())
     assert payload["steps_completed"] == payload["callback_steps"] == 2
     assert payload["thermo"]["epot_eV"]["last"] == -2.0
+
+
+def test_ase_calculator_adapter_can_drive_simulation_without_torch_parameters():
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+
+    from curator.model.adapter import ASECalculatorAdapter
+    from curator.simulate.core.calculator import MLCalculator
+
+    atoms = Atoms("Cu", cell=[3.6] * 3, pbc=True)
+    atoms.calc = EMT()
+    expected = atoms.get_potential_energy()
+    atoms.calc = MLCalculator(model=ASECalculatorAdapter(EMT()), device="cpu")
+    assert not atoms.calc.ase_data_reader.compute_neighbor_list
+    assert atoms.get_potential_energy() == pytest.approx(expected)
+    assert atoms.get_forces().shape == (1, 3)
+
+
+def test_mlcalculator_uses_provider_radius_instead_of_guessing_a_cutoff():
+    import torch
+
+    from curator.simulate.core.calculator import MLCalculator
+
+    model = torch.nn.Linear(1, 1)
+    model.register_buffer("r_max", torch.tensor(6.25))
+    assert MLCalculator(model, device="cpu").ase_data_reader.cutoff == 6.25
+    with pytest.raises(ValueError, match="cutoff"):
+        MLCalculator(torch.nn.Linear(1, 1), device="cpu")
