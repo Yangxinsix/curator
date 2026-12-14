@@ -90,7 +90,11 @@ def _declared_capabilities(spec: ExternalModelSpec) -> Dict[str, Optional[bool]]
     capabilities = {key: None for key in _CAPABILITY_KEYS}
     capabilities.update(_SCHEME_CAPABILITIES.get(spec.scheme, {}))
     if spec.scheme == "matgl":
-        capabilities["stress"] = parse_bool(spec.params.get("calc_stresses"), False)
+        calculator = parse_bool(spec.params.get("as_calculator"), False)
+        if calculator:
+            capabilities.update(_CALCULATOR)
+        capabilities["forces"] = parse_bool(spec.params.get("calc_forces"), True)
+        capabilities["stress"] = parse_bool(spec.params.get("calc_stresses"), calculator)
     return capabilities
 
 

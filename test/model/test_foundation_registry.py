@@ -122,3 +122,16 @@ def test_fetch_registry_alias_uses_patched_loader_and_local_hash(tmp_path, monke
     assert result["probe"]["cutoff"] == 4.2
     assert result["resource"]["sha256"] == hashlib.sha256(local.read_bytes()).hexdigest()
     assert result["alias_used"] == "alias"
+
+
+def test_matgl_calculator_registry_is_inference_only(tmp_path):
+    from curator.model.foundation import fetch_model
+
+    options = {"download": False, "out": str(tmp_path)}
+    native = fetch_model("matgl:TensorNet", require={"finetune": True}, **options)
+    assert native["ok"] and not native["capabilities"]["stress"]
+    ase = fetch_model("matgl:TensorNet?as_calculator=true", require={"finetune": True}, **options)
+    assert not ase["ok"] and ase["status"] == "unsupported_requirement"
+    assert ase["capabilities"]["stress"] and not ase["capabilities"]["features"]
+    energy = fetch_model("matgl:TensorNet?as_calculator=true&calc_forces=false&calc_stresses=false", **options)
+    assert not energy["capabilities"]["forces"] and not energy["capabilities"]["stress"]

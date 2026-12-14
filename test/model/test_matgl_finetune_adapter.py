@@ -158,3 +158,73 @@ def test_matgl_cli_load_and_prepare_preserve_float64(monkeypatch, potential, tmp
     for key, wanted in expected.state_dict().items():
         torch.testing.assert_close(actual.state_dict()[key], wanted, rtol=0, atol=0)
     assert all(parameter.dtype == torch.float64 for parameter in actual.parameters())
+
+
+def test_matgl_lora_force_update_checkpoint_and_merge(monkeypatch, potential, tmp_path):
+    from omegaconf import OmegaConf
+
+    from curator.commands.train import _load_model, _prepare_model
+    from curator.layer.wrappers import WrapperConfig, collect_adapter_parameter_groups, get_model_wrapper_config
+    from curator.model.conversion import convert_model_wrapper
+    from curator.utils import load_model
+
+    base = wrapped_model(monkeypatch, potential)
+    config = OmegaConf.create({
+        "model_path": "matgl:test-potential", "compile": False,
+        "wrapper": {"adapter": "lora", "lora_freeze_base": True, "lora_rank": 2, "lora_alpha": 2.0},
+    })
+    loaded = _load_model(config, build_dtype=torch.float64)
+    model = _prepare_model(loaded, config=config, datamodule=object(), data_dtype=torch.float64)
+    assert model.final_layer is model.representation.core_model.final_layer
+    assert model.final_layer is model.representation.readout
+    groups = {group.name: set(group.params) for group in model.representation.parameter_groups()}
+    assert groups["backbone"].isdisjoint(groups["readout"])
+    assert groups["readout"] | groups["backbone"] == set(model.representation.parameters())
+    adapters = collect_adapter_parameter_groups(model)[0].params
+    assert set(adapters) <= groups["readout"]
+    assert set(adapters) == {p for p in model.representation.parameters() if p.requires_grad}
+
+    _, batch = atoms_and_batch()
+    reference = base(deepcopy(batch))
+    prediction = model.train()(deepcopy(batch))
+    for key in (p.energy, p.forces):
+        torch.testing.assert_close(reference[key], prediction[key])
+    prediction[p.forces].square().mean().backward()
+    assert any(param.grad is not None and param.grad.norm() > 0 for param in adapters)
+    torch.optim.Adam(adapters, lr=1e-3).step()
+
+    expected = model.eval()(deepcopy(batch))
+    assert not torch.equal(reference[p.forces], expected[p.forces])
+    path = tmp_path / "lora.ckpt"
+    torch.save({
+        "external_model_spec": model._curator_external_model_spec,
+        "wrapper_config": get_model_wrapper_config(model).to_dict(),
+        "state_dict": {"model." + key: value for key, value in model.state_dict().items()},
+    }, path)
+    restored = load_model(path, device="cpu", load_compiled=False)
+    merged = convert_model_wrapper(restored, WrapperConfig())
+    assert not any("lora_" in name for name in merged.state_dict())
+    assert merged.final_layer is merged.representation.core_model.final_layer
+    for candidate in (restored, merged):
+        result = candidate.eval()(deepcopy(batch))
+        for key in (p.energy, p.forces):
+            torch.testing.assert_close(result[key], expected[key], rtol=1e-10, atol=1e-11)
+
+
+def test_matgl_ase_calculator_matches_native_stress_in_ev_per_angstrom_cubed(monkeypatch, potential):
+    from curator.model.adapter import ASECalculatorAdapter
+    from curator.simulate.core.calculator import MLCalculator
+
+    monkeypatch.setattr(matgl, "load_model", lambda resource: deepcopy(potential).float())
+    native = load_external_model("matgl:test-potential?calc_stresses=true")
+    adapter = load_external_model("matgl:test-potential?as_calculator=true", device=torch.device("cpu"))
+    assert isinstance(adapter, ASECalculatorAdapter)
+    assert adapter.representation.cutoff == native.representation.cutoff
+    atoms, batch = atoms_and_batch()
+    expected = native(deepcopy(batch))
+    actual = adapter(deepcopy(batch))
+    atoms.calc = MLCalculator(model=adapter, device="cpu")
+    np.testing.assert_allclose(atoms.get_forces(), actual[p.forces].numpy(), rtol=2e-4, atol=1e-5)
+    np.testing.assert_allclose(atoms.get_stress(), actual[p.stress][0].numpy(), rtol=2e-4, atol=1e-5)
+    for key in (p.energy, p.forces, p.stress):
+        torch.testing.assert_close(actual[key], expected[key].to(actual[key]), rtol=2e-4, atol=1e-5)
