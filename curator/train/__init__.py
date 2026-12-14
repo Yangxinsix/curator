@@ -1,4 +1,4 @@
-from .callbacks import ExponentialMovingAverage, FreezeSchedule
+from .callbacks import DistillLossWeightSchedule, ExponentialMovingAverage, FreezeSchedule
 from .losses import (
     HuberLoss,
     SpeciesBalancedLoss,
@@ -22,6 +22,7 @@ from .variance_scaling import (
 )
 
 __all__ = [
+    "DistillLossWeightSchedule",
     "ExponentialMovingAverage",
     "FreezeSchedule",
     "HuberLoss",
