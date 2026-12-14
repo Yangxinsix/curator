@@ -65,7 +65,9 @@ def _append_rows(storage: torch.Tensor, count: int, values: torch.Tensor, limit:
     return storage
 
 
-def iter_lcmd(matrix: KernelMatrix, n_train: int = 0) -> SelectionStream:
+def iter_lcmd(
+    matrix: KernelMatrix, n_train: int = 0, *, scores: list[float] | None = None,
+) -> SelectionStream:
     """LCMD's original distance-weighted largest-cluster sequence.
 
     The last ``n_train`` rows condition the selection and are never yielded.
@@ -85,17 +87,21 @@ def iter_lcmd(matrix: KernelMatrix, n_train: int = 0) -> SelectionStream:
     if not n_train:
         selected[first] = True
         distances[first] = 0
+        if scores is not None:
+            scores.append(float(diag[first]))
         yield first, column
     for step in range(1, len(diag)):
         if step < n_train:
             index = n_pool + step
         else:
             weights = torch.bincount(closest, weights=distances, minlength=step)
-            scores = torch.where(
+            priorities = torch.where(
                 weights[closest] == weights.max(), distances,
                 torch.full_like(distances, -float("inf")),
             ).masked_fill(selected, -float("inf"))
-            index = int(scores.argmax())
+            index = int(priorities.argmax())
+            if scores is not None:
+                scores.append(float(distances[index]))
             selected[index] = True
         column = _column(matrix, index, diag)
         new_distances = _distances(matrix, index, diag, column)[:n_pool]
@@ -107,7 +113,9 @@ def iter_lcmd(matrix: KernelMatrix, n_train: int = 0) -> SelectionStream:
             yield index, column
 
 
-def iter_maxdist(matrix: KernelMatrix, n_train: int = 0) -> SelectionStream:
+def iter_maxdist(
+    matrix: KernelMatrix, n_train: int = 0, *, scores: list[float] | None = None,
+) -> SelectionStream:
     """Farthest-point sequence, preserving the legacy fixed-budget objective."""
     n_pool, diag = _pool_diagonal(matrix, n_train)
     if not n_pool:
@@ -118,7 +126,9 @@ def iter_maxdist(matrix: KernelMatrix, n_train: int = 0) -> SelectionStream:
         column = _column(matrix, index, diag)
         distances = torch.minimum(distances, _distances(matrix, index, diag, column)[:n_pool])
     index = int(distances.argmax()) if n_train else int(diag.argmax())
-    for _ in range(n_pool):
+    for step in range(n_pool):
+        if scores is not None:
+            scores.append(float(distances[index] if step or n_train else diag[index]))
         selected[index] = True
         column = _column(matrix, index, diag)
         distances = torch.minimum(distances, _distances(matrix, index, diag, column)[:n_pool])
@@ -127,16 +137,21 @@ def iter_maxdist(matrix: KernelMatrix, n_train: int = 0) -> SelectionStream:
         index = int(distances.argmax())
 
 
-def _iter_cholesky(matrix: KernelMatrix, n_train: int, regularization: float, seed: int | None) -> SelectionStream:
+def _iter_cholesky(
+    matrix: KernelMatrix, n_train: int, regularization: float, seed: int | None,
+    *, absolute_ridge: float | None = None, scores: list[float] | None = None,
+) -> SelectionStream:
     n_pool, original_diag = _pool_diagonal(matrix, n_train)
-    regularization = float(regularization)
-    if not math.isfinite(regularization) or regularization < 0:
-        raise ValueError("regularization must be finite and nonnegative.")
+    regularization = _check_ridge(regularization, absolute_ridge)
     if not n_pool:
         return
     diag = original_diag.to(torch.float64)
     maximum = diag[:n_pool].max()
     scale = maximum * (diag[:n_pool] / maximum).mean() if maximum > 0 else diag.new_tensor(1.0)
+    if absolute_ridge is not None and regularization > 0:
+        regularization = float(scale.new_tensor(regularization) / scale)
+        if not math.isfinite(regularization) or regularization <= 0:
+            raise ValueError("absolute_ridge cannot be represented at this kernel scale.")
     scaled_diag = diag / scale
     residual = scaled_diag + regularization
     if not torch.isfinite(residual).all():
@@ -157,11 +172,11 @@ def _iter_cholesky(matrix: KernelMatrix, n_train: int, regularization: float, se
                 if regularization > 0:
                     raise ValueError("Regularized Cholesky encountered a nonpositive pivot.")
                 return
-            scores = residual[:n_pool].masked_fill(unavailable, 0 if generator is not None else -float("inf"))
+            priorities = residual[:n_pool].masked_fill(unavailable, 0 if generator is not None else -float("inf"))
             if generator is None:
-                index = int(scores.argmax())
+                index = int(priorities.argmax())
             else:
-                index = int(torch.multinomial(scores / scores.max(), 1, generator=generator))
+                index = int(torch.multinomial(priorities / priorities.max(), 1, generator=generator))
         pivot = residual[index]
         used[index] = True
         if pivot <= minimum[index]:
@@ -181,16 +196,37 @@ def _iter_cholesky(matrix: KernelMatrix, n_train: int, regularization: float, se
         if not torch.isfinite(residual).all() or (residual[~used] < -slack[~used]).any():
             raise ValueError("Cholesky encountered invalid conditional variances. The kernel is not PSD at this precision.")
         if step >= n_train:
+            if scores is not None:
+                adjustment = -math.log(regularization) if regularization else math.log(float(scale))
+                scores.append(math.log(float(pivot)) + adjustment)
             yield index, raw_column
 
 
-def iter_maxdet(matrix: KernelMatrix, n_train: int = 0, regularization: float = 1e-6) -> SelectionStream:
+def _check_ridge(regularization: float, absolute_ridge: float | None) -> float:
+    name = "regularization" if absolute_ridge is None else "absolute_ridge"
+    try:
+        value = float(regularization if absolute_ridge is None else absolute_ridge)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite nonnegative number.") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite nonnegative number.")
+    return value
+
+
+def iter_maxdet(
+    matrix: KernelMatrix, n_train: int = 0, regularization: float = 1e-6,
+    *, absolute_ridge: float | None = None, scores: list[float] | None = None,
+) -> SelectionStream:
     """Greedy logdet sequence with the legacy pool-mean-scaled relative ridge.
 
     Yielded columns never include the selection ridge. With zero ridge the
     stream ends at numerical rank exhaustion; positive ridge can fill the pool.
+    Set absolute_ridge in kernel units to override the relative regularization.
+    Optional scores record the marginal log determinant gains of each pick.
     """
-    yield from _iter_cholesky(matrix, n_train, regularization, None)
+    yield from _iter_cholesky(
+        matrix, n_train, regularization, None, absolute_ridge=absolute_ridge, scores=scores,
+    )
 
 
 def iter_rpcholesky(matrix: KernelMatrix, n_train: int = 0, seed: int = 0) -> SelectionStream:

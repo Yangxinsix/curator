@@ -7,7 +7,7 @@ from typing import Any, Callable, Optional
 
 import torch
 from .kernel import KernelMatrix
-from .streams import iter_lcmd, iter_maxdet, iter_maxdist
+from .streams import _check_ridge, iter_lcmd, iter_maxdet, iter_maxdist
 
 
 def _call_selection(
@@ -64,10 +64,12 @@ def _prefix(matrix, stream, budget: int) -> torch.Tensor:
     return torch.tensor(indices, device=matrix.get_diag().device, dtype=torch.long)
 
 
-def max_dist_greedy(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> torch.Tensor:
+def max_dist_greedy(
+    matrix: KernelMatrix, batch_size: int, n_train: int = 0, *, scores: Optional[list[float]] = None,
+) -> torch.Tensor:
     """Farthest-point selection with the last n_train columns as initial centres."""
     _, budget = _selection_sizes(matrix, batch_size, n_train)
-    return _prefix(matrix, iter_maxdist(matrix, n_train), budget)
+    return _prefix(matrix, iter_maxdist(matrix, n_train, scores=scores), budget)
 
 
 def max_det_greedy(
@@ -75,6 +77,9 @@ def max_det_greedy(
     batch_size: int,
     n_train: int = 0,
     regularization: float = 1e-6,
+    *,
+    absolute_ridge: Optional[float] = None,
+    scores: Optional[list[float]] = None,
 ) -> torch.Tensor:
     """Greedily maximise a regularised kernel determinant at a fixed budget.
 
@@ -82,7 +87,10 @@ def max_det_greedy(
     ``logdet(I + K[S,S] / lambda)`` at a fixed cardinality, where
     ``lambda = regularization * mean(diag(K)[:n_pool])``. A zero pool diagonal
     uses scale 1. The default relative ridge is a numerical-stability rule,
-    not a tuned or empirically optimal selection hyperparameter.
+    not a tuned or empirically optimal selection hyperparameter. Supplying
+    ``absolute_ridge`` overrides ``regularization`` with lambda in kernel units.
+    If supplied, ``scores`` receives the marginal gains in logdet(I + K / lambda)
+    (logdet(K) for an unregularised objective).
 
     The final ``n_train`` columns, when present, are conditioned on first using
     the same regularised kernel. Only pool indices are returned. This maximises
@@ -95,14 +103,12 @@ def max_det_greedy(
     matrix; float64 accumulation cannot repair inaccurate input kernel values.
     """
     _, batch_size = _selection_sizes(matrix, batch_size, n_train)
-    try:
-        regularization = float(regularization)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("regularization must be a finite nonnegative number.") from exc
-    if not math.isfinite(regularization) or regularization < 0:
-        raise ValueError("regularization must be a finite nonnegative number.")
-
-    selected = _prefix(matrix, iter_maxdet(matrix, n_train, regularization), batch_size)
+    if not batch_size:
+        _check_ridge(regularization, absolute_ridge)
+    stream = iter_maxdet(
+        matrix, n_train, regularization, absolute_ridge=absolute_ridge, scores=scores,
+    )
+    selected = _prefix(matrix, stream, batch_size)
     if len(selected) != batch_size:
         raise ValueError(
             "Unregularized MaxDet exhausted the numerical kernel rank before "
@@ -141,10 +147,12 @@ def max_det_greedy_local(
     return torch.tensor(list(chosen), device=device, dtype=torch.long)
 
 
-def lcmd_greedy(matrix: KernelMatrix, batch_size: int, n_train: int = 0) -> torch.Tensor:
+def lcmd_greedy(
+    matrix: KernelMatrix, batch_size: int, n_train: int = 0, *, scores: Optional[list[float]] = None,
+) -> torch.Tensor:
     """Distance-weighted largest-cluster selection with optional training centres."""
     _, budget = _selection_sizes(matrix, batch_size, n_train)
-    return _prefix(matrix, iter_lcmd(matrix, n_train), budget)
+    return _prefix(matrix, iter_lcmd(matrix, n_train, scores=scores), budget)
 
 
 def direct_birch(
@@ -158,8 +166,14 @@ def direct_birch(
     selection_criteria: str = "center",
     random_state: Optional[int] = None,
     max_threshold_adjustments: int = 20,
+    *,
+    stable_center_ties: bool = False,
 ) -> torch.Tensor:
-    """DIRECT-style whole-subset selection; use DirectSelector to reuse PCA."""
+    """DIRECT-style whole-subset selection. Use DirectSelector to reuse PCA.
+
+    Set stable_center_ties to prefer earlier pool indices for equal distances
+    to the cluster center, including exact two-point midpoints.
+    """
     from .direct import DirectSelector
 
     if not hasattr(matrix, "mat"):
@@ -178,7 +192,7 @@ def direct_birch(
         matrix, n_train=n_train, n_clusters=n_clusters, k=k,
         threshold=threshold, weighting_pcs=weighting_pcs,
         selection_criteria=selection_criteria, random_state=random_state,
-        max_threshold_adjustments=max_threshold_adjustments,
+        max_threshold_adjustments=max_threshold_adjustments, stable_center_ties=stable_center_ties,
     ).select(batch_size)
 
 

@@ -209,6 +209,9 @@ outputs and legacy exports.
 
 Use `--help` with the stage, evaluation, conversion, and deployment commands. The MyQueue workflow entry point reads `user_cfg.yaml` from the working directory. Hydra-driven commands also accept direct overrides such as `device=cpu`, `run_path=runs/train`, or `trainer.max_epochs=10`.
 
+For KME selection, try the [offline CPU notebook](notebooks/select_with_external_models.ipynb)
+or use the [one-round checkpoint example](curator/select/README.md#kme-v2-in-one-round).
+
 ## Configuration and outputs
 
 CURATOR composes package defaults with a user YAML supplied through `cfg=<path>`. Training saves the composed configuration beside the run artifacts. The YAML file can retain interpolation expressions.

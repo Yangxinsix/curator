@@ -3,6 +3,96 @@
 This folder contains the feature extraction, kernel construction, and selection
 utilities used for active learning and uncertainty workflows.
 
+## KME v2 in one round
+
+Install the selection dependencies from the repository root with
+`python -m pip install -e '.[kme]'`. The first four code cells in the
+[selection notebook](../../notebooks/select_with_external_models.ipynb)
+run offline on CPU with synthetic data. They compare five selectors on one map.
+
+### Start from an existing checkpoint
+
+Save the following as `select_q5.yaml`. Use an ordered trajectory containing
+every candidate, including previously selected frames, exactly once. Set
+`anchors: []` for a first round. All frame indices start at zero.
+
+```yaml
+model_path: model.ckpt
+pool_set: pool.traj
+train_set: null
+device: cpu
+run_path: selection_q5
+feature_specs: [{preset: fg-q5-nystrom, num_features: 2048, seed: 2026092901}]
+method: op_maxdet
+selection_kwargs: {anchors: [2, 9], seed: 3407}
+data_batch_size: 8
+select_batch_size: 4
+save_images: true
+```
+
+Run `curator-select cfg=select_q5.yaml`. The `selected` array in
+`selection_q5/selected.json` holds **four new original frame indices**.
+The file also records calibration, numerical rank and method diagnostics.
+`selected.traj` contains the new frames in that order. Use a fresh output
+directory for each run. To continue, append the new indices to the anchors.
+Keep the pool in the same order or remap the indices first.
+
+The CLI converts one loaded model to FP64 evaluation mode. The selected
+readout must act independently on each atom and produce a scalar. For a
+multi-domain model, specify a single `target_domain`. The raw derivatives
+are evaluated before output rescaling. In Curator's `ScalarLinearLayer`,
+the weight multiplier and divisor affect the weight derivative only. The
+output multiplier also affects the bias derivative. The Q5 preset does not
+use labels, a separate training trajectory, variance normalization or the
+legacy H5 feature cache.
+
+### Reuse a map from Python
+
+```python
+from curator.layer.feature import Q5NystromMap
+from curator.select import select_kme
+
+# raw has one FP64 row per atom. For frame sizes [3, 2, 4], offsets = [0, 3, 5, 9].
+mapping = Q5NystromMap.fit(raw)
+psi = mapping.transform(raw)
+indices, info = select_kme(psi, offsets, method="fps", anchors=[0], batch_size=2)
+print(indices.tolist(), mapping.diagnostics()["sigmas"])
+```
+
+`raw` can also be a sequence of FP64 factor pairs from
+`curator.layer.feature.atomic_readout.atomic_readout_factors(model, graph)`.
+Use a collated FP64 graph and a model in `double().eval()` mode on the same
+device. Concatenate corresponding factors along the atom axis across batches.
+Use `GeneralActiveLearning` with the same `feature_specs` as the CLI to handle
+batching and filtering automatically. Pass the method as `selection` and the
+inference batch size as `batch_size` there. In `select_kme`, `batch_size`
+always counts additional frames.
+
+Recompute the raw gradients and refit after a model or ordered pool change.
+Global Q5 samples up to 4,096 atoms uniformly without replacement. It uses
+P10, P25, P50, P75 and P90 of strictly positive Euclidean gradient distances.
+All five Gaussian scales contribute equally to every pair across all elements.
+A second draw with the same seed selects up to 2,048 uniform atomic landmarks.
+The map retains the numerical rank without structure-diagonal normalization.
+
+| Method | Selection rule |
+| --- | --- |
+| `op_maxdet` | Greedy log-determinant gain of the summed atomic second moments, with absolute ridge 0.01. |
+| `kernel_maxdet` | Frame-kernel MaxDet with ridge 0.01 times the full pool's median diagonal, including anchors. |
+| `fps`, `lcmd` | Farthest point or largest-cluster maximum distance on the same frame kernel. |
+| `direct` | Up to 512 uniformly sampled frame landmarks, symmetric Nyström projection, then standardization, PCA and BIRCH on the remaining frames. |
+| `k1_mean_maxdet`, `k1_mean_lcmd` | First-order frame means with absolute ridge 0.01 for MaxDet. |
+| `op_mean_maxdet` | Each frame contributes its mean second moment with absolute ridge 0.01. |
+
+For the four frame-kernel methods, sum the squared inner products of the
+atomic embeddings over all atom pairs. The original `max_det_greedy`
+retains its relative mean-diagonal default. DIRECT uses the selection seed
+independently of the atomic mapping seed. For equal distances to a cluster
+center, KME prefers the earlier frame, including the exact midpoint of a
+two-member cluster. This can change a historical pick that depended on
+roundoff. If BIRCH returns too few representatives, selection reports the
+shortfall instead of silently returning a smaller batch.
+
 ## Core classes
 
 ### FeatureExtractor (`curator/layer/_feature.py`)
