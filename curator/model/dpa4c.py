@@ -619,14 +619,18 @@ class DPA4C(Representation):
         # Native kernels use probe values as indices. Check values and their
         # agreement with the flattened reference lookups after checkpoint load.
         valid = []
-        for probes, lookup, widths in (
-            (self.bispectrum_probe_112, self.bispectrum_index_112, (4, 4, 2)),
-            (self.bispectrum_probe_222, self.bispectrum_index_222, (2, 2, 2)),
+        for probes, lookup, rank in (
+            (self.bispectrum_probe_112, self.bispectrum_index_112, 4),
+            (self.bispectrum_probe_222, self.bispectrum_index_222, 2),
         ):
-            flat = (probes[:, 0] * widths[1] + probes[:, 1]) * widths[2] + probes[:, 2]
-            valid.append(
-                ((probes >= 0) & (probes < probes.new_tensor(widths))).all() & (flat == lookup).all()
-            )
+            a, b, c = probes.unbind(dim=1)
+            # Equal-degree slots are stored in nondecreasing order. The 112
+            # probes switch the last two slots when packed for the kernel.
+            bounds = (0 <= a) & (a <= b) & (b < rank) & (0 <= c) & (c < 2)
+            if rank == 2:
+                bounds = bounds & (b <= c)
+            flat = (a * rank + b) * 2 + c
+            valid.append((bounds & (flat == lookup)).all())
         if not torch.stack(valid).all():
             raise ValueError("Inconsistent DPA4C Nano bispectrum probe indices")
         device = self.element_embedding.weight.device
