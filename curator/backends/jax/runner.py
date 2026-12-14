@@ -50,6 +50,9 @@ def _model(cfg):
         modules = model.get(key, [])
         for module in modules.values() if isinstance(modules, dict) else modules:
             _module(module, "model." + key, *["curator.layer." + k for k in allowed])
+            _require(not (module.get("stationarity") or module.get("physical_contributions")
+                          or module.get("normalized_copies")), "model." + key,
+                     "does not implement Torch physical output composition or QEq stationarity")
             _require(not module.get("scale_trainable") and not module.get("shift_trainable"),
                      "model." + key, "requires fixed calibration")
     for key, spec in [("model", model), ("model.representation", rep), ("data", data)]:

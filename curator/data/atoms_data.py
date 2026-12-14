@@ -32,6 +32,9 @@ _ATOMWISE_TARGETS = {
     properties.node_feature_distill,
     properties.ewald_forces,
     properties.residual_forces,
+    properties.chemical_potential,
+    properties.chemical_potential_residual,
+    properties.chemical_potential_residual_normalized,
 }
 
 

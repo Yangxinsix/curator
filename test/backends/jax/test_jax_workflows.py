@@ -58,10 +58,18 @@ def test_all_output_presets_compose(trajectory, tmp_path):
     root = Path(__file__).resolve().parents[3] / "curator" / "configs" / "task" / "outputs"
     for preset in sorted(root.glob("*.yaml")):
         selectors = ["task/outputs=" + preset.stem]
-        if "residual" in preset.stem:
+        if "residual" in preset.stem or "charge" in preset.stem:
             selectors.append("model=qeq")
         if "distill" in preset.stem:
             selectors.extend(["task/distill=online", "task.distill.teacher_model_path=teacher.npz"])
+        if preset.stem in {
+            "energy_force_charge_residual", "energy_force_chemical_potential_residual",
+            "energy_force_node_feature_distill", "energy_force_gradient_distill",
+        }:
+            # Torch-only heads must be rejected before training starts.
+            with pytest.raises(ValueError, match=r"Unsupported JAX task.outputs prediction|model.output_modules"):
+                runner.validate_config(config(trajectory, tmp_path, *selectors))
+            continue
         cfg = runner.validate_config(config(trajectory, tmp_path, *selectors))
         names = {t["name"] for t in cfg["task"]["outputs"]}
         assert {"energy", "forces"} <= names

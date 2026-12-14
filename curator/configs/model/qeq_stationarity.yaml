@@ -1,0 +1,21 @@
+defaults:
+  - qeq
+  - _self_
+
+# Torch point-charge model. Set data.cutoff for the Ewald real-space sum.
+input_modules:
+  pairwise_distance:
+    compute_neighbor_list: false
+output_modules:
+  charge_equilibration:
+    stationarity: true
+    min_hardness: 1.0e-6
+    cutoff: ${data.cutoff}
+  global_rescale_shift:
+    physical_contributions:
+      - {source: qeq_energy, destination: energy, scale_like: energy}
+      - {source: ewald_forces, destination: forces, scale_like: forces}
+    normalized_copies:
+      - source: chemical_potential_residual
+        destination: chemical_potential_residual_normalized
+        scale_like: energy

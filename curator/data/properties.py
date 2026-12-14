@@ -54,7 +54,14 @@ atomic_energy_sd: Final[str] = "atomic_energy_sd"
 fermi_level: Final[str] = "fermi_level"
 ewald_energy: Final[str] = "ewald_energy"
 ewald_forces: Final[str] = "ewald_forces"
-residual_forces: Final[str] = "residual_forces"     # residual forces from chi and hardness, this is meaningless
+onsite_energy: Final[str] = "onsite_energy"
+qeq_energy: Final[str] = "qeq_energy"
+ewald_virial: Final[str] = "ewald_virial"
+ewald_stress: Final[str] = "ewald_stress"
+chemical_potential: Final[str] = "chemical_potential"
+chemical_potential_residual: Final[str] = "chemical_potential_residual"
+chemical_potential_residual_normalized: Final[str] = "chemical_potential_residual_normalized"
+residual_forces: Final[str] = "residual_forces"
 
 # uncertainties
 e_var: Final[str] = "energy_var"      # energy variance
@@ -118,6 +125,10 @@ _DEFAULT_NODE_FIELDS: Set[str] = {
     atomic_energy_sd,
     forces,
     energy_gradient_forces,
+    atomic_charge,
+    chemical_potential,
+    chemical_potential_residual,
+    chemical_potential_residual_normalized,
     force_sd_per_atom,
     maha_dist_per_atom,
     image_idx,
@@ -141,6 +152,11 @@ _DEFAULT_GRAPH_FIELDS: Set[str] = {
     cell,
     n_atoms,
     n_pairs,
+    onsite_energy,
+    qeq_energy,
+    ewald_energy,
+    ewald_virial,
+    ewald_stress,
     e_var,
     e_sd,
     e_max,
