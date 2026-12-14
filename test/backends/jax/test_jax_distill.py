@@ -514,3 +514,35 @@ def test_mixed_online_resume_reports_teacher_geometry_once(tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         _record_precision(progress, domains, "float64", resuming=True, streams=streams)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_teacher_cache_closes_writer_before_publication(tmp_path, monkeypatch, replace):
+    path = tmp_path / "cache.npz"
+    rows = {2: (1, "frame", {"teacher_energy": np.array(3.)})}
+    action = "replace" if replace else "link"
+    publish = getattr(distill.os, action)
+    save = np.savez
+    streams = []
+
+    def record(stream, **arrays):
+        streams.append(stream)
+        save(stream, **arrays)
+
+    def check_closed(source, target):
+        assert streams[-1].closed
+        publish(source, target)
+
+    monkeypatch.setattr(np, "savez", record)
+    monkeypatch.setattr(distill.os, action, check_closed)
+    if replace:
+        path.write_bytes(b"previous")
+    distill._write_npz(path, rows, ["teacher_energy"], {}, replace=replace)
+    with np.load(path) as cache:
+        np.testing.assert_array_equal(cache["teacher_energy"], [3.])
+    if not replace:
+        original = path.read_bytes()
+        with pytest.raises(FileExistsError):
+            distill._write_npz(path, rows, ["teacher_energy"], {}, replace=False)
+        assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]

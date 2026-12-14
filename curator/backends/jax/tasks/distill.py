@@ -428,17 +428,18 @@ def _write_npz(path, rows, columns, metadata, *, replace):
         else:
             arrays[column] = np.stack(values)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temp = Path(stream.name)
-        try:
+    stream = NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        # Windows requires the writer to close before publishing the file.
+        with stream:
             np.savez(stream, **arrays)
-            stream.flush()
-            if replace:
-                os.replace(temp, path)
-            else:
-                os.link(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
+        if replace:
+            os.replace(temp, path)
+        else:
+            os.link(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _offline(path, frames, plan, get_teacher, options, *, split, resuming=False, checkpoint_path=None):
