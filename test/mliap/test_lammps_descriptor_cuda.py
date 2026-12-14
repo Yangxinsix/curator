@@ -1,7 +1,8 @@
-"""Opt-in single-GPU regression for the native CDESC LAMMPS executor.
+"""Opt-in single-GPU regressions for native CDESC and ML-IAP writeback.
 
 Set CURATOR_LAMMPS_EXECUTABLE and CURATOR_TEST_LAMMPS_CUDA=1. Run serially
 on one available GPU. Only the lmp subprocess should open a CUDA context.
+Set CURATOR_TEST_LAMMPS_MLIAP_CUDA=1 for builds with embedded Python.
 """
 import json
 import os
@@ -63,12 +64,13 @@ def _reference(model, atoms):
     import torch
 
     i, j, vectors = neighbor_list("ijD", atoms, CUTOFF)
+    dtype = next(model.parameters()).dtype
     output = model({
         "n_atoms": torch.tensor([len(atoms)]), "atomic_numbers": torch.tensor(atoms.numbers),
-        "positions": torch.tensor(atoms.positions, dtype=torch.float32),
+        "positions": torch.tensor(atoms.positions, dtype=dtype),
         "_image_index": torch.zeros(len(atoms), dtype=torch.long),
         "_edge_index": torch.from_numpy(np.column_stack((i, j))).long(),
-        "_edge_difference": torch.tensor(vectors, dtype=torch.float32),
+        "_edge_difference": torch.tensor(vectors, dtype=dtype),
     })
     grad = output["edge_forces"].detach().numpy()
     # LAMMPS order xx, yy, zz, xy, xz, yz.
@@ -134,7 +136,7 @@ def _frames(folder, stdout, counts):
             yield run, step, int(rows[0]), values, actual
 
 
-def _run_native(tmp_path, monkeypatch, family, mode):
+def _run_lammps(tmp_path, monkeypatch, family, mode, *, backend="native_cuda", fp64=False):
     env = dict(os.environ, CURATOR_DESC_NEIGHBORS=mode, CURATOR_DESC_REPORT_NEIGHBOR_STATS="1")
     fraction = float(env.get("CURATOR_CUDA_MEMORY_FRACTION", "0.55"))
     env["CURATOR_CUDA_MEMORY_FRACTION"] = str(min(fraction, 0.55))
@@ -143,15 +145,40 @@ def _run_native(tmp_path, monkeypatch, family, mode):
     from curator.simulate.lammps_package import export_lammps_package
 
     model = _model(family)
-    export_lammps_package(model, tmp_path, species=SPECIES, backend="native_cuda", reference_fallback=False)
+    if fp64:
+        model.double()
+    if backend == "mliap" and (path := env.get("CURATOR_LAMMPS_PYTHONPATH")):
+        env["PYTHONPATH"] = path
+    export_lammps_package(model, tmp_path, species=SPECIES, backend=backend, reference_fallback=False)
     assert not torch.cuda.is_initialized()
     command = [EXECUTABLE, "-k", "on", "g", "1", "-sf", "kk", "-pk", "kokkos", "neigh", "half",
                "newton", "on", "-in", "run.in"]
     result = subprocess.run(command, cwd=tmp_path, env=env, text=True, timeout=90,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert result.returncode == 0, result.stdout
-    assert "Curator selected backend: native_cuda" in result.stdout
+    assert f"Curator selected backend: {backend}" in result.stdout
     return model, result.stdout
+
+
+@pytest.mark.skipif(os.getenv("CURATOR_TEST_LAMMPS_MLIAP_CUDA") != "1",
+                    reason="requires a Kokkos build with ML-IAP Python support")
+@pytest.mark.parametrize("fp64", [False, True])
+def test_mliap_kokkos_force_writeback(tmp_path, monkeypatch, fp64):
+    # Check global and per-atom virials, then force-only steps on frozen atoms.
+    counts = _write_runs(tmp_path, "pair_style curator\npair_coeff * * model.json Si O", [("", 0)])
+    with (tmp_path / "run.in").open("a") as script:
+        script.write("""thermo_style custom step
+run 2
+write_dump all custom final.dump id fx fy fz modify sort id format float %.16g
+""")
+    model, stdout = _run_lammps(tmp_path, monkeypatch, "mtp", "exact", backend="mliap", fp64=fp64)
+    frame, = _frames(tmp_path, stdout, counts)
+    _, expected = _reference(model, INITIAL)
+    tol = 2e-8 if fp64 else 3e-5
+    for key, value in expected.items():
+        np.testing.assert_allclose(frame[-1][key], value, rtol=tol, atol=tol, err_msg=key)
+    forces = np.loadtxt(tmp_path / "final.dump", skiprows=9)[:, 1:]
+    np.testing.assert_allclose(forces, expected["forces"], rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -163,7 +190,7 @@ def test_descriptor_hybrid_overlay(tmp_path, monkeypatch, family):
 pair_coeff * * curator model.json Si O
 pair_coeff * * lj/cut {coefficients}"""
     counts = _write_runs(tmp_path, lj, [("", 0), (overlay, 0)])
-    model, stdout = _run_native(tmp_path, monkeypatch, family, "exact")
+    model, stdout = _run_lammps(tmp_path, monkeypatch, family, "exact")
     baseline, combined = [values for *_, values in _frames(tmp_path, stdout, counts)]
     _, expected = _reference(model, INITIAL)
     for key, value in expected.items():
@@ -185,7 +212,7 @@ def test_descriptor_cutoff_and_same_step_rebuild(tmp_path, monkeypatch, family, 
         ("set atom 2 x 1.3 y 8.6 z 4.2\nset atom 3 x 22.6 y 6.1 z 5.2", 0),
     ]
     counts = _write_runs(tmp_path, "pair_style curator\npair_coeff * * model.json Si O", runs)
-    model, stdout = _run_native(tmp_path, monkeypatch, family, mode)
+    model, stdout = _run_lammps(tmp_path, monkeypatch, family, mode)
     edge_counts = []
     for run, step, timestep, values, actual in _frames(tmp_path, stdout, counts):
         assert timestep == (5 if run else step)
@@ -274,7 +301,7 @@ print "CURATOR_TEST after"
 run 0
 """)
     monkeypatch.setenv("CURATOR_PRESSURE_TIMING", "1")
-    model, stdout = _run_native(tmp_path, monkeypatch, family, "exact")
+    model, stdout = _run_lammps(tmp_path, monkeypatch, family, "exact")
     mixed = _pressure_rows(stdout, "mixed", 23, 2)
     np.testing.assert_allclose(mixed[:, 1:8], mixed[:, 8:15], atol=2e-6, rtol=2e-6)
     _, expected = _reference(model, INITIAL)

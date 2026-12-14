@@ -682,15 +682,22 @@ class LAMMPS_MLIAP(MLIAPUnified):
             data.energy = energies.sum(dtype=torch.float64).item()
         if not data.npairs:
             return  # Pre-existing ML-IAP wrappers may dereference fij[0] unconditionally.
-        forces = forces.double().contiguous()
         if not forces.is_cuda:
-            data.update_pair_forces(forces.numpy())
-        elif stream_ordered:
-            data.update_pair_forces(forces)
+            data.update_pair_forces(forces.double().contiguous().numpy())
+            return
+        # New Kokkos bridges widen FP32 inside the force/virial scatter.
+        # Keep the double-buffer ABI for older installations and FP64 models.
+        update = getattr(data, "update_pair_forces_float32", None) if forces.dtype == torch.float32 else None
+        if update is None:
+            update = data.update_pair_forces
+            forces = forces.double()
+        forces = forces.contiguous()
+        if stream_ordered:
+            update(forces)
         else:
             torch.cuda.synchronize(forces.device)
             try:
-                data.update_pair_forces(forces)
+                update(forces)
             finally:
                 torch.cuda.synchronize(forces.device)
 

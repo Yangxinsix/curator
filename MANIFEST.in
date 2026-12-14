@@ -16,6 +16,7 @@ include interface/modulefiles/lammps/.curator-native.tcl
 include interface/modulefiles/lammps/curator-unified-cpu
 include interface/modulefiles/lammps/curator-unified-sm80 interface/modulefiles/lammps/curator-unified-sm86
 include docs/lammps/hhu-build.md
+include interface/patches/lammps-kokkos-edge-forces.patch
 include interface/curator_cuda.h
 include interface/native/curator_cdesc.cpp interface/native/curator_cdesc.h
 include interface/curator_model_manifest.cpp interface/curator_model_manifest.h

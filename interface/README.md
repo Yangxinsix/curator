@@ -129,7 +129,10 @@ CUDA. Allow additional space for Kokkos, the driver, other allocations and
 the desktop. On a shared desktop check total free memory and monitor total
 usage throughout the run. To force CPU TorchScript use `CURATOR_FORCE_CPU=1`.
 ML-IAP follows the location of the LAMMPS buffers. It rejects CPU execution
-with CUDA buffers.
+with CUDA buffers. With the current Kokkos bridge it passes contiguous FP32
+edge forces directly to the CUDA scatter and accumulates forces and virials
+in double precision. Existing builds continue to accept the FP64 buffer.
+Rerun the installer and rebuild LAMMPS to enable direct FP32 writeback.
 
 PaiNN has two independent opt-ins for supported single-model configurations.
 `CURATOR_PAINN_SINGLE_RANK=1` maps periodic images to local owners when a
@@ -245,6 +248,11 @@ CURATOR_TEST_LAMMPS_CUDA=1 CURATOR_LAMMPS_EXECUTABLE=/path/to/lmp \
   CURATOR_CUDA_MEMORY_FRACTION=0.55 \
   python -m pytest -q test/mliap/test_lammps_descriptor_cuda.py
 ```
+
+For a build with ML-IAP Python support, also set
+`CURATOR_TEST_LAMMPS_MLIAP_CUDA=1` to include FP32 and FP64 force writeback
+tests. Set `CURATOR_LAMMPS_PYTHONPATH` if the embedded interpreter needs a
+different Python module search path.
 
 ### Uncertainty
 

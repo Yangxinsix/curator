@@ -72,12 +72,16 @@ def install(root: Path, target: Path, symlink: bool = False, *, kokkos_lightweig
             raise ValueError(f"Destination outside the LAMMPS tree: {dest}")
 
     installed = ["cmake/CMakeLists.txt"]
-    # Validate both disjoint patches before modifying any upstream files.
+    # Keep patches disjoint so an existing installation can pick up new
+    # bridges independently. Validate every patch before changing any file.
     prepared = [_prepare_patch(root / patch, target) for patch in patches]
-    for paths, cmd in prepared:
-        if cmd:
-            subprocess.run(cmd, cwd=target, check=True)
+    for paths, _ in prepared:
+        if set(paths).intersection(installed):
+            raise ValueError("Curator patches must modify disjoint source files.")
         installed.extend(paths)
+    for _, command in prepared:
+        if command:
+            subprocess.run(command, cwd=target, check=True)
     for entry in files:
         source, dest = root / entry["source"], target / entry["destination"]
         dest.parent.mkdir(parents=True, exist_ok=True)
