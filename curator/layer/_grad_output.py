@@ -3,9 +3,10 @@ from typing import Callable, List, Optional, Union
 import torch
 
 from curator.data import properties
+from ._force_output import ForceOutput
 
 
-class GradientOutput(torch.nn.Module):
+class GradientOutput(ForceOutput):
     """Conservative outputs from one energy derivative.
 
     In evaluation, keep energy available for diagnostics, but only construct
@@ -33,6 +34,10 @@ class GradientOutput(torch.nn.Module):
             self.model_outputs.append(properties.edge_forces)
         if self.compute_edge_forces_only and properties.forces in self.model_outputs:
             self.model_outputs.remove(properties.forces)
+
+    @property
+    def produces_forces(self) -> bool:
+        return properties.forces in self.model_outputs and not self.compute_edge_forces_only
 
     @torch.jit.ignore
     def update_model_outputs(self, outputs: Union[List[str], str]):

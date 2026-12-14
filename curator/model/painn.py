@@ -1,3 +1,4 @@
+import copy
 import torch
 from collections import OrderedDict
 from torch import nn
@@ -15,6 +16,7 @@ from curator.layer import (
     SineBasis,
 )
 from curator.model.base import ParameterGroup, Representation
+from curator.model.features import ScalarVectorFeatureSpec
 
 
 class Painn(Representation):
@@ -29,6 +31,9 @@ class Painn(Representation):
         radial_basis: Optional[nn.Module]=None,
         readout: Union[AtomwiseNN, Type[AtomwiseNN], partial] = AtomwiseNN,
         heads: Optional[list] = None,
+        num_elements: int = 119,
+        atomic_number_offset: int = 0,
+        atom_embedding: Optional[nn.Module] = None,
         **kwargs,
     ):
         """Painn without edge updating
@@ -43,7 +48,10 @@ class Painn(Representation):
         """
         super().__init__(heads=heads)
         
-        num_embedding = 119   # number of all elements
+        if num_elements <= 0:
+            raise ValueError("num_elements must be positive.")
+        self.num_elements = int(num_elements)
+        self.atomic_number_offset = int(atomic_number_offset)
         self.cutoff = cutoff
         self.num_interactions = num_interactions
         self.num_features = num_features
@@ -58,7 +66,10 @@ class Painn(Representation):
         self.radial_basis = radial_basis
 
         # Setup atom embeddings
-        self.atom_embedding = nn.Embedding(num_embedding, num_features)
+        self.atom_embedding = (
+            nn.Embedding(self.num_elements, num_features)
+            if atom_embedding is None else atom_embedding
+        )
 
         # Setup message-passing layers
         self.message_layers = nn.ModuleList(
@@ -92,6 +103,9 @@ class Painn(Representation):
             "num_features": self.num_features,
             "cutoff": self.cutoff,
             "num_basis": self.num_basis,
+            "num_elements": getattr(self, "num_elements", 119),
+            "atomic_number_offset": getattr(self, "atomic_number_offset", 0),
+            "atom_embedding": copy.deepcopy(self.atom_embedding),
             "cutoff_fn": self.cutoff_fn,
             "radial_basis": self.radial_basis,
         }
@@ -113,7 +127,13 @@ class Painn(Representation):
         mask = data.get("edge_mask")
         edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
-        node_scalar = self.atom_embedding(data[properties.Z])
+        atom_types = data[properties.Z]
+        offset = getattr(self, "atomic_number_offset", 0)
+        if offset:
+            atom_types = atom_types - offset
+            if "node_mask" in data:
+                atom_types = torch.where(data["node_mask"], atom_types, 0)
+        node_scalar = self.atom_embedding(atom_types)
         total_atoms = node_scalar.shape[0]
         node_vector = torch.zeros(
             (total_atoms, self.num_features * 3),
@@ -140,11 +160,22 @@ class Painn(Representation):
             node_feat = update_layer(node_feat)
         
         data[properties.node_feat] = node_feat[:, :self.num_features]
+        data[properties.node_final_feature] = data[properties.node_feat]
+        data[properties.node_vect] = node_feat[:, self.num_features:].reshape(-1, 3, self.num_features)
         data = self.readout(data)
 
         # restore neighbor list
         self._restore_cutoff_mask(data, edge_cache)
         return data
+
+    @torch.jit.unused
+    def direct_force_feature_spec(self) -> ScalarVectorFeatureSpec:
+        return ScalarVectorFeatureSpec(
+            scalar_key=properties.node_feat,
+            vector_key=properties.node_vect,
+            scalar_channels=self.num_features,
+            vector_channels=self.num_features,
+        )
 
     def module_groups(self):
         return OrderedDict(

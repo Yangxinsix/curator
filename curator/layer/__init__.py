@@ -33,6 +33,9 @@ from ._atomwise_nn import (
 from ._atomwise_reduce import AtomwiseReduce
 from ._mace_readout_adapter import MACEReadoutAdapter
 from .nonlinearities import ShiftedSoftPlus
+from .activation import ScaledSiLU
+from .norm import safe_norm
+from .gated_equivariant import GatedEquivariantBlock
 
 # Message passing and physical energy terms
 from . import interaction, physics
@@ -53,6 +56,7 @@ from ._symmetric_contraction import Contraction, SymmetricContraction
 # Derivative outputs and calibration
 from ._energy_hessian import EnergyHessianOutput
 from ._grad_output import GradientOutput
+from ._force_output import DirectForceOutput, ForceOutput, IrrepsForceHead, ScalarVectorForceHead
 from ._rescale import GlobalRescaleShift, MultiDomainRescaleShift, PerSpeciesRescaleShift, PerSpeciesScale
 
 # Feature extraction and layer utilities
@@ -108,7 +112,8 @@ __all__ = [
     "SphericalHarmonicEdgeAttrs",
     "AtomwiseLinear", "AtomwiseNonLinear", "AtomwiseNN", "Dense", "MACEAtomwiseNN",
     "MultiDomainAtomwiseNN", "MultiDomainMACEAtomwiseNN", "AtomwiseReduce",
-    "MACEReadoutAdapter", "ShiftedSoftPlus",
+    "MACEReadoutAdapter", "ShiftedSoftPlus", "ScaledSiLU", "safe_norm", "GatedEquivariantBlock",
+    "DirectForceOutput", "ForceOutput", "IrrepsForceHead", "ScalarVectorForceHead",
     "ConvNetLayer", "EquivariantProductBasisBlock", "InteractionLayer", "PainnMessage",
     "PainnUpdate", "RealAgnosticDensityInteractionBlock", "RealAgnosticDensityResidualInteractionBlock",
     "RealAgnosticInteractionBlock", "RealAgnosticResidualInteractionBlock",
