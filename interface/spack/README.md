@@ -29,5 +29,9 @@ its inputs change. `--patch-name` selects a different filename.
 `--override-root` accepts only paths managed by the installer, relative to
 the LAMMPS source root.
 
+Pass `--kokkos-lightweight` to include the optional [Kokkos NPT launch
+hints](../../docs/lammps/hhu-build.md#direct-cmake-build). The manual
+installer accepts the same switch.
+
 See the [recipe guide](../SPACK_INSTALL_LAMMPS_CURATOR.md) and
 [command sequence](../SPACK_INSTALL_LAMMPS_CURATOR_COMMANDS.md).

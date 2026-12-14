@@ -28,7 +28,7 @@ def _configure(text: str) -> str:
     return text
 
 
-def _apply_patch(patch: Path, target: Path) -> list[str]:
+def _prepare_patch(patch: Path, target: Path) -> tuple[list[str], list[str]]:
     """Allow a pristine or already-patched tree, reject a partial patch."""
     text = patch.read_text()
     old = re.findall(r"^--- a/(src/[^\s]+)", text, re.MULTILINE)
@@ -41,11 +41,11 @@ def _apply_patch(patch: Path, target: Path) -> list[str]:
         forward = subprocess.run([*cmd, "--dry-run"], cwd=target, capture_output=True, text=True)
         if forward.returncode:
             raise ValueError(f"{patch} does not match this LAMMPS tree.\n{forward.stdout}{forward.stderr}")
-        subprocess.run(cmd, cwd=target, check=True)
-    return paths
+        return paths, cmd
+    return paths, []
 
 
-def install(root: Path, target: Path, symlink: bool = False) -> list[str]:
+def install(root: Path, target: Path, symlink: bool = False, *, kokkos_lightweight: bool = False) -> list[str]:
     root, target = root.resolve(), target.resolve()
     cmake = target / "cmake/CMakeLists.txt"
     if not cmake.is_file() or not (target / "src/pair.h").is_file():
@@ -59,7 +59,10 @@ def install(root: Path, target: Path, symlink: bool = False) -> list[str]:
 
     manifest = json.loads((root / "interface/sources.json").read_text())
     files = manifest["files"]
-    sources = [entry["source"] for entry in files] + manifest["patches"]
+    patches = list(manifest["patches"])
+    if kokkos_lightweight:
+        patches.append(manifest["optional_patches"]["kokkos_lightweight"])
+    sources = [entry["source"] for entry in files] + patches
     missing = [source for source in sources if not (root / source).is_file()]
     if missing:
         raise FileNotFoundError("Missing Curator sources: " + ", ".join(missing))
@@ -69,8 +72,12 @@ def install(root: Path, target: Path, symlink: bool = False) -> list[str]:
             raise ValueError(f"Destination outside the LAMMPS tree: {dest}")
 
     installed = ["cmake/CMakeLists.txt"]
-    for patch in manifest["patches"]:
-        installed.extend(_apply_patch(root / patch, target))
+    # Validate both disjoint patches before modifying any upstream files.
+    prepared = [_prepare_patch(root / patch, target) for patch in patches]
+    for paths, cmd in prepared:
+        if cmd:
+            subprocess.run(cmd, cwd=target, check=True)
+        installed.extend(paths)
     for entry in files:
         source, dest = root / entry["source"], target / entry["destination"]
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +98,7 @@ if __name__ == "__main__":
     parser.add_argument("lammps_source", type=Path)
     parser.add_argument("--curator-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("-e", "--symlink", action="store_true", help="Link Curator sources instead of copying them")
+    parser.add_argument("--kokkos-lightweight", action="store_true", help="Opt in to Kokkos NPT launch hints")
     args = parser.parse_args()
-    installed = install(args.curator_root, args.lammps_source, args.symlink)
+    installed = install(args.curator_root, args.lammps_source, args.symlink, kokkos_lightweight=args.kokkos_lightweight)
     print(f"Installed {len(installed)} source and build files. Configure with -D PKG_CURATOR=on.")

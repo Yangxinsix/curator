@@ -15,6 +15,16 @@ target_compile_features(lammps PUBLIC cxx_std_17)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 target_link_libraries(lammps PRIVATE OpenSSL::Crypto)
 find_package(Torch REQUIRED)
+# Some CPU wheels bundle MKL. Caffe2 still asks LAMMPS FindMKL for the
+# optional SDK and publishes CMake's missing-header sentinel as a directory.
+if(TARGET caffe2::mkl AND NOT MKL_INCLUDE_DIR)
+  get_target_property(_curator_mkl_paths caffe2::mkl INTERFACE_INCLUDE_DIRECTORIES)
+  if(_curator_mkl_paths MATCHES "MKL_INCLUDE_DIR-NOTFOUND")
+    list(FILTER _curator_mkl_paths EXCLUDE REGEX "(^|/)MKL_INCLUDE_DIR-NOTFOUND$")
+    set_property(TARGET caffe2::mkl PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${_curator_mkl_paths}")
+  endif()
+  unset(_curator_mkl_paths)
+endif()
 if(TORCH_CUDA_LIBRARIES)
   set_property(SOURCE ${LAMMPS_SOURCE_DIR}/CURATOR/pair_curator_torch.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS CURATOR_TORCH_CUDA)
