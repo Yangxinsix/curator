@@ -222,6 +222,7 @@ def _train(cfg, devices):
                     raise FloatingPointError("Non-finite JAX training loss")
                 _accumulate(totals, parts)
                 progress["step"] += 1
+                callbacks.step_scheduler(progress, settings, {}, interval="step")
                 if logger and progress["step"] % interval == 0:
                     values = dict(epoch=progress["epoch"], train_total_loss_step=float(loss))
                     if lr_interval == "step":

@@ -8,6 +8,7 @@ from omegaconf import OmegaConf
 
 from curator.core.batching import Bucket
 from curator.core.bucketing import auto_options
+from curator.core.training import validate_scheduler_interval
 
 from .compilation_cache import run_context, validate_cache_options
 from .data.datasets import domain_configs
@@ -114,8 +115,15 @@ def _task(cfg, name):
     scheduler = task.get("scheduler") or {}
     _module(scheduler, "task.scheduler", "torch.optim.lr_scheduler.ReduceLROnPlateau",
             "torch.optim.lr_scheduler.ExponentialLR")
-    _require(0 < scheduler.get("factor", 0.5) < 1 and scheduler.get("mode", "min") == "min"
-             and scheduler.get("gamma", 1.) > 0, "task.scheduler", "requires min mode and valid decay rates")
+    exponential = scheduler.get("_target_", "").endswith("ExponentialLR")
+    validate_scheduler_interval(task.get("scheduler_interval", "auto"), plateau=not exponential)
+    if exponential:
+        gamma = scheduler.get("gamma")
+        _require(isinstance(gamma, (float, int)) and math.isfinite(gamma) and gamma > 0,
+                 "task.scheduler.gamma", "must be a positive, finite decay rate")
+    else:
+        _require(0 < scheduler.get("factor", 0.5) < 1 and scheduler.get("mode", "min") == "min",
+                 "task.scheduler", "requires min mode and a valid decay rate")
     _require(_positive(task.get("hessian_num_samples", 4)), "task.hessian_num_samples", "must be positive")
     _require(task.get("warmup_steps", 0) >= 0, "task.warmup_steps", "must be nonnegative")
     targets, weights = objectives.from_config(cfg)

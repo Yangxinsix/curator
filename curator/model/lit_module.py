@@ -3,6 +3,7 @@ import os
 from torch import nn
 from typing import List, Optional, Dict, Type, Any, Union, Tuple
 from curator.data import properties
+from curator.core.training import validate_scheduler_interval
 from curator.core.validation import summarize
 from curator.train.callbacks import ValidationScheduler
 from curator.train.model_output import ModelOutput
@@ -43,6 +44,7 @@ class LitNNP(pl.LightningModule):
         debug_rescale: bool = False,
         debug_rescale_path: Optional[str] = None,
         *args,
+        scheduler_interval: str = "auto",
         **kwargs,
     ) -> None:
         """ Base class for neural network potentials using PyTorch Lightning.
@@ -53,6 +55,7 @@ class LitNNP(pl.LightningModule):
             optimizer (Type[torch.optim.Optimizer]): Optimizer
             scheduler (Optional[Type], optional): Scheduler. Defaults to None.
             scheduler_monitor (Optional[str], optional): Scheduler monitor. Defaults to None.
+            scheduler_interval: Use engine defaults or advance at step, epoch or validation.
             warmup_steps (int, optional): Warmup steps. Defaults to 0.
         """
         super().__init__()
@@ -62,6 +65,8 @@ class LitNNP(pl.LightningModule):
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.scheduler_monitor = scheduler_monitor
+        validate_scheduler_interval(scheduler_interval)
+        self.scheduler_interval = scheduler_interval
         self._validation_scheduler = None
         self.warmup_steps = warmup_steps
         self.save_entire_model = save_entire_model
@@ -343,6 +348,12 @@ class LitNNP(pl.LightningModule):
             # empty objective must leave the optimizer and EMA state untouched.
             optimizer.zero_grad(set_to_none=True)
 
+    def lr_scheduler_step(self, scheduler, metric):
+        # Lightning advances global_step even when a window has no labels.
+        if self.scheduler_interval == "step" and not self._optimizer_updated:
+            return
+        super().lr_scheduler_step(scheduler, metric)
+
     def _train_step_single(self, batch: Dict, *, loader_idx=None, checkpoint=False):
         if checkpoint:
             # Retain inputs and replay activations, not an entire set of
@@ -609,6 +620,8 @@ class LitNNP(pl.LightningModule):
     def _schedule_at_validation(self):
         # The CLI schedules plateau reductions before saving, at each
         # completed validation. Direct Lightning users keep their ordering.
+        if self.scheduler_interval != "auto":
+            return self.scheduler_interval == "validation"
         return self._uses_cross_epoch_validation() or getattr(self, "schedule_before_checkpoint", False)
 
     def configure_callbacks(self):
@@ -641,9 +654,9 @@ class LitNNP(pl.LightningModule):
         self._validation_scheduler = None
         if self.scheduler is not None:
             scheduler = self.scheduler(optimizer=optimizer)
-            if self._schedule_at_validation() and isinstance(
-                scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
-            ):
+            plateau = isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau)
+            validate_scheduler_interval(self.scheduler_interval, plateau=plateau)
+            if self._schedule_at_validation() and plateau:
                 if not self.scheduler_monitor:
                     raise ValueError("ReduceLROnPlateau requires scheduler_monitor")
                 self._validation_scheduler = scheduler
@@ -651,7 +664,9 @@ class LitNNP(pl.LightningModule):
             lr_scheduler = {"scheduler": scheduler}
             if self.scheduler_monitor:
                 lr_scheduler["monitor"] = self.scheduler_monitor
-            if self._trainer is not None:
+            if self.scheduler_interval != "auto":
+                lr_scheduler["interval"] = self.scheduler_interval
+            elif self._trainer is not None:
                 if self.trainer.val_check_interval < 1.0:
                     warnings.warn(
                         "Learning rate is scheduled after epoch end. To enable scheduling before epoch end, "

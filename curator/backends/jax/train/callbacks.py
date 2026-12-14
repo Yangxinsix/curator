@@ -88,6 +88,10 @@ def settings(cfg, callbacks):
         "lr_threshold": scheduler.get("threshold", 1e-4),
         "min_lr": scheduler.get("min_lr", 0.),
     }
+    # Epoch and eligible validation coincide in the JAX loop. Keep the old
+    # settings for these schedules so existing checkpoints can still resume.
+    if task.get("scheduler_interval") == "step":
+        options["scheduler_interval"] = "step"
     if "callbacks" in trainer and not stop:
         options["patience"] = None
     if options["patience"] is not None and trainer.get("min_epochs"):
@@ -156,8 +160,10 @@ def advance(progress, settings, metrics):
     return decision.save_best
 
 
-def step_scheduler(progress, settings, metrics):
-    """Only the native engine owns Optax's next learning rate."""
+def step_scheduler(progress, settings, metrics, *, interval="epoch"):
+    """Advance the rate once at its configured boundary."""
+    if settings.get("scheduler_interval", "epoch") != interval:
+        return
     if settings["gamma"] is not None:
         progress["lr"] *= settings["gamma"]
         return

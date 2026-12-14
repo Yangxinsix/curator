@@ -5,6 +5,16 @@ from dataclasses import asdict, dataclass
 from math import isfinite
 
 
+def validate_scheduler_interval(interval: str, *, plateau: bool | None = None) -> None:
+    """Validate scheduler timing without importing an optimizer implementation."""
+    if interval not in ("auto", "step", "epoch", "validation"):
+        raise ValueError("task.scheduler_interval must be auto, step, epoch or validation")
+    if plateau is True and interval == "step":
+        raise ValueError("task.scheduler_interval=step requires a scheduler independent of validation metrics")
+    if plateau is False and interval == "validation":
+        raise ValueError("task.scheduler_interval=validation requires ReduceLROnPlateau")
+
+
 @dataclass(frozen=True)
 class Monitor:
     name: str = "val_total_loss"

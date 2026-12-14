@@ -6,6 +6,7 @@ defaults:
 
 _target_: curator.model.LitNNP       # LightningModule wrapper around the model
 scheduler_monitor: ${oc.select:monitor,val_total_loss}
+scheduler_interval: auto            # keep engine defaults, or select step, epoch or validation
 warmup_steps: 0                      # optional linear warmup steps for optimizer
 save_entire_model: True              # save full model object (not just state dict)
 optimizer_groups: null               # optional per-group optimizer overrides, e.g. backbone/readout/output_modules

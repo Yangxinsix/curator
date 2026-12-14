@@ -27,6 +27,11 @@ from curator.backends.jax import runner
     ({"model": {"representation": {"norm_eps": 1e-5}}}, "norm_eps"),
     ({"model": {"representation": {"layer_scales": [1.5]}}}, "layer_scales"),
     ({"task": {"optimizer": {"lr": 0}}}, "task.optimizer"),
+    ({"task": {"scheduler_interval": "step"}}, "task.scheduler_interval"),
+    ({"task": {"scheduler_interval": "bad"}}, "task.scheduler_interval"),
+    ({"task": {"scheduler_interval": "validation",
+               "scheduler": {"_target_": "torch.optim.lr_scheduler.ExponentialLR", "gamma": .9}}},
+     "task.scheduler_interval"),
     ({"data": {"max_neighbors": -1}}, "max_neighbors"),
 ])
 def test_incompatible_config_fails_before_dataset_access(options, field):
@@ -289,3 +294,37 @@ def test_runtime_matmul_precision_is_observed_without_overriding_jax():
             _record_precision(progress, {}, "float32", resuming=True)
         _record_precision(progress, {}, "float32", resuming=True)
         assert progress[key] is None and jax.config.jax_default_matmul_precision is None
+
+
+@pytest.mark.parametrize("interval, advances", [("step", 4), ("epoch", 1)])
+def test_exponential_scheduler_with_accumulation_and_partial_resume(tmp_path, interval, advances):
+    pytest.importorskip("jax")
+    pytest.importorskip("optax")
+    dataset = tmp_path / "varying.traj"
+    frames = []
+    for distance in np.linspace(.7, 1., 8):
+        atoms = Atoms("H2", positions=[[0., 0., 0.], [0., 0., distance]])
+        atoms.calc = SinglePointCalculator(atoms, energy=float(distance ** 2),
+                                           forces=[[0., 0., 2 * distance], [0., 0., -2 * distance]])
+        frames.append(atoms)
+    write(dataset, frames)
+
+    def run(name, steps, resume=None):
+        return runner.train({
+            "run_path": str(tmp_path / name),
+            "data": {"datapath": str(dataset), "num_train": 6, "num_val": 2,
+                     "train_val_split": "sequential", "batch_size": 1},
+            "model": {"representation": {"num_interactions": 1, "num_features": 4, "num_basis": 3}},
+            "trainer": {"max_epochs": 2, "max_steps": steps, "accumulate_grad_batches": 2},
+            "jax": {"resume": resume},
+            "task": {"optimizer": {"lr": .002}, "scheduler_interval": interval,
+                     "scheduler": {"_target_": "torch.optim.lr_scheduler.ExponentialLR", "gamma": .5}},
+        })
+
+    expected = run("continuous", 4)
+    partial = run("partial", 2)
+    assert partial["lr"] == pytest.approx(.002 * (.25 if interval == "step" else 1.))
+    resumed = run("resumed", 4, partial["last_model_path"])
+    assert expected["lr"] == pytest.approx(.002 * .5 ** advances)
+    assert resumed["lr"] == expected["lr"]
+    assert resumed["metrics"] == expected["metrics"]

@@ -16,12 +16,12 @@ from curator.train.callbacks import ValidationScheduler
 
 
 class TinyTask(LitNNP):
-    def __init__(self, plateau=True, missing_metric=False, multiple_loaders=False):
+    def __init__(self, plateau=True, missing_metric=False, multiple_loaders=False, interval="auto"):
         scheduler = (partial(torch.optim.lr_scheduler.ReduceLROnPlateau, patience=0, factor=0.5)
                      if plateau else partial(torch.optim.lr_scheduler.StepLR, step_size=1, gamma=0.5))
         super().__init__(NeuralNetworkPotential(nn.Linear(1, 1)), [],
                          partial(torch.optim.SGD, lr=0.1), scheduler=scheduler,
-                         scheduler_monitor="val_loss",
+                         scheduler_monitor="val_loss", scheduler_interval=interval,
                          save_entire_model=False)
         self.save_configuration(OmegaConf.create({"data": {}, "model": {}}))
         self.validation_steps = []
@@ -120,3 +120,37 @@ def test_state_can_be_restored_after_on_fit_start():
     assert callback.scheduler.last_epoch == 7
     assert callback.scheduler.best == 0.25
     assert callback._pending_state is None
+
+
+@pytest.mark.parametrize("interval, advances", [("step", 4), ("epoch", 2), ("validation", 4)])
+def test_explicit_schedule_with_gradient_accumulation(tmp_path, interval, advances):
+    task = TinyTask(plateau=interval == "validation", interval=interval)
+    fit = trainer(tmp_path, steps=4, accumulate_grad_batches=2)
+    fit.fit(task, loader(4), loader())
+    if interval == "validation":
+        assert not fit.lr_scheduler_configs
+        scheduler = validation_scheduler(fit).scheduler
+    else:
+        assert not any(isinstance(callback, ValidationScheduler) for callback in fit.callbacks)
+        scheduler = fit.lr_scheduler_configs[0].scheduler
+        assert fit.optimizers[0].param_groups[0]["lr"] == pytest.approx(0.1 * 0.5 ** advances)
+    assert scheduler.last_epoch == advances
+
+
+@pytest.mark.parametrize("interval, plateau", [("bad", False), ("step", True), ("validation", False)])
+def test_invalid_scheduler_timing_is_explicit(interval, plateau):
+    with pytest.raises(ValueError, match="scheduler_interval"):
+        TinyTask(interval=interval, plateau=plateau).configure_optimizers()
+
+
+def test_step_schedule_skips_empty_optimizer_windows(tmp_path):
+    class Intermittent(TinyTask):
+        def training_step(self, batch, batch_idx):
+            self._optimizer_updated = batch_idx != 1
+            return super().training_step(batch, batch_idx)
+
+    fit = trainer(tmp_path, steps=3)
+    fit.fit(Intermittent(plateau=False, interval="step"), loader(3), loader())
+    assert fit.global_step == 3
+    assert fit.lr_scheduler_configs[0].scheduler.last_epoch == 2
+    assert fit.optimizers[0].param_groups[0]["lr"] == pytest.approx(.025)

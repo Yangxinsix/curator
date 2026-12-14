@@ -55,6 +55,11 @@ in `manifest.json` for the current file.
 | `trainer.callbacks.model_checkpoint` | Set `monitor` and `mode`. Keep `save_top_k=1`, `save_last=true` and the preset path fields. JAX writes `checkpoints/{best,last}.npz` under `run_path`. |
 | `trainer.callbacks.learning_rate_monitor` and `ema` | Use `logging_interval=epoch` or `step` for the reference learning rate. Configure native EMA with `decay` and `use_num_updates`. |
 
+For exponential decay, `task/scheduler=exponential task.scheduler_interval=step`
+updates the rate after each effective optimizer update. See
+[learning rate schedules](integration.md#learning-rate-schedules) for epoch
+and plateau behavior.
+
 The JAX engine runs JIT-compiled updates and owns its optimizer, scheduler and
 checkpoints. It validates the supported callback settings before training.
 Arbitrary Lightning hooks that need a Trainer or LightningModule require the

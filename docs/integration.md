@@ -91,6 +91,22 @@ structure. Cross-structure padding no longer lowers the loss or physical
 error in a multi-structure batch. Historical scores that included those
 zeros should be recomputed before comparison.
 
+## Learning rate schedules
+
+The default `task.scheduler_interval=auto` preserves the engine's existing
+schedule. To control exponential decay independently of the validation
+frequency, use `task/scheduler=exponential task.scheduler_interval=step`
+or `task/scheduler=exponential task.scheduler_interval=epoch`. Both engines
+count optimizer updates after gradient accumulation for `step`. A window
+with no weighted labels leaves the rate unchanged.
+
+Use `task/scheduler=reduce_on_plateau task.scheduler_interval=validation`
+with a recorded `task.scheduler_monitor` to react to fresh validation metrics.
+The JAX engine validates once per completed epoch. A partial epoch saved
+at the step limit does not advance the epoch or plateau schedule. Keep the
+same interval when resuming. The learning rate monitor's logging interval
+only affects reporting.
+
 ## Compare the same weights
 
 Run the following in a fresh checkout with the CPU environment above. The
