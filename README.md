@@ -206,12 +206,15 @@ Torch. To run any of the seven short-range JAX families directly, use
 [`--backend jax`](docs/jax.md#run-a-jax-model-in-lammps) with a JAX run
 directory or NPZ checkpoint. For standalone CUDA inference, use
 [`--backend pjrt`](interface/pjrt/README.md) with fixed atom and edge
-capacities. That LAMMPS build requires neither Python nor Kokkos at run
-time. Use `--backend native_cuda`
+capacities. This C++ path runs without Python or Kokkos. Use `--backend native_cuda`
 for supported conservative FP32 ACE, CACE, DPA4C Nano, MTP and NEP models.
-[DPA4C Small](docs/dpa4c.md) can use TorchScript or ML-IAP. The [interface guide](interface/README.md)
-covers the element order, MPI and CUDA limits, virial conventions, uncertainty
-outputs and legacy exports.
+[DPA4C Small](docs/dpa4c.md) can use TorchScript or ML-IAP.
+
+For [MPI with ML-IAP](interface/README.md#mpi-with-ml-iap), Torch PaiNN,
+MACE and NequIP support CPU and Kokkos CUDA. JAX ML-IAP supports MPI on
+CPU. For JAX on multiple GPUs, use the [PJRT halo build](interface/pjrt/README.md#run-with-mpi)
+with one GPU per rank. Message passing exchanges features between layers
+using a single model cutoff for the neighbor list.
 
 Use `--help` with the stage, evaluation, conversion, and deployment commands. The MyQueue workflow entry point reads `user_cfg.yaml` from the working directory. Hydra-driven commands also accept direct overrides such as `device=cpu`, `run_path=runs/train`, or `trainer.max_epochs=10`.
 

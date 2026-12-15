@@ -354,13 +354,18 @@ The default remains the JAX setting of the launching environment.
 
 ## Run a JAX model in LAMMPS
 
-Choose `--backend jax` for ML-IAP with Python on CPU or Kokkos CUDA, or
-[`--backend pjrt`](#standalone-cuda-with-pjrt) for a standalone C++ runtime
-on one CUDA device. Both support PaiNN, MACE, NequIP, MTP, NEP, Allegro and eSEN.
-Train a single domain with a full directed neighbor list
-(`data.max_neighbors=null`). The executor supports one process and
-conservative forces. It excludes QEq, direct force heads, ensembles and
-uncertainty outputs.
+Choose `--backend jax` for ML-IAP on CPU with optional MPI, or on one
+Kokkos CUDA GPU. Choose [`--backend pjrt`](#standalone-cuda-with-pjrt)
+for standalone C++ execution with one CUDA GPU per rank. Both support
+PaiNN, MACE, NequIP, MTP, NEP, Allegro and eSEN. Train a single domain
+with a full directed neighbor list (`data.max_neighbors=null`) and use
+conservative forces. QEq, direct force heads, ensembles and uncertainty
+outputs are unsupported.
+
+With MPI, each rank counts the energies of its own atoms. PaiNN, MACE,
+NequIP and eSEN refresh ghost features between layers and return gradients
+to the owning ranks. The first layer can use the species already supplied
+by LAMMPS. One model cutoff suffices for every network depth.
 
 ### ML-IAP with Python
 
@@ -385,8 +390,11 @@ A run directory selects the best checkpoint by default. To choose a
 specific checkpoint, pass its `.npz` path instead. Export folds LoRA
 updates into the EMA weights and keeps the energy scale, shift and
 element references. Keep `model.json` and its weights-only NPZ together.
-See the [LAMMPS guide](../interface/README.md#jax-on-cpu-or-one-gpu) for
-element order, standalone input and single-GPU execution.
+For [CPU MPI](../interface/README.md#mpi-with-ml-iap), check `runtime.mpi`
+in `model.json` and use a host build with `comm_style brick`. With the
+[standalone input](../interface/README.md#jax-on-cpu-or-one-gpu), run
+`CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu mpirun -np 2 lmp -in in.lammps`.
+Each rank grows its own buffers as needed, which can trigger recompilation.
 
 To use the same package on one idle GPU, put the Kokkos CUDA build of
 `lmp` on `PATH` and install GPU-enabled JAX and CuPy for its interpreter.
@@ -427,12 +435,15 @@ CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu curator-deploy runs/jax-painn \
   --max-atoms 32 --max-edges 2048 --target-path runs/lammps-pjrt
 ```
 
-Keep the manifest and the StableHLO payload together. Choose capacities
-for the largest number of owned atoms and directed neighbors inside the
-cutoff. Include periodic images. Exceeding either capacity stops the
-simulation. The [standalone guide](../interface/pjrt/README.md) covers
-the minimal build, `CURATOR_PJRT_PLUGIN`, a complete input file and
-a matched Kokkos benchmark. A direct input uses
+Keep the manifest and both StableHLO files together. The example sizes
+are for one rank. With the [MPI build](../interface/pjrt/README.md#run-with-mpi),
+`--max-atoms` must cover owned and ghost atoms on the largest partition.
+`--max-edges` counts directed edges from local centers within the cutoff,
+including periodic images. Exceeding either limit stops the simulation.
+Older single-payload packages still work on one GPU. The
+[standalone guide](../interface/pjrt/README.md) covers the build,
+`CURATOR_PJRT_PLUGIN`, an input file and a matched Kokkos benchmark.
+A direct input uses
 
 ```lammps
 pair_style curator/pjrt

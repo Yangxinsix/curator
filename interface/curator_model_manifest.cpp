@@ -107,11 +107,11 @@ void read_pjrt(const json &runtime, Deployment &model)
   const auto &abi = runtime.at("pjrt_abi");
   require(abi.is_number_integer() && abi == 1 && runtime.at("platform") == "cuda",
           "Curator PJRT requires CUDA and pjrt_abi 1");
-  for (const auto *key : {"python_required", "libtorch_required", "mpi", "kokkos_required"})
+  for (const auto *key : {"python_required", "libtorch_required", "kokkos_required"})
     require(runtime.at(key) == false, std::string("Curator PJRT requires false for ") + key);
   require(runtime.at("required_lammps_packages") == json::array({"CURATOR"}) &&
           !runtime.value("mpi_requires_kokkos_halo", false) && !runtime.value("mpi_host_only", false),
-          "Curator PJRT requires only the CURATOR package and one MPI rank");
+          "Curator PJRT requires the CURATOR package and its own communication bridge");
 
   constexpr auto limit = std::numeric_limits<std::int32_t>::max();
   auto capacity = [&](const char *key) {
@@ -134,11 +134,11 @@ struct Entry {
   bool mpi, kokkos, mpi_kokkos, mpi_host_only;
 };
 
-Entry read_entry(const json &entry, const fs::path &root)
+Entry read_entry(const json &entry, const fs::path &root, const char *key = "payload")
 {
   const auto backend = entry.at("backend").get<std::string>();
   const auto &runtime = entry.at("runtime");
-  const auto &payload = entry.at("payload");
+  const auto &payload = entry.at(key);
   const auto &format = payload.at("format");
   require((backend == "torchscript" && format == "torchscript") ||
           (backend == "mliap" && format == "python") ||
@@ -167,7 +167,12 @@ Entry read_entry(const json &entry, const fs::path &root)
   if (backend == "jax" || backend == "pjrt")
     require(!uncertainty_bridge, "Curator JAX and PJRT do not support uncertainty");
   const bool mpi = runtime.at("mpi").get<bool>();
-  require(backend != "jax" || !mpi, "Curator JAX supports one MPI rank");
+  if (mpi && (backend == "jax" || backend == "pjrt"))
+    require(runtime.value("mpi_ghost_semantics", "") == "owned_energy_ghost_reverse" &&
+            (backend == "pjrt" || runtime.value("mpi_host_only", false)),
+            "Curator JAX MPI requires a compatible halo deployment");
+  require(entry.contains("halo_payload") == (mpi && backend == "pjrt"),
+          "Only an MPI-capable PJRT package requires a halo payload");
   const bool single_node = runtime.value("mpi_single_node", false);
   require(single_node == (mpi && backend == "native_cuda"),
           "Only single-node MPI is supported for native Curator CUDA models");
@@ -267,6 +272,15 @@ Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda,
 
   const auto root = fs::canonical(fs::absolute(path).parent_path());
   auto entry = read_entry(doc, root);
+  if (pjrt && entry.mpi) {
+    model.halo_payload = read_entry(doc, root, "halo_payload").path;
+    require(model.halo_payload != entry.path, "PJRT requires distinct single-rank and MPI entry points");
+    const auto &width = doc.at("halo_payload").at("max_width");
+    require(width.is_number_integer() && width >= 0 &&
+                width.get<std::uint64_t>() <= std::numeric_limits<std::int32_t>::max() / 2 / model.max_atoms,
+            "Invalid Curator PJRT halo max_width for the configured max_atoms");
+    model.max_halo_width = width.get<int>();
+  }
   if (doc.contains("fallback")) {
     auto fallback = read_entry(doc.at("fallback"), root);
     require(entry.backend == "native_cuda" && fallback.backend == "mliap",

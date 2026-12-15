@@ -11,13 +11,18 @@ from ..tasks.observables import physical
 from .payload import single_domain
 
 
-def make_kernel(model, calibration, *, cuda=False):
+def make_kernel(model, calibration, *, cuda=False, exchange=None):
     """Build a single-domain kernel for a full, directed neighbor list.
 
     Call with ``(params, z, edges, dr, n_atoms, n_edges)``. Counts are dynamic
     int32 scalars. Only the leading rows are live. The host validates their
     species, indices, lengths and capacities. For dr = x_j' - x_i the force
     contribution on i is +dE/ddr, including for a periodic image of i.
+
+    With an exchange, n_atoms counts owned atoms. Their rows precede ghosts
+    and zero padding in z. Edges are centered on owned atoms and may read
+    any live neighbor. Keep both capacities positive even on empty partitions
+    so the compiled graph executes the same exchanges on every partition.
     """
     base = model.base if isinstance(model, FineTune) else model
     if isinstance(base, QEq):
@@ -25,8 +30,15 @@ def make_kernel(model, calibration, *, cuda=False):
     if isinstance(base, MultiDomain) or not single_domain(calibration):
         raise ValueError("The LAMMPS kernel requires a single-domain potential.")
 
+    reverse = exchange is not None and getattr(base, "receiver_column", 0) == 1
+
     def energy(params, z, edges, dr, n_atoms, n_edges):
-        nodes = jnp.arange(z.size, dtype=jnp.int32) < n_atoms
+        owned = jnp.arange(z.size, dtype=jnp.int32) < n_atoms
+        nodes = owned if exchange is None else z > 0
+        if reverse:
+            # The owned center must receive the message. Differentiate the
+            # reversed displacement to keep the caller's original force sign.
+            edges, dr = edges[:, ::-1], -dr
         valid = jnp.arange(edges.shape[0], dtype=jnp.int32) < n_edges
         # Local models use only the node count and precision from positions.
         # The entire geometry comes from dr, with no artificial cell or origins.
@@ -43,7 +55,13 @@ def make_kernel(model, calibration, *, cuda=False):
             "node_mask": nodes,
             "edge_mask": valid,
         }
+        if exchange is not None:
+            batch["_exchange_nodes"] = exchange
         raw = model.atomic_energy(params, batch, positions)
+        # Ghosts contribute features, but only their owner counts the energy
+        # and calibration offsets. The exchange transpose sends gradients back.
+        if exchange is not None:
+            batch = dict(batch, node_mask=owned)
         atomic = physical({"atomic_energy": raw}, batch, calibration)["atomic_energy"]
         return atomic.sum(), atomic
 
@@ -52,6 +70,8 @@ def make_kernel(model, calibration, *, cuda=False):
     def apply(params, z, edges, dr, n_atoms, n_edges):
         leaves = jax.tree_util.tree_leaves(params)
         dtype = leaves[0].dtype if leaves else dr.dtype
+        if exchange is not None and (not z.size or not edges.shape[0]):
+            raise ValueError("Node exchange requires positive atom and edge capacities. Pad empty partitions.")
         if not z.size:  # No valid endpoint for gathers, even on a masked edge.
             return jnp.zeros(0, dtype), jnp.zeros_like(dr, dtype=dtype)
         forces, atomic = differentiate(params, z, edges, dr.astype(dtype), n_atoms, n_edges)

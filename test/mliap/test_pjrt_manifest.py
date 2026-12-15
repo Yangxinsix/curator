@@ -101,6 +101,30 @@ def test_capacity_and_precision(native_reader, tmp_path, package, dtype, n, m):
         assert _probe(native_reader, path, "pjrt", valid=True) == f"pjrt {dtype} {n} {m} O H"
 
 
+def test_mpi_program_is_distinct_and_validated_by_both_readers(native_reader, tmp_path, package):
+    path = tmp_path / "model.json"
+    halo = tmp_path / "halo.mlirbc"
+    halo.write_bytes(b"fixture for the distributed executable")
+    package["runtime"].update(mpi=True, mpi_ghost_semantics="owned_energy_ghost_reverse")
+    _reject(native_reader, tmp_path, package)
+    package["halo_payload"] = dict(format="stablehlo", path=halo.name, max_width=128,
+                                   sha256=hashlib.sha256(halo.read_bytes()).hexdigest())
+    path.write_text(json.dumps(package))
+    validate_capabilities(read_manifest(path), mpi_ranks=2, kokkos=False)
+    if native_reader:
+        _probe(native_reader, path, "pjrt", valid=True)
+    for width in (-1, 1.5, True, 2**30 // 32):
+        package["halo_payload"]["max_width"] = width
+        _reject(native_reader, tmp_path, package)
+    package["halo_payload"]["max_width"] = 128
+    halo.write_bytes(b"corrupt")
+    _reject(native_reader, tmp_path, package)
+    halo.unlink()
+    halo.symlink_to(package["payload"]["path"])
+    package["halo_payload"]["sha256"] = package["payload"]["sha256"]
+    _reject(native_reader, tmp_path, package)
+
+
 def test_native_pair_styles_cannot_dispatch_each_others_payload(native_reader, tmp_path, package):
     if native_reader is None:
         pytest.skip("Set LAMMPS_SRC to check the native pair style dispatch")

@@ -64,9 +64,9 @@ pair style and coefficients again. Keep the same package and element order.
 
 | `--backend` | Payload and requirements | Supported execution |
 | --- | --- | --- |
-| `auto` or `mliap` | Python model, PyTorch, ML-IAP with Python and the Curator bridge | CPU or Kokkos CUDA. The default for ensembles, uncertainty and selected domain heads. |
-| [`jax`](#jax-on-cpu-or-one-gpu) | Weights-only NPZ, JAX and Curator's patched ML-IAP Python bridge | One process on CPU or one Kokkos CUDA GPU. Single-domain short-range models. |
-| [`pjrt`](pjrt/README.md) | StableHLO with frozen JAX weights and a CUDA PJRT plugin | One GPU, host neighbors and fixed graph capacities. The C++ runtime runs without Python, Torch or Kokkos. |
+| `auto` or `mliap` | Python model, PyTorch, ML-IAP with Python and the Curator bridge | CPU or Kokkos CUDA. See [MPI support by model](#mpi-with-ml-iap). Use one rank for ensembles, uncertainty and selected heads. |
+| [`jax`](#jax-on-cpu-or-one-gpu) | Weights-only NPZ, JAX and Curator's patched ML-IAP Python bridge | CPU with optional MPI, or one rank on Kokkos CUDA. Single-domain short-range models. |
+| [`pjrt`](pjrt/README.md) | StableHLO with frozen JAX weights and a CUDA PJRT plugin | One GPU per rank, host neighbors and fixed capacities. The [MPI build](pjrt/README.md#run-with-mpi) uses XLA FFI. |
 | `torchscript` | Scripted potential with LibTorch | Single rank. A conservative, scriptable model with one head. Host neighbor construction. The Torch module may run on CPU or CUDA. |
 | `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Supported MTP, NEP, ACE, CACE and DPA4C Nano configurations. One GPU or experimental [single-node MPI](#native-mtp-and-nep-on-multiple-gpus). |
 
@@ -82,15 +82,56 @@ pair style and coefficients again. Keep the same package and element order.
   checkpoints explicitly. Use the original checkpoints to preserve training
   metadata. When supplying an in-memory potential, make sure it was trained
   without a neighbor cap. That information can be lost in bare weights.
-- Single-model PaiNN, MTP, NEP, ACE, CACE and DPA4C ML-IAP packages support
-  host MPI with `comm_style brick`, no uncertainty and no selected head.
-  ML-IAP on Kokkos, ensembles, uncertainty and TorchScript require one rank.
-  Check `runtime` in `model.json` for the capabilities of each package.
-  The CPU regression covers 1, 2 and 4 ranks on one node.
 - QEq, charge outputs and nonconservative forces are outside this package
   contract. Do not exclude neighbors, limit the neighbor group or use
   training-time `max_neighbors`. A system with explicit bonds must retain
   all neighbors via `special_bonds lj/coul 1 1 1`.
+
+### MPI with ML-IAP
+
+[Reinstall the patches and rebuild LAMMPS](#build-lammps) with MPI and the
+current ML-IAP Python bindings. Use `comm_style brick` and the same package
+on every rank. Check `runtime.mpi` in `model.json` and re-export older
+single-rank packages to enable MPI. A package with `runtime.mpi_host_only`
+requires the host pair style for MPI.
+
+| Single model | Host CPU | Kokkos Serial or CUDA |
+| --- | --- | --- |
+| Torch PaiNN, MACE, NequIP | MPI | MPI |
+| Torch MTP, NEP, ACE, CACE, DPA4C | MPI | One rank |
+| [JAX families](../docs/jax.md#run-a-jax-model-in-lammps) | MPI | One rank |
+
+Each rank computes energies for its own atoms using neighbors within one
+model cutoff. At each message layer, ranks refresh the ghost features needed
+by the next calculation. The backward pass sums their gradients on the
+owners in reverse order. LAMMPS returns ghost forces to the owners. Local
+descriptors use neighboring species directly. Keep the same cutoff as in
+training, regardless of network depth.
+
+With the [input above](#first-run-with-a-trained-model), run a Torch
+model on two CPU ranks. For JAX on CPU also set `JAX_PLATFORMS=cpu`.
+
+```bash
+CUDA_VISIBLE_DEVICES="" mpirun -np 2 lmp -in in.lammps
+```
+
+For Torch message passing, select the command matching the Kokkos build.
+The CUDA example assumes two GPUs visible to both ranks on one node.
+Use `g 1` if the scheduler exposes one distinct GPU to each rank.
+
+```bash
+# Kokkos Serial
+CUDA_VISIBLE_DEVICES="" mpirun -np 2 lmp -k on t 1 -sf kk \
+  -pk kokkos neigh half newton on comm no gpu/aware off -in in.lammps
+# Kokkos CUDA
+mpirun -np 2 lmp -k on g 2 -sf kk \
+  -pk kokkos neigh half newton on comm no gpu/aware off -in in.lammps
+```
+
+Curator registers its Torch message layers automatically. For an external
+backbone, [declare the node inputs and edge direction](../docs/code-layout.md#register-an-external-torch-layer)
+before export. Verify energies, forces and pressure against one rank on
+a structure with neighbors across a partition boundary.
 
 ### JAX on CPU or one GPU
 
@@ -127,9 +168,15 @@ pair_style curator
 pair_coeff * * DIR/model.json H O
 ```
 
-Run one process. Multi-rank MPI is unsupported. On CPU run
-`CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu lmp -in in.lammps`.
-On a free GPU, `-sf kk` selects `pair_style curator/kk` for the same input.
+For host CPU execution, choose the rank count to match your allocation.
+
+```bash
+CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu lmp -in in.lammps
+CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu mpirun -np 2 lmp -in in.lammps
+```
+
+For one free GPU, `-sf kk` selects `pair_style curator/kk` for the same input.
+Keep JAX ML-IAP on one rank with Kokkos. For GPU MPI, use [PJRT](pjrt/README.md#run-with-mpi).
 The global Kokkos settings allow Newton pair communication. Curator
 requests its own full directed neighbor list.
 
@@ -203,11 +250,14 @@ edge forces directly to the CUDA scatter and accumulates forces and virials
 in double precision. Existing builds continue to accept the FP64 buffer.
 Rerun the installer and rebuild LAMMPS to enable direct FP32 writeback.
 
-PaiNN has two independent opt-ins for supported single-model configurations.
-`CURATOR_PAINN_SINGLE_RANK=1` maps periodic images to local owners when a
-valid map is available. `CURATOR_PAINN_FUSED=1` requests fused message
-passing where supported. Verify the reference trajectory before enabling
-either on a new model. See the [operator map](../docs/code-layout.md) and
+On one rank, registered Torch message layers automatically map periodic
+images to local owners using host atom IDs or a valid Kokkos owner map.
+Older bridges that provide exchange callbacks without a rank count keep
+using halo exchange. For PaiNN, `CURATOR_PAINN_SINGLE_RANK=0` forces
+self-exchange on Kokkos. The host path still uses atom IDs.
+`CURATOR_PAINN_FUSED=1` independently requests fused message passing on
+supported inputs. Check a reference trajectory before benchmarking.
+See the [operator map](../docs/code-layout.md) and
 [benchmark commands](../scripts/benchmarks/README.md).
 
 ## Native MTP and NEP on multiple GPUs
@@ -394,6 +444,9 @@ lmp -h
 
 For TorchScript alone use `PKG_CURATOR=ON`, `Torch_DIR` and the common
 build flags. ML-IAP, Python, ML-SNAP, MPI and Kokkos may all be disabled.
+For Kokkos Serial, add `-D PKG_KOKKOS=ON -D Kokkos_ENABLE_SERIAL=ON` to
+the CPU configuration in a fresh build directory.
+
 For a Kokkos CUDA build select the architecture for your GPU. The example
 below targets Blackwell SM120 and enables the native descriptor executors,
 which require CUDA-enabled PyTorch and a matching CUDA toolkit. For **JAX
@@ -434,7 +487,7 @@ interpreter. The tests compare to an independent CPU JAX calculation.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu CURATOR_TEST_LAMMPS_JAX=cpu \
-  python -m pytest -q test/mliap/test_lammps_jax.py
+  python -m pytest -q test/mliap/test_lammps_jax.py test/mliap/test_jax_lammps_mpi.py
 ```
 
 For the GPU check, select one idle device and run the tests serially.

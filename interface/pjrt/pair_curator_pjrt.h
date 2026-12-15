@@ -11,6 +11,7 @@ PairStyle(curator/pjrt,PairCuratorPjrt);
 
 namespace curator {
 class PjrtGraph;
+class PjrtHalo;
 class PjrtRunner;
 }
 
@@ -28,12 +29,17 @@ class PairCuratorPjrt final : public Pair {
   double init_one(int, int) override { return cutoff_; }
   void compute(int, int) override;
   double memory_usage() override;
+  int pack_forward_comm(int, int *, double *, int, int *) override;
+  void unpack_forward_comm(int, int, double *) override;
+  int pack_reverse_comm(int, int, double *) override;
+  void unpack_reverse_comm(int, int *, double *) override;
 
  private:
   void validate_context() const;
 
   std::unique_ptr<curator::PjrtRunner> runner_;
   std::unique_ptr<curator::PjrtGraph> graph_;
+  std::unique_ptr<curator::PjrtHalo> halo_;
   double cutoff_ = 0.0;
   int previous_local_ = -1, previous_ghost_ = -1;
   bool production_md_ = false;

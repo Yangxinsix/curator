@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 
+from ..distributed import exchange_nodes
 from .equivariant import (
     SCALAR,
     EquivariantPotential,
@@ -92,6 +93,8 @@ class NequIP(EquivariantPotential):
         types, known = self.atom_types(batch)
         features = {SCALAR: params["embedding.weight"][types, :, None]}
         for i, inputs, paths, _, outputs in self._layers():
+            if i:
+                features = exchange_nodes(batch, features)
             prefix = f"interactions.{i}"
             filters = mlp(params, f"{prefix}.radial", radial, self.radial_mlp_depth) * envelope
             projected = {

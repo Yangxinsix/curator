@@ -26,25 +26,35 @@ def _commands(script: str) -> dict[str, list[list[str]]]:
     return commands
 
 
-def _validate_kokkos_options(args: list[str], *, native_mpi: bool = False) -> list[str]:
+def _validate_kokkos_options(args: list[str], *, mpi_backend: str | None = None) -> list[str]:
     # The accelerated executor asks for its own full list. Kokkos must still
     # use global half storage to allow Newton pair on.
+    required = [("neigh", "half"), ("newton", "on")]
+    if mpi_backend == "mliap":
+        # Classic atom and feature exchanges work on both CUDA and Kokkos
+        # Serial. The latter ignores gpu/aware and needs comm no explicitly.
+        required.append(("comm", "no"))
     missing = []
-    for key, expected in (("neigh", "half"), ("newton", "on")):
+    for key, expected in required:
         if key not in args:
             missing.extend([key, expected])
             continue
         i = args.index(key)
         if args.count(key) != 1 or args[i + 1:i + 2] != [expected]:
             raise ValueError(f"Curator requires Kokkos {key} {expected}.")
-    if native_mpi:
-        # gpu/aware off makes LAMMPS use the classic (host-staged)
-        # exchange and reverse communication paths. "comm host" is distinct.
+    if mpi_backend == "mliap":
+        for i, key in enumerate(args):
+            if key.startswith("comm/") and args[i + 1:i + 2] != ["no"]:
+                raise ValueError("Curator ML-IAP MPI requires classic communication (comm no).")
+    if mpi_backend in {"native_cuda", "mliap"}:
         aware = [i for i, arg in enumerate(args) if arg in ("gpu/aware", "cuda/aware")]
         if not aware:
             missing.extend(["gpu/aware", "off"])
-        elif len(aware) != 1 or args[aware[0] + 1:aware[0] + 2] not in (["off"], ["no"], ["0"]):
-            raise ValueError("Native multi-GPU Curator requires Kokkos gpu/aware off.")
+        elif len(aware) != 1 or args[aware[0] + 1:aware[0] + 2] not in (["off"], ["no"], ["false"], ["0"]):
+            raise ValueError("Curator multi-GPU execution requires Kokkos gpu/aware off.")
+    if mpi_backend == "native_cuda":
+        # gpu/aware off already changes native CUDA's device communication
+        # to the classic path. An explicit "comm host" takes a different path.
         for i, key in enumerate(args):
             if key in ("comm", "comm/exchange", "comm/forward", "comm/reverse") and args[i + 1:i + 2] == ["host"]:
                 raise ValueError("Native multi-GPU Curator requires classic communication (comm no).")
@@ -52,7 +62,7 @@ def _validate_kokkos_options(args: list[str], *, native_mpi: bool = False) -> li
 
 
 def validate_package_input(
-    script: str, *, manifest: dict, model_file: Path, run_dir: Path, steps: int,
+    script: str, *, manifest: dict, model_file: Path, run_dir: Path, steps: int, mpi_ranks: int = 1,
 ) -> tuple[str, bool]:
     """Check actual commands after placeholder substitution, including custom inputs."""
     commands = _commands(script)
@@ -110,7 +120,11 @@ def validate_package_input(
         if args[:1] == ["kokkos"]:
             if pjrt:
                 raise ValueError("Curator PJRT does not support Kokkos. Remove package kokkos.")
-            if _validate_kokkos_options(args[1:]):
+            # A package command in the input runs after the launcher's -pk.
+            # Check ML-IAP overrides without requiring the script to repeat -pk.
+            halo = mpi_ranks > 1 and manifest["backend"] == "mliap"
+            missing = _validate_kokkos_options(args[1:], mpi_backend="mliap" if halo else None)
+            if "neigh" in missing or "newton" in missing:
                 raise ValueError("An explicit package kokkos command must set neigh half newton on.")
             kokkos = True
     for args in commands.get("suffix", []):
@@ -127,7 +141,7 @@ def validate_package_input(
     return atom_style[0], kokkos
 
 
-def _mpi_ranks(command: list[str]) -> int:
+def mpi_rank_count(command: list[str]) -> int:
     for i, token in enumerate(command):
         match = re.fullmatch(r"(?:--?np?|--ntasks)=?(\d*)", token)
         if match:
@@ -164,7 +178,7 @@ def package_command(command: list[str], manifest: dict, kokkos_requested: bool) 
     pk_end, pk_args = flags.get("package", (0, []))
     enabled = bool(k_args) and k_args[0] in {"on", "yes", "true"}
     kokkos = kokkos_requested or enabled or "kk" in suffix or bool(pk_args)
-    ranks = _mpi_ranks(command)
+    ranks = mpi_rank_count(command)
     validate_capabilities(
         manifest, mpi_ranks=ranks, kokkos=kokkos,
         use_fallback=manifest["backend"] == "native_cuda" and not kokkos,
@@ -174,10 +188,10 @@ def package_command(command: list[str], manifest: dict, kokkos_requested: bool) 
     if (k_args and not enabled) or (suffix and suffix != ["kk"]):
         raise ValueError("Conflicting Kokkos options. Curator requires -k on and -sf kk.")
 
-    native_mpi = manifest["backend"] == "native_cuda" and ranks > 1
+    mpi_backend = manifest["backend"] if ranks > 1 else None
     # All devices visible per rank is the default. A launcher that masks to
     # one device per rank can explicitly pass "-k on g 1".
-    gpus = str(ranks) if native_mpi else "1"
+    gpus = str(ranks) if mpi_backend in {"native_cuda", "mliap"} else "1"
     result = list(command)
     additions = []
     if not k_args:
@@ -185,14 +199,16 @@ def package_command(command: list[str], manifest: dict, kokkos_requested: bool) 
     else:
         gpu_options = [i for i, arg in enumerate(k_args) if arg in ("g", "gpus")]
         if not gpu_options:
-            additions.append((k_end, ["g", gpus]))
+            # Explicit threads without a GPU count select host Kokkos for ML-IAP.
+            if manifest["backend"] != "mliap" or not {"t", "threads"}.intersection(k_args):
+                additions.append((k_end, ["g", gpus]))
         else:
             i = gpu_options[0] + 1
             if len(gpu_options) > 1 or i >= len(k_args) or not k_args[i].isdecimal() or int(k_args[i]) < 1:
                 raise ValueError("Expected one positive Kokkos GPU count after g.")
     if not suffix:
         result.extend(["-sf", "kk"])
-    missing = _validate_kokkos_options(pk_args, native_mpi=native_mpi)
+    missing = _validate_kokkos_options(pk_args, mpi_backend=mpi_backend)
     if pk_args:
         additions.append((pk_end, missing))
     else:

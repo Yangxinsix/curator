@@ -1,7 +1,8 @@
 # Run a Curator JAX potential through PJRT
 
-`pair_style curator/pjrt` runs on one CUDA device and one LAMMPS rank.
-It uses LAMMPS' host neighbor list and integrator. A C++ adapter sends a
+`pair_style curator/pjrt` uses one CUDA GPU per LAMMPS rank. Start with
+[one GPU](#run-on-one-gpu) or enable [MPI](#run-with-mpi) for multiple GPUs.
+LAMMPS runs the neighbor list and integrator on the host. A C++ adapter sends a
 packed graph to the [PJRT plugin](https://openxla.org/xla/pjrt) and
 accumulates the returned energy derivatives into LAMMPS forces and virials.
 The standalone build runs without Python, LibTorch, Kokkos, CuPy or ML-IAP.
@@ -59,21 +60,29 @@ CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu curator-deploy runs/jax-painn \
 curator-inspect model runs/lammps-pjrt/model.json
 ```
 
-- `--max-atoms` counts owned atoms. Ghost atoms use their local owner's index.
-- `--max-edges` counts directed edges strictly inside the model cutoff.
-  Count both directions and all periodic images, including self-images.
-  The LAMMPS neighbor skin can add candidates outside the cutoff.
-- Size for the densest expected configuration, including thermal motion
-  and cell compression. For example, 224 atoms with at most 64 active
-  directed neighbors per atom fit in 224 atoms and 14336 edges.
-  Oversizing increases GPU work and transfer volume. Exceeding either
-  limit stops the calculation. Export again with larger capacities.
+The example capacities are for one rank. Choose limits that cover the
+largest partition at any step, including atom migration and compression.
 
-The exporter folds LoRA into EMA weights and freezes calibration and
-parameters into a [portable StableHLO module](https://openxla.org/stablehlo/compatibility).
-It requests highest matrix multiplication precision. Keep `model.json` and
-the content-addressed `.mlirbc` together. The runtime verifies the payload
-digest and compilation output. Only load trusted models and plugin binaries.
+| Capacity | One rank | Multiple ranks |
+| --- | --- | --- |
+| `--max-atoms` | Owned atoms. Periodic images use their owner's index. | Owned **plus all ghost atoms** on each rank, including periodic copies. |
+| `--max-edges` | All directed edges inside the cutoff. | Directed edges inside the cutoff whose center is owned by that rank. |
+
+Count each periodic image, including self-images. A pair contributes both
+directions when both centers belong to the rank. Neighbors in the skin
+outside the model cutoff use no edge slots. Oversizing increases GPU work
+and transfer volume. Exceeding either limit stops the calculation. Export
+again with larger capacities.
+
+The exporter merges LoRA into EMA weights and freezes the parameters and
+calibration into [StableHLO](https://openxla.org/stablehlo/compatibility)
+with highest matrix multiplication precision. Keep `model.json` and both
+content-addressed `.mlirbc` files together. One rank uses `payload`.
+Multiple ranks require `runtime.mpi=true` and use `halo_payload`. The exporter
+records the largest packed feature width in `halo_payload.max_width` so LAMMPS
+can allocate communication buffers before the first timestep. Earlier
+single-payload exports still run on one rank. Re-export them to enable MPI.
+Only load trusted models and plugin binaries.
 
 ## Run on one GPU
 
@@ -143,6 +152,44 @@ standalone executable.
 grep -F 'Curator selected backend: pjrt' runs/lammps-pjrt-smoke/lammps.log
 ```
 
+## Run with MPI
+
+Use MPI 3 or newer, the CUDA toolkit and a PJRT plugin with the stream and
+GPU custom call extensions. Reapply the current installer. Configure a
+separate build using the JAX headers that contain `xla/ffi/api/ffi.h`.
+
+```bash
+python interface/install_lammps.py --pjrt-only "$LAMMPS_SRC"
+cmake -S "$LAMMPS_SRC/cmake" -B build/lammps-pjrt-mpi \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 \
+  -DPKG_CURATOR=ON -DCURATOR_PJRT_ONLY=ON -DBUILD_MPI=ON \
+  -DCURATOR_PJRT_CUDA=ON -DCUDAToolkit_ROOT="$CUDA_HOME" \
+  -DCURATOR_PJRT_HALO=ON \
+  -DCURATOR_XLA_INCLUDE_DIR="$(python -c 'from jax import ffi; print(ffi.include_dir())')"
+cmake --build build/lammps-pjrt-mpi --target lmp --parallel 4
+```
+
+Set `CURATOR_PJRT_PLUGIN` as [above](#run-on-one-gpu). Use
+`pair_style curator/pjrt` and `comm_style brick`. All ranks must read
+the same manifest and [payloads sized for every partition](#export-on-cpu).
+Leave Kokkos disabled. On a cluster node with two GPUs assigned to the job, run
+
+```bash
+mpirun -np 2 build/lammps-pjrt-mpi/lmp -in in.pjrt
+```
+
+Keep the scheduler's device mask for this run. With multiple visible
+GPUs, each process selects a GPU by its node-local MPI rank.
+If the launcher exposes only its assigned GPU, the process uses device
+zero within that mask. Ranks on a node must have distinct physical GPUs.
+
+The neighbor list covers one model cutoff. Ranks refresh ghost features
+between message layers and return gradients in reverse order. Only owned
+atoms contribute energy. XLA FFI stages exchanged rows through host
+memory for LAMMPS communication. CUDA graph capture cannot span these
+calls. Multi-GPU scaling has yet to be measured. Check energy, forces
+and pressure against a one-rank run before benchmarking.
+
 ## Compare with Kokkos
 
 Set `LMP_KK` to the matching Curator Kokkos CUDA executable with the
@@ -196,9 +243,12 @@ There is still a host-device round trip each step.
   and interleaved endpoints, plus a real array of Cartesian edge vectors.
   The flat result contains atomic energies followed by edge derivatives.
 - [pair_curator_pjrt.cpp](pair_curator_pjrt.cpp) owns the LAMMPS callbacks.
-  [curator_pjrt_graph.h](curator_pjrt_graph.h) folds periodic images by
-  ID, preserves image coordinates for virials and validates results before
-  additive force and energy writeback.
+  [curator_pjrt_graph.h](curator_pjrt_graph.h) folds periodic images by ID
+  on one rank and retains ghost rows with MPI. It preserves image coordinates
+  for virials and validates results before force and energy writeback.
+- [XLA FFI handlers](curator_pjrt_halo.h) pass feature rows to the
+  [MPI adapter](curator_pjrt_mpi.h). The LAMMPS thread handles
+  [brick communication](../distributed/curator_halo.h).
 - [curator_pjrt.cpp](curator_pjrt.cpp) loads the plugin with `dlopen`,
   compiles once and manages buffers and completion events. It uses
   [OpenXLA's compile options](https://github.com/openxla/xla/blob/97b8433b3ed82b78b742f751d2c7f510e5d78d25/xla/pjrt/proto/compile_options.proto)
@@ -206,9 +256,9 @@ There is still a host-device round trip each step.
 - [curator_pjrt_cuda.h](curator_pjrt_cuda.h) manages the optional CUDA
   stream transfers. [curator_pjrt_api.h](curator_pjrt_api.h) provides
   common error handling and PJRT handle lifetimes.
-- [pjrt_c_api.h](pjrt_c_api.h) and the
-  [stream extension](pjrt_c_api_stream_extension.h) come from
+- [pjrt_c_api.h](pjrt_c_api.h), the [GPU extension](pjrt_c_api_gpu_extension.h)
+  and the [stream extension](pjrt_c_api_stream_extension.h) come from
   [OpenXLA 97b8433](https://github.com/openxla/xla/blob/97b8433b3ed82b78b742f751d2c7f510e5d78d25/xla/pjrt/c/pjrt_c_api.h)
   under [Apache 2.0](LICENSE.openxla). The local C++ macro qualifies
-  callback types for GCC without changing the C ABI. The stream header
-  includes the adjacent C API header.
+  callback types for GCC without changing the C ABI. Both extension headers
+  include the adjacent C API header.

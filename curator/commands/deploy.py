@@ -182,8 +182,8 @@ def _parse_args(argv: Optional[List[str]] = None):
     parser.add_argument("--backend", choices=BACKENDS,
                         help="LAMMPS executor. auto uses ML-IAP (converting JAX PaiNN to Torch). "
                              "Use jax for NPZ or pjrt for CUDA StableHLO.")
-    parser.add_argument("--max-atoms", type=int, help="PJRT only. Maximum local atom count (required).")
-    parser.add_argument("--max-edges", type=int, help="PJRT only. Maximum directed edges inside cutoff (required).")
+    parser.add_argument("--max-atoms", type=int, help="PJRT only. Maximum atoms per rank, including MPI ghosts.")
+    parser.add_argument("--max-edges", type=int, help="PJRT only. Maximum directed edges per rank inside cutoff.")
     parser.add_argument("--head", type=int, help="Domain ID for a multi-domain ML-IAP package")
     parser.add_argument("--no-reference-fallback", action="store_true",
                         help="Omit the ML-IAP reference payload for a native CUDA package")

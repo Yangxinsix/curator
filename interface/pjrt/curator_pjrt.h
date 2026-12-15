@@ -10,7 +10,10 @@ namespace curator {
 // supplied to run() are contiguous host arrays and need only live until return.
 class PjrtRunner {
  public:
-  PjrtRunner(const std::string &model_path, int max_atoms, int max_edges, bool fp64);
+  // A nonnegative MPI device selects the rank-local CUDA ordinal and enables
+  // the typed FFI calls used by the distributed executable.
+  PjrtRunner(const std::string &model_path, int max_atoms, int max_edges, bool fp64,
+             int mpi_device = -1);
   ~PjrtRunner();
   static const char *transfer_mode();
 

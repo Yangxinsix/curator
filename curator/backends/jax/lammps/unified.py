@@ -1,4 +1,4 @@
-"""Single-rank ML-IAP Unified adapter. Model state lives for the pair style's lifetime."""
+"""ML-IAP Unified adapter for host partitions and single-device Kokkos."""
 
 import numpy as np
 
@@ -21,6 +21,7 @@ class JAXUnified:
         self.capacity = (0, 1)
         self._device = None
         self._cuda = None
+        self._halo = None
 
     def compute_descriptors(self, data):
         pass  # Unified computes both the representation and its derivative in compute_forces.
@@ -28,7 +29,7 @@ class JAXUnified:
     def compute_gradients(self, data):
         pass
 
-    def _initialize(self, cuda):
+    def _initialize(self, cuda, distributed):
         import jax
         from ..models import enable_x64, model_from_spec
         from .kernel import make_kernel
@@ -41,24 +42,34 @@ class JAXUnified:
         else:
             device = jax.devices("cpu")[0]
             self._host = GraphBuffers(np, self.element_types, self.dtype)
+            if distributed:
+                from .host_exchange import HostExchange
+
+                self._halo = HostExchange()
         with jax.default_device(device), enable_x64(self.dtype == np.float64):
             model = model_from_spec(self._spec)
             if {k: v.shape for k, v in self._weights.items()} != model.shapes():
                 raise ValueError("JAX ML-IAP parameter shapes disagree with the model")
             self._params = jax.device_put(self._weights, device)
-            self._apply = make_kernel(model, self._calibration, cuda=cuda)
+            exchange = self._halo.exchange if distributed else None
+            self._apply = make_kernel(model, self._calibration, cuda=cuda, exchange=exchange)
         del self._weights
         self._device = device
 
     def compute_forces(self, data):
-        n, m = int(data.nlocal), int(data.npairs)
-        if data.nprocs != 1:
-            raise ValueError("JAX ML-IAP supports a single MPI rank")
+        n, m, ranks = int(data.nlocal), int(data.npairs), data.nprocs
+        cuda = bool(getattr(data, "is_cuda", False))
+        distributed = ranks > 1
+        if distributed and (cuda or not getattr(data, "host_exchange", False)
+                            or not callable(getattr(data, "forward_exchange", None))
+                            or not callable(getattr(data, "reverse_exchange", None))):
+            raise ValueError("JAX ML-IAP needs host exchange for multiple ranks. "
+                             "Use a single MPI rank with Kokkos or use PJRT for GPU MPI.")
         if not data.zero_based_types or data.nlistatoms != n or data.natomneigh != n:
             raise ValueError("JAX ML-IAP needs all owned atoms, zero-based types and ghostneigh=0")
-        if n < 0 or m < 0 or data.ntotal < n or (not n and m):
+        if ranks < 1 or n < 0 or m < 0 or data.ntotal < n or (not n and m):
             raise ValueError("Invalid ML-IAP atom or pair counts")
-        if not n:
+        if not n and not distributed:
             if data.eflag & 1:
                 data.energy = 0.
             return
@@ -66,19 +77,23 @@ class JAXUnified:
         import jax
         from ..models import enable_x64
 
-        cuda = bool(getattr(data, "is_cuda", False))
         if self._device is None:
-            self._initialize(cuda)
+            self._initialize(cuda, distributed)
         elif cuda != (self._cuda is not None):
             raise ValueError("ML-IAP changed device type during a simulation")
-        self.capacity = _grow(self.capacity[0], n), _grow(self.capacity[1], m)
+        elif distributed != (self._halo is not None):
+            raise ValueError("ML-IAP changed MPI mode during a simulation")
+        nodes = data.ntotal if distributed else n
+        self.capacity = max(1, _grow(self.capacity[0], nodes)), _grow(self.capacity[1], m)
         with jax.default_device(self._device), enable_x64(self.dtype == np.float64):
             if cuda:
                 self._cuda.evaluate(data, self.capacity, self._apply, self._params)
             else:
-                args = self._host.pack(data, self.capacity)
-                result = self._apply(self._params, *args, np.int32(n), np.int32(m))
-                _write_host(data, *jax.device_get(result))
+                graph = self._host.pack(data, self.capacity, distributed=distributed)
+                args = (self._params, *graph, np.int32(n), np.int32(m))
+                result = (self._halo.evaluate(data, self._apply, *args) if distributed
+                          else jax.device_get(self._apply(*args)))
+                _write_host(data, *result)
 
 
 def _write_host(data, atomic, forces):
@@ -87,7 +102,7 @@ def _write_host(data, atomic, forces):
         raise FloatingPointError("JAX ML-IAP returned nonfinite energies or forces")
     if data.eflag & 1:
         data.energy = float(atomic[:n].sum(dtype=np.float64))
-    if data.eflag & 2:
+    if n and data.eflag & 2:
         indices = data.iatoms[:n]
         _check_indices(indices, n, "ilist")
         values = np.ascontiguousarray(atomic[indices], dtype=np.float64)

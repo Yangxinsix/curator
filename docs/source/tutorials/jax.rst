@@ -431,9 +431,9 @@ Run JAX in LAMMPS
 
 For a single-domain short-range model trained with full neighbor lists,
 see :doc:`the LAMMPS deployment guide </interface/lammps>`. Choose
-``--backend jax`` for ML-IAP on CPU or Kokkos CUDA. Choose
-``--backend pjrt`` for :ref:`standalone C++ inference on one GPU <curator-pjrt>`
-with fixed atom and directed edge capacities. Both use the calibrated EMA
+``--backend jax`` for ML-IAP on CPU with optional MPI or on one Kokkos CUDA
+GPU. Choose ``--backend pjrt`` for :ref:`standalone C++ inference <curator-pjrt>`
+with one GPU per rank and fixed graph capacities. Both use the calibrated EMA
 weights and merge LoRA during export.
 
 Convert standard PaiNN weights

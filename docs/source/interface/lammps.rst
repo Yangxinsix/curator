@@ -70,11 +70,11 @@ Select a backend
   Python models, selected domain heads and uncertainty. For standard
   single-domain JAX PaiNN it converts the weights to Torch on CPU.
 * ``--backend jax`` runs single-domain PaiNN, MACE, NequIP, MTP, NEP,
-  Allegro or eSEN on one CPU process or one GPU. Use conservative
-  forces without uncertainty, ensembles or multiple MPI ranks.
+  Allegro or eSEN on CPU with optional MPI or on one Kokkos CUDA GPU.
+  Use conservative forces without uncertainty or ensembles.
 * ``--backend pjrt`` runs the same seven JAX families through
-  :ref:`a standalone C++ pair style <curator-pjrt>` on one GPU.
-  Supply fixed atom and directed edge capacities.
+  :ref:`a standalone C++ pair style <curator-pjrt>` with one GPU per rank.
+  Supply fixed per-rank atom and directed edge capacities.
 * ``--backend torchscript`` runs a single scriptable potential on one
   rank with LibTorch. It requires the CURATOR package and atom IDs.
 * ``--backend native_cuda`` selects the native FP32 executor for supported
@@ -105,10 +105,20 @@ Python and the updated Cython bindings. The embedded Python interpreter
 must import ``curator`` and ``jax``. JAX inference runs without importing
 Torch. The CMake build still links LibTorch.
 
-On CPU, use ``pair_style curator`` and run
-``CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu lmp -in in.lammps``.
-For a single free GPU, use GPU-enabled JAX and CuPy 13.6 or newer
-matching the CUDA version of Kokkos. The following command selects
+On CPU, use ``pair_style curator``. For MPI, use a host build with
+``comm_style brick`` and a package declaring ``runtime.mpi``. Each rank
+counts only its owned atoms' energies. Torch and JAX share LAMMPS host
+communication for exchanging features and returning gradients. The
+neighbor list extends to one model cutoff regardless of network depth.
+
+.. code-block:: bash
+
+   CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu lmp -in in.lammps
+   CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu mpirun -np 2 lmp -in in.lammps
+
+Keep JAX ML-IAP on one rank with Kokkos. For GPU MPI, use
+:ref:`PJRT <curator-pjrt>`. For a single free GPU, use GPU-enabled JAX and
+CuPy 13.6 or newer matching the CUDA version of Kokkos. This command selects
 ``pair_style curator/kk`` for the same input.
 
 .. code-block:: bash
@@ -150,12 +160,14 @@ and ``CUDA_HOME`` to the CUDA toolkit root. The build uses C++17, CMake
      --target lammps --backend pjrt --max-atoms 32 --max-edges 2048 \
      --element-types Li O P Fe --target-path runs/lammps-pjrt
 
-The example capacities are for the 28-atom tutorial structure. Include all
-directed edges strictly inside the cutoff, counting periodic images and
-both directions. Allow for the densest configuration. A capacity overflow
+The example capacities are for the 28-atom tutorial structure on one rank.
+On one rank, ``--max-atoms`` counts owned atoms. With MPI it must cover
+owned and ghost atoms together on each rank. ``--max-edges`` counts all
+directed edges from local centers strictly inside the cutoff, including
+periodic images. Size for the busiest rank at any step. A capacity overflow
 stops the simulation. Export a larger package to increase the limits.
 
-Keep the StableHLO file next to its manifest. In the input above, use
+Keep both StableHLO files next to the manifest. In the input above, use
 ``atom_style atomic`` and replace the two pair commands with
 
 .. code-block:: text
@@ -165,7 +177,7 @@ Keep the StableHLO file next to its manifest. In the input above, use
 
 Set ``CURATOR_PJRT_PLUGIN`` to the absolute path of a trusted CUDA PJRT
 shared library. The tested plugin comes from ``jax-cuda12-pjrt`` 0.12.1
-and uses PJRT C API 0.118. Run on one free device without Kokkos flags.
+and uses PJRT C API 0.118. Omit Kokkos flags. For one free GPU, run
 
 .. code-block:: bash
 
@@ -177,6 +189,31 @@ buffers and transfers results back to the host on every step. To build
 without the CUDA toolkit, drop ``-DCUDAToolkit_ROOT`` and turn
 ``CURATOR_PJRT_CUDA`` off. This selects the plugin's host transfer API.
 Both builds need the CUDA driver and the GPU plugin at run time.
+
+PJRT with MPI
+~~~~~~~~~~~~~
+
+For multiple GPUs, configure a separate build with MPI 3 or newer and
+the CUDA toolkit. Use the current installer, a matching GPU plugin with
+stream and custom call extensions, and the JAX headers containing
+``xla/ffi/api/ffi.h``.
+
+.. code-block:: bash
+
+   cmake -S "$LAMMPS_SRC/cmake" -B build/lammps-pjrt-mpi \
+     -DCMAKE_BUILD_TYPE=Release -DBUILD_MPI=ON -DPKG_CURATOR=ON \
+     -DCURATOR_PJRT_ONLY=ON -DCURATOR_PJRT_CUDA=ON -DCUDAToolkit_ROOT="$CUDA_HOME" \
+     -DCURATOR_PJRT_HALO=ON \
+     -DCURATOR_XLA_INCLUDE_DIR="$(python -c 'from jax import ffi; print(ffi.include_dir())')"
+   cmake --build build/lammps-pjrt-mpi --target lmp --parallel 4
+   mpirun -np 2 build/lammps-pjrt-mpi/lmp -in in.pjrt
+
+Use ``comm_style brick`` and a package sized for your partitions. Multiple
+ranks select ``halo_payload``, which uses XLA FFI and host staging for
+communication. One rank uses ``payload`` and can still run older packages.
+Each node-local rank selects its own GPU. The scheduler can also expose
+one distinct physical GPU to each rank. Validate energies, forces and
+pressure against one rank before measuring scaling.
 
 Optional native pressure
 ------------------------
@@ -222,7 +259,8 @@ node with two GPUs visible to both ranks, run
 Check the per-rank PCI identifiers in the log. Each rank needs a distinct
 physical GPU. If the launcher masks each rank to its own device, use
 ``-k on g 1``. Keep classic host-staged communication and Newton pair
-communication enabled. The ML-IAP CUDA path still requires one rank.
+communication enabled. See :doc:`ML-IAP <lammps_mliap>` for the separate
+Torch message-passing path.
 
 Build and compatibility
 -----------------------

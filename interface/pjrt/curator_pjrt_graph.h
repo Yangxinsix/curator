@@ -14,13 +14,14 @@
 
 namespace curator {
 
-// Single-rank, full directed lists. Fold periodic images only for message
-// passing. The original image coordinates determine both dr and the virial.
+// Full directed lists, centered on owned atoms. On one rank fold periodic
+// images onto their owners. Distributed models address the ghost slots directly
+// and leave their forces and atomic virials for LAMMPS reverse communication.
 class PjrtGraph {
  public:
   PjrtGraph(int max_atoms, int max_edges, bool fp64, double cutoff,
-            std::vector<std::int32_t> type_z)
-      : max_atoms_(max_atoms), max_edges_(max_edges), fp64_(fp64),
+            std::vector<std::int32_t> type_z, bool distributed = false)
+      : max_atoms_(max_atoms), max_edges_(max_edges), fp64_(fp64), distributed_(distributed),
         cutsq_(cutoff * cutoff), type_z_(std::move(type_z))
   {
     // Keep the LAMMPS index and both flattened buffer lengths within the ABI.
@@ -37,7 +38,7 @@ class PjrtGraph {
       throw std::runtime_error("Invalid PJRT type-to-atomic-number mapping");
 
     graph_.resize(2 + max_atoms + 2 * max_edges);
-    images_.resize(max_edges);
+    if (!distributed_) images_.resize(max_edges);
     seen_.resize(max_atoms);
     force_.resize(max_atoms);
     if (fp64_) {
@@ -65,6 +66,10 @@ class PjrtGraph {
 
   void pack(LAMMPS_NS::Atom *atom, LAMMPS_NS::NeighList *list, bool rebuild)
   {
+    // A failed pack can leave partially written rows. Clear the entire
+    // inactive tail on the next call in that case.
+    const int old_nodes = packed_ ? nodes() : max_atoms_;
+    const int old_edges = packed_ ? graph_[1] : max_edges_;
     packed_ = false;
     const int n = atom->nlocal;
     if (n < 0 || n > max_atoms_) throw std::runtime_error("PJRT max_atoms exceeded. Export with a larger --max-atoms.");
@@ -74,23 +79,33 @@ class PjrtGraph {
         (n && (!list->ilist || !list->numneigh || !list->firstneigh)))
       throw std::runtime_error("PJRT requires one full neighbor row per owned atom");
     const int total = n + atom->nghost;
-    if (total && (!atom->tag_enable || !atom->tag || !atom->type || !atom->x))
-      throw std::runtime_error("PJRT requires atom IDs, species and positions");
-    refresh_owners(atom, n, total, rebuild);
+    const int active = distributed_ ? total : n;
+    if (active > max_atoms_)
+      throw std::runtime_error("PJRT max_atoms exceeded by owned and ghost atoms. Export with a larger --max-atoms.");
+    if (total && (!atom->type || !atom->x))
+      throw std::runtime_error("PJRT requires atom species and positions");
+    if (!distributed_) {
+      if (total && (!atom->tag_enable || !atom->tag))
+        throw std::runtime_error("PJRT requires atom IDs to fold periodic images");
+      refresh_owners(atom, n, total, rebuild);
+    }
     for (int i = 0; i < total; ++i) {
       const int type = atom->type[i];
       if (type < 1 || static_cast<std::size_t>(type) >= type_z_.size() ||
-          (i >= n && type != atom->type[owners_[i]]))
+          (i >= active && type != atom->type[owners_[i]]))
         throw std::runtime_error("Invalid PJRT atom type");
       const auto *x = atom->x[i];
       if (!x || !std::isfinite(x[0]) || !std::isfinite(x[1]) || !std::isfinite(x[2]))
         throw std::runtime_error("Nonfinite PJRT atom position");
-      if (i < n) graph_[2 + i] = type_z_[type];
+      if (i < active) graph_[2 + i] = type_z_[type];
     }
-    if (n < graph_[0]) std::fill_n(graph_.data() + 2 + n, graph_[0] - n, 0);
-    if (fp64_) pack_edges(atom, list, n, total, dr64_.data());
-    else pack_edges(atom, list, n, total, dr32_.data());
+    if (active < old_nodes) std::fill_n(graph_.data() + 2 + active, old_nodes - active, 0);
+    if (fp64_) pack_edges(atom, list, n, total, old_edges, dr64_.data());
+    else pack_edges(atom, list, n, total, old_edges, dr32_.data());
+    // The header always counts owned centers. In distributed mode all
+    // nonzero entries of the atomic-number array are live graph nodes.
     graph_[0] = n;
+    packed_total_ = total;
     packed_ = true;
   }
 
@@ -98,9 +113,10 @@ class PjrtGraph {
   void scatter(LAMMPS_NS::Atom *atom, double *energy, double *atomic_energies,
                double *virial, double **atomic_virials)
   {
-    if (!packed_ || atom->nlocal != graph_[0] ||
-        atom->nghost != static_cast<int>(owners_.size()) - graph_[0] || (atom->nlocal && !atom->f))
+    if (!packed_ || atom->nlocal != graph_[0] || atom->nghost != packed_total_ - graph_[0] ||
+        (atom->nlocal && !atom->f))
       throw std::runtime_error("PJRT scatter requires a matching packed graph");
+    if (!atom->nlocal) return;  // No local energies or outgoing edges on this rank.
     if (fp64_) scatter_impl(atom, energy, atomic_energies, virial, atomic_virials, out64_.data());
     else scatter_impl(atom, energy, atomic_energies, virial, atomic_virials, out32_.data());
   }
@@ -109,6 +125,8 @@ class PjrtGraph {
   using Tag = LAMMPS_NS::tagint;
   using Force = std::array<double, 3>;
   using Virial = std::array<double, 6>;
+
+  int nodes() const { return distributed_ ? packed_total_ : graph_[0]; }
 
   template <typename T> static double bytes(const std::vector<T> &v)
   {
@@ -146,7 +164,8 @@ class PjrtGraph {
   }
 
   template <typename T>
-  void pack_edges(LAMMPS_NS::Atom *atom, LAMMPS_NS::NeighList *list, int n, int total, T *dr)
+  void pack_edges(LAMMPS_NS::Atom *atom, LAMMPS_NS::NeighList *list, int n, int total,
+                  int old_edges, T *dr)
   {
     auto *edge = graph_.data() + 2 + max_atoms_;
     std::fill_n(seen_.begin(), n, 0);
@@ -174,17 +193,17 @@ class PjrtGraph {
         if (m == max_edges_)
           throw std::runtime_error("PJRT max_edges exceeded. Export with a larger --max-edges.");
         edge[2*m] = i;
-        edge[2*m+1] = owners_[j];
-        images_[m] = j;
+        edge[2*m+1] = distributed_ ? j : owners_[j];
+        if (!distributed_) images_[m] = j;
         dr[3*m] = static_cast<T>(x);
         dr[3*m+1] = static_cast<T>(y);
         dr[3*m+2] = static_cast<T>(z);
         ++m;
       }
     }
-    if (m < graph_[1]) {
-      std::fill(edge + 2*m, edge + 2*graph_[1], 0);
-      std::fill(dr + 3*m, dr + 3*graph_[1], T{});
+    if (m < old_edges) {
+      std::fill(edge + 2*m, edge + 2*old_edges, 0);
+      std::fill(dr + 3*m, dr + 3*old_edges, T{});
     }
     graph_[1] = m;
   }
@@ -198,11 +217,11 @@ class PjrtGraph {
   void scatter_impl(LAMMPS_NS::Atom *atom, double *energy, double *eatom, double *virial,
                     double **vatom, const T *output)
   {
-    const int n = graph_[0], m = graph_[1];
+    const int n = graph_[0], m = graph_[1], active = nodes();
     const auto *edge = graph_.data() + 2 + max_atoms_;
     const T *gradient = output + max_atoms_;
-    std::fill_n(force_.begin(), n, Force{});
-    if (vatom) atom_virial_.assign(n, Virial{});
+    std::fill_n(force_.begin(), active, Force{});
+    if (vatom) atom_virial_.assign(active, Virial{});
     Virial sum{};
     for (int e = 0; e < m; ++e) {
       const int i = edge[2*e], j = edge[2*e+1];
@@ -216,7 +235,7 @@ class PjrtGraph {
       }
       if (!virial && !vatom) continue;
       // Match the double precision LAMMPS tally even with an FP32 network.
-      const auto *a = atom->x[i], *b = atom->x[images_[e]];
+      const auto *a = atom->x[i], *b = atom->x[distributed_ ? j : images_[e]];
       const double x = b[0] - a[0], y = b[1] - a[1], z = b[2] - a[2];
       const Virial value = {-x*fx, -y*fy, -z*fz, -x*fy, -x*fz, -y*fz};
       for (int k = 0; k < 6; ++k) {
@@ -232,11 +251,13 @@ class PjrtGraph {
     // anything, so a failed inference cannot partially update a LAMMPS step.
     double total = 0.0;
     for (int i = 0; i < n; ++i) {
-      if (!atom->f[i] || (vatom && !vatom[i]))
-        throw std::runtime_error("Invalid PJRT force or virial array");
       finite(output[i]);
       if (energy) total += output[i];
       if (eatom) finite(eatom[i] + output[i]);
+    }
+    for (int i = 0; i < active; ++i) {
+      if (!atom->f[i] || (vatom && !vatom[i]))
+        throw std::runtime_error("Invalid PJRT force or virial array");
       for (int k = 0; k < 3; ++k) finite(atom->f[i][k] + force_[i][k]);
       if (vatom)
         for (int k = 0; k < 6; ++k) finite(vatom[i][k] + atom_virial_[i][k]);
@@ -248,16 +269,17 @@ class PjrtGraph {
     if (energy) *energy += total;
     if (virial)
       for (int k = 0; k < 6; ++k) virial[k] += sum[k];
-    for (int i = 0; i < n; ++i) {
-      if (eatom) eatom[i] += output[i];
+    if (eatom)
+      for (int i = 0; i < n; ++i) eatom[i] += output[i];
+    for (int i = 0; i < active; ++i) {
       for (int k = 0; k < 3; ++k) atom->f[i][k] += force_[i][k];
       if (vatom)
         for (int k = 0; k < 6; ++k) vatom[i][k] += atom_virial_[i][k];
     }
   }
 
-  int max_atoms_, max_edges_;
-  bool fp64_, packed_ = false;
+  int max_atoms_, max_edges_, packed_total_ = 0;
+  bool fp64_, distributed_, packed_ = false;
   double cutsq_;
   std::vector<std::int32_t> type_z_, graph_;
   std::vector<int> images_, owners_;

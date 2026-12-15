@@ -69,7 +69,7 @@ def install(
     manifest = json.loads((root / "interface/sources.json").read_text())
     files = manifest["files"]
     if pjrt_only:
-        files = [entry for entry in files if entry["module"] in {"build", "manifest", "pjrt"}]
+        files = [entry for entry in files if entry["module"] in {"build", "distributed", "manifest", "pjrt"}]
     patches = [] if pjrt_only else list(manifest["patches"])
     if kokkos_lightweight:
         patches.append(manifest["optional_patches"]["kokkos_lightweight"])

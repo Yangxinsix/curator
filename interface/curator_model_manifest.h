@@ -11,6 +11,7 @@ namespace curator {
 struct Deployment {
   std::string backend;
   std::string payload;
+  std::string halo_payload;
   std::string payload_sha256;
   std::string manifest_sha256;
   std::string parameter_sha256;
@@ -20,7 +21,7 @@ struct Deployment {
   std::set<std::string> scalar_uncertainty;
   std::set<std::string> per_atom_uncertainty;
   std::string dtype;
-  int max_atoms = 0, max_edges = 0;
+  int max_atoms = 0, max_edges = 0, max_halo_width = 0;
   double cutoff = 0.0;
   bool mpi = false;
   bool production_md = true;

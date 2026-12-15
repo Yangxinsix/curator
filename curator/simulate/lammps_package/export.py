@@ -167,6 +167,7 @@ def _save_mliap(model, metadata, path, spec, graph, types, reference):
 
     import torch
     from curator.data import properties as p
+    from curator.graph.torch import freeze_message_passing
     from curator.simulate.lammps_mliap_interface import LAMMPS_MLIAP
     from curator.simulate.uncertainty._deploy import prepare_deploy_uncertainty
 
@@ -176,6 +177,8 @@ def _save_mliap(model, metadata, path, spec, graph, types, reference):
     scalar = wrapper.scalar_uncertainty_output_keys
     atomic = wrapper.per_atom_uncertainty_output_keys
     wrapper.require_uncertainty_bridge = bool(scalar or atomic)
+    # LAMMPS may load the artifact in a process without the caller's registry.
+    freeze_message_passing(wrapper.model)
     torch.save(wrapper, path)
     data = SimpleNamespace(nlocal=3, ntotal=3, npairs=6, elems=types, tags=torch.arange(1, 4),
                            pair_i=graph[p.edge_idx][:, 0], pair_j=graph[p.edge_idx][:, 1],
@@ -217,7 +220,7 @@ def _save_torchscript(model, metadata, path, graph, reference):
     _check(p.virial, output[p.virial], virial)
 
 
-def _runtime(backend, metadata, **capacities):
+def _runtime(backend, metadata, *, message_passing=False, **capacities):
     import sys
 
     capabilities = metadata["capabilities"]
@@ -225,19 +228,21 @@ def _runtime(backend, metadata, **capacities):
     python = backend in {"mliap", "jax"}
     native = backend == "native_cuda"
     uncertainty = bool(capabilities["scalar_uncertainty"] or capabilities["per_atom_uncertainty"])
-    mpi_host = False
+    mpi_host = mpi_halo = False
     if backend == "mliap":
         from curator.model.descriptor.cdesc import MODEL_KINDS
 
-        mpi_host = ((metadata["family"] == "painn" or metadata["family"] in MODEL_KINDS)
-                    and metadata["ensemble_size"] == 1 and metadata["head"] is None and not uncertainty)
+        single = metadata["ensemble_size"] == 1 and metadata["head"] is None and not uncertainty
+        mpi_host = single and metadata["family"] in MODEL_KINDS
+        mpi_halo = single and message_passing
     packages = ["CURATOR"]
     if python:
         packages.extend(["ML-IAP", "PYTHON"])
     if native:
         packages.append("KOKKOS")
     runtime = dict(
-        mpi=mpi_host or native, mpi_host_only=mpi_host, mpi_single_node=native,
+        mpi=mpi_host or mpi_halo or native or jax, mpi_host_only=mpi_host or backend == "jax",
+        mpi_single_node=native,
         newton="on", kokkos_required=native,
         ghost_semantics=("local_periodic_fold" if jax or backend == "torchscript"
                          else "owned_energy_ghost_reverse"),
@@ -248,7 +253,8 @@ def _runtime(backend, metadata, **capacities):
     if jax:
         from importlib.metadata import version
 
-        runtime.update(jax=version("jax"), jaxlib=version("jaxlib"))
+        runtime.update(jax=version("jax"), jaxlib=version("jaxlib"),
+                       mpi_ghost_semantics="owned_energy_ghost_reverse")
         if backend == "pjrt":
             runtime.update(pjrt_abi=1, platform="cuda", **capacities)
     else:
@@ -315,7 +321,8 @@ def _save_jax(source, directory, backend, species, head, uncertainty_spec, **cap
         if backend == "pjrt":
             from curator.backends.jax.lammps.pjrt import export_stablehlo
 
-            info = export_stablehlo(source, payload, species=species, platform="cuda", **capacities)
+            info = export_stablehlo(source, payload, species=species, platform="cuda",
+                                    halo_path=directory / "halo.mlirbc", **capacities)
         else:
             from curator.backends.jax.lammps.payload import export_payload
 
@@ -325,7 +332,11 @@ def _save_jax(source, directory, backend, species, head, uncertainty_spec, **cap
             raise
         raise ImportError("Install curator-torch[jax] to deploy a JAX model for LAMMPS.") from exc
     keys = ("family", "dtype", "species", "model_species", "cutoff", "cutoffs", "parameter_sha256")
-    return _metadata(backend, **{key: info[key] for key in keys}), payload
+    metadata = _metadata(backend, **{key: info[key] for key in keys})
+    if backend == "pjrt":
+        metadata["halo_payload"] = dict(_payload(directory / "halo.mlirbc", backend),
+                                        max_width=info["max_halo_width"])
+    return metadata, payload
 
 
 def export_lammps_package(
@@ -340,7 +351,7 @@ def export_lammps_package(
     reference from the same weights. TorchScript is an explicit single-model
     alternative for conservative, scriptable potentials. For "jax" and "pjrt",
     pass a JAX run directory or NPZ checkpoint as the model. "pjrt" also
-    needs fixed capacities for local atoms and directed edges.
+    needs fixed per-rank capacities for atoms (including MPI ghosts) and directed edges.
     """
     from tempfile import TemporaryDirectory
 
@@ -363,14 +374,20 @@ def export_lammps_package(
                 model, directory, backend, species, head, uncertainty_spec, reference_fallback,
             )
         metadata["payload"] = _payload(payload, backend)
-        metadata["runtime"] = _runtime(backend, metadata, **capacities)
+        message_passing = False
+        if backend == "mliap" and metadata["ensemble_size"] == 1:
+            from curator.graph.torch import has_message_passing
+
+            representation = getattr(model, "representation", None)
+            message_passing = representation is not None and has_message_passing(representation)
+        metadata["runtime"] = _runtime(backend, metadata, message_passing=message_passing, **capacities)
         staged = directory / "model.json"
         staged.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         read_manifest(staged)
         # Publish the validated manifest last, after all referenced payloads.
-        for entry in (metadata, metadata.get("fallback")):
+        for entry in (metadata["payload"], metadata.get("halo_payload"), metadata.get("fallback", {}).get("payload")):
             if entry:
-                name = entry["payload"]["path"]
+                name = entry["path"]
                 (directory / name).replace(destination.parent / name)
         if replace_manifest:
             staged.replace(destination)

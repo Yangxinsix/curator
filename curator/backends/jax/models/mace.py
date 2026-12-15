@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .. import ops
+from ..distributed import exchange_nodes
 from .equivariant import mix_channels
 
 
@@ -96,6 +97,8 @@ def _radial(distance, mask, cutoff, num_basis, power):
 
 @dataclass(frozen=True)
 class MACE:
+    receiver_column = 1  # Messages propagate from column 0 to column 1.
+
     species: tuple[int, ...]
     avg_num_neighbors: float
     cutoff: float = 5.
@@ -264,6 +267,8 @@ class MACE:
         nodes = {0: params["embeddings.chemical_embedding.weight"][types, :, None]}
         energy = jnp.zeros(len(types), dtype=positions.dtype)
         for i, inputs, outputs, order in self._layers():
+            if i:
+                nodes = exchange_nodes(batch, nodes)
             density = self._interaction(params, nodes, i, inputs, types, src, dst, radial, sh)
             nodes = self._product(params, nodes, i, outputs, order, types, density)
             scalar = nodes[0][:, :, 0]

@@ -47,7 +47,7 @@ class TypeMapper(Transform):
         return data
         
     def transform(self, numbers: torch.Tensor) -> torch.Tensor:
-        if numbers.max() > 119 or numbers.min() < 1:
+        if torch.any((numbers < 1) | (numbers >= self.Z_to_index.numel())):
             raise ValueError("Provided atomic numbers are not in the periodic table!")
         types = self.Z_to_index[numbers]
         return types

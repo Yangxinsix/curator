@@ -1,5 +1,5 @@
 import torch
-from typing import Dict, Callable, Optional, Any, Literal
+from typing import Dict, Callable, Optional, Literal
 from curator.data import properties
 
 from e3nn.nn import Gate, NormActivation
@@ -150,9 +150,6 @@ class InteractionLayer(torch.nn.Module):
         edge_idx,
         edge_dist_embedding,
         edge_diff_embedding,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
     ) -> torch.Tensor:
         # save old features for resnet
         old_node_feat = node_feat
@@ -164,9 +161,6 @@ class InteractionLayer(torch.nn.Module):
             edge_idx,
             edge_dist_embedding,
             edge_diff_embedding,
-            lammps_data,
-            n_local,
-            n_ghost,
         )
         # do nonlinearity
         node_feat = self.equivariant_nonlin(node_feat)

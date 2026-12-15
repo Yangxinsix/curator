@@ -14,7 +14,7 @@ namespace curator::pjrt {
 class CudaTransfers {
  public:
   CudaTransfers(const PJRT_Api *api, PJRT_Client *client, PJRT_Device *device,
-                std::size_t graph_bytes, std::size_t vector_bytes)
+                std::size_t graph_bytes, std::size_t vector_bytes, int ordinal)
       : api_(api), client_(client), device_(device), sizes_{graph_bytes, vector_bytes} {
     if (api_->struct_size < PJRT_STRUCT_SIZE(PJRT_Api, PJRT_Client_CreateViewOfDeviceBuffer) ||
         !api_->PJRT_Client_CreateViewOfDeviceBuffer ||
@@ -40,7 +40,9 @@ class CudaTransfers {
 
     int current = -1;
     cuda_check(cudaGetDevice(&current), "cudaGetDevice");
-    if (current != 0) throw std::runtime_error("Curator PJRT requires CUDA device zero");
+    if (current != ordinal)
+      throw std::runtime_error(ordinal ? "Curator PJRT CUDA device differs from the rank mapping"
+                                      : "Curator PJRT requires CUDA device zero");
     auto get = PJRT_ARGS(PJRT_Get_Stream_For_External_Ready_Events_Args);
     get.device = device;
     check(api_, streams_->get_stream(&get), "PJRT_Get_Stream_For_External_Ready_Events");

@@ -69,7 +69,7 @@ def _check_pjrt_runtime(runtime: dict) -> None:
         if runtime.get(key) is not False:
             raise ValueError(f"PJRT requires {key}=false.")
     if runtime.get("mpi_host_only") or runtime.get("mpi_requires_kokkos_halo"):
-        raise ValueError("PJRT does not support MPI communication.")
+        raise ValueError("PJRT uses its own MPI halo exchange.")
     if runtime.get("required_lammps_packages") != ["CURATOR"]:
         raise ValueError("PJRT requires only the CURATOR LAMMPS package.")
 
@@ -86,8 +86,9 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
         if key in runtime and type(runtime[key]) is not bool:
             raise ValueError(f"LAMMPS runtime flag {key} must be boolean.")
     if backend in JAX_BACKENDS:
-        if runtime["mpi"]:
-            raise ValueError(f"The {backend.upper()} executor supports one MPI rank.")
+        if runtime["mpi"] and (runtime.get("mpi_ghost_semantics") != "owned_energy_ghost_reverse"
+                               or (backend == "jax" and not runtime.get("mpi_host_only"))):
+            raise ValueError(f"The {backend.upper()} executor requires a compatible MPI halo deployment.")
         if runtime.get("uncertainty_bridge_required"):
             raise ValueError(f"The {backend.upper()} executor does not support an uncertainty bridge.")
     if backend == "pjrt":
@@ -98,7 +99,20 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
         raise ValueError("Only single-node MPI is supported for native Curator CUDA models.")
     if runtime.get("newton", "on") != "on":
         raise ValueError("Unified Curator model packages require newton on.")
-    payload = entry.get("payload")
+    payload = _read_payload(root, entry.get("payload"), backend, verify)
+    if backend == "pjrt" and runtime["mpi"]:
+        halo = _read_payload(root, entry.get("halo_payload"), backend, verify)
+        if halo == payload:
+            raise ValueError("PJRT requires distinct single-rank and MPI entry points.")
+        width = entry["halo_payload"].get("max_width")
+        # Leave room for LAMMPS' communication buffer growth factor.
+        if type(width) is not int or width < 0 or width * runtime["max_atoms"] > (2**31 - 1) // 2:
+            raise ValueError("Invalid PJRT halo max_width for the configured max_atoms.")
+    elif "halo_payload" in entry:
+        raise ValueError("Only an MPI-capable PJRT package can have a halo payload.")
+
+
+def _read_payload(root, payload, backend, verify):
     if not isinstance(payload, dict) or payload.get("format") != _FORMATS[backend]:
         raise ValueError("LAMMPS payload format does not match its backend.")
     name = payload.get("path")
@@ -120,6 +134,7 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
     _validate_sha256(payload.get("sha256"))
     if verify and _sha256(filename) != payload["sha256"]:
         raise ValueError(f"LAMMPS model payload checksum mismatch: {filename}")
+    return filename
 
 
 def _unique_keys(pairs):
@@ -229,10 +244,10 @@ def validate_capabilities(
         raise ValueError("mpi_ranks must be a positive integer.")
     if kokkos and entry["backend"] == "pjrt":
         raise ValueError("PJRT requires pair_style curator/pjrt without Kokkos.")
-    if mpi_ranks > 1 and (entry["backend"] in JAX_BACKENDS or not runtime["mpi"]):
+    if mpi_ranks > 1 and not runtime["mpi"]:
         raise ValueError("This model executor supports one MPI rank.")
     if mpi_ranks > 1 and kokkos and runtime.get("mpi_host_only"):
-        raise ValueError("Multi-rank ML-IAP is validated with the host brick communicator only.")
+        raise ValueError("This ML-IAP deployment supports MPI with the host brick communicator only.")
     if kokkos is False and (entry["backend"] == "native_cuda" or runtime.get("kokkos_required")
                             or (mpi_ranks > 1 and runtime.get("mpi_requires_kokkos_halo"))):
         raise ValueError("This model executor requires Kokkos.")

@@ -186,7 +186,7 @@ def test_cpp_package_contract_is_checked_before_evaluation(model, tmp_path):
     ("jax", "npz", "model.NPZ", None, {}, "lowercase .npz"),
     ("jax", "npz", "model.npz", "model.pt", {}, "lowercase .npz"),
     ("jax", "npz", "model.pt", "model.npz", {}, "lowercase .npz"),
-    ("jax", "npz", "model.npz", None, {"runtime": {"mpi": True}}, "one MPI rank"),
+    ("jax", "npz", "model.npz", None, {"runtime": {"mpi": True}}, "compatible halo deployment"),
     ("jax", "npz", "model.npz", None, {"head": 0}, "selected head"),
     ("jax", "npz", "model.npz", None, {"ensemble_size": 2}, "single model"),
     ("jax", "npz", "model.npz", None,

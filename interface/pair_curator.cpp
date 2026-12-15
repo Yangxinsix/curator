@@ -17,6 +17,9 @@
 #include "pair_mliap.h"
 #ifdef CURATOR_HAS_KOKKOS
 #include "pair_mliap_kokkos.h"
+#ifdef KOKKOS_ENABLE_CUDA
+#include "CURATOR/distributed/curator_devices.h"
+#endif
 #endif
 #endif
 #ifdef CURATOR_NATIVE_CUDA
@@ -144,6 +147,18 @@ void PairCurator::coeff(int narg, char **arg)
     if (key != root_key)
       failure = "Could not load Curator deployment: MPI ranks selected different Curator executors or payloads";
     check_load_error(failure);
+#if defined(CURATOR_HAS_MLIAP) && defined(CURATOR_HAS_KOKKOS) && defined(KOKKOS_ENABLE_CUDA)
+    if (use_kokkos_ && model.backend == "mliap") {
+      // A bad mapping may affect only one node. Agree across the simulation
+      // before any other node can enter the ML-IAP executor's collectives.
+      try {
+        curator::mpi_device(world, comm->me, Kokkos::Cuda().cuda_device());
+      } catch (const std::exception &e) {
+        failure = e.what();
+      }
+      check_load_error(failure);
+    }
+#endif
   }
 
   auto settings = settings_;

@@ -5,11 +5,12 @@ import logging
 import os
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Dict, Optional, List
 import numpy as np
 from curator.data import properties
 from curator.data._uncertainty import collect_uncertainty_outputs
+from curator.graph.torch import has_message_passing
 from curator.layer import GradientOutput, GlobalRescaleShift, PairwiseDistance
 from curator.model.base import NeuralNetworkPotential
 from curator.model.ensemble import EnsembleModel
@@ -121,17 +122,12 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.initialized = False
         self.step = 0
         models_to_convert = list(base_model.models) if isinstance(base_model, EnsembleModel) else [base_model]
-        species_modes = {
-            getattr(submodel.representation, "requires_neighbor_species", False)
-            for submodel in models_to_convert
-        }
-        self._neighbor_species = all(species_modes)
-        self._mixed_species_modes = len(species_modes) > 1
         for submodel in models_to_convert:
             self._convert_model(submodel)
         if isinstance(base_model, EnsembleModel):
             base_model.refresh_model_outputs()
         self.model = base_model
+        self._resolve_ghost_layout()
         (
             self.scalar_uncertainty_output_keys,
             self.per_atom_uncertainty_output_keys,
@@ -142,11 +138,20 @@ class LAMMPS_MLIAP(MLIAPUnified):
             [atomic_numbers[s] for s in self.element_types], dtype=torch.int64
         )
 
+    def _resolve_ghost_layout(self):
+        """Resolve old checkpoints and frozen external registrations in this process."""
+        members = self.model.models if isinstance(self.model, EnsembleModel) else [self.model]
+        reps = [member.representation for member in members]
+        modes = {getattr(rep, "requires_neighbor_species", False) for rep in reps}
+        self._neighbor_species = all(modes)
+        self._mixed_species_modes = len(modes) > 1
+        self._message_passing = not any(modes) and all(has_message_passing(rep) for rep in reps)
+
     def __getstate__(self):
         # Device choice, timing and local debug directories belong to the
         # LAMMPS process. They must not travel with an exported checkpoint.
         state = self.__dict__.copy()
-        for key in ("config", "initialized", "step", "device", "_fold_painn"):
+        for key in ("config", "initialized", "step", "device", "_fold_painn", "_fold_local", "_message_passing"):
             state.pop(key, None)
         return state
 
@@ -157,7 +162,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
         self.device = torch.device("cpu")
         self.initialized = False
         self.step = 0
-        self._fold_painn = False
+        self._resolve_ghost_layout()
 
     @staticmethod
     def _local_rank() -> int:
@@ -199,10 +204,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
 
     @staticmethod
     def _supports_ghost_exchange(data) -> bool:
-        # The host single-rank adapter resolves periodic ghost tags locally.
-        if getattr(data, "host_exchange", False) and data.nprocs == 1:
-            return False
-        return hasattr(data, "forward_exchange") and hasattr(data, "reverse_exchange")
+        return all(callable(getattr(data, name, None)) for name in ("forward_exchange", "reverse_exchange"))
 
     def _maybe_dump_debug(self, name: str, payload: Dict, arrays: Optional[Dict[str, np.ndarray]] = None):
         dump_root = getattr(self.config, "debug_dump_dir", "")
@@ -367,13 +369,10 @@ class LAMMPS_MLIAP(MLIAPUnified):
         if device.type == "cuda":
             # Model copies must finish before the first Kokkos-stream forward.
             torch.cuda.current_stream(device).synchronize()
-        self._fold_painn = (
-            self.config._get_env_bool("CURATOR_PAINN_SINGLE_RANK", False)
-            and type(self) is LAMMPS_MLIAP
-            and type(getattr(self.model, "representation", None)) is Painn
-            and not self.scalar_uncertainty_output_keys
-            and not self.per_atom_uncertainty_output_keys
-            and not any(getattr(module, "kernels", None) for module in self.model.modules())
+        # Preserve the PaiNN opt-out for benchmarking the native self exchange.
+        self._fold_local = self._message_passing and (
+            not isinstance(getattr(self.model, "representation", None), Painn)
+            or self.config._get_env_bool("CURATOR_PAINN_SINGLE_RANK", True)
         )
         logging.info(f"CURATOR model initialized on device: {device}")
         self.initialized = True
@@ -397,11 +396,9 @@ class LAMMPS_MLIAP(MLIAPUnified):
             yield True
 
     def _single_rank_owners(self, data, nlocal, n_ghost):
-        if (getattr(data, "nprocs", None) != 1 or not nlocal
+        if (not nlocal or not n_ghost or getattr(data, "nprocs", None) != 1
                 or getattr(data, "natomneigh", nlocal) != nlocal):
             return None
-        if not n_ghost:
-            return torch.arange(nlocal, device=self.device)
         # The C++ bridge owns and invalidates this array. Reacquire its view
         # every call since sorting can change owners without changing shapes.
         array = getattr(data, "single_rank_owner_map", None)
@@ -420,36 +417,62 @@ class LAMMPS_MLIAP(MLIAPUnified):
 
     @staticmethod
     def _map_local_tags(data, pair_j, nlocal):
-        """Host wrappers without halo exchange resolve periodic images by tag."""
+        """Resolve periodic images by tag on hosts without a native owner map."""
         if getattr(data, "nprocs", 1) != 1:
             raise ValueError("Distributed ML-IAP message passing requires ghost exchange")
-        tags = torch.as_tensor(data.tags, dtype=torch.long)
+        tags = getattr(data, "tags", None)
+        if tags is None:
+            raise ValueError("ML-IAP periodic ghosts require atom tags, a single-rank owner map or halo exchange")
+        tags = torch.as_tensor(tags, dtype=torch.long)
+        if tags.ndim != 1 or tags.numel() != getattr(data, "ntotal", tags.numel()):
+            raise ValueError("ML-IAP requires one atom tag per local and ghost atom")
         ordered, indices = torch.sort(tags[:nlocal])
-        if ordered.numel() != nlocal or torch.any(ordered[1:] == ordered[:-1]):
-            raise ValueError("ML-IAP requires unique owned atom tags")
+        if ordered.numel() != nlocal or torch.any(ordered <= 0) or torch.any(ordered[1:] == ordered[:-1]):
+            raise ValueError("ML-IAP requires unique positive owned atom tags")
         neighbors = tags.index_select(0, pair_j)
         slots = torch.searchsorted(ordered, neighbors)
         if torch.any(slots >= nlocal) or not torch.equal(ordered[slots], neighbors):
             raise ValueError("MLIAP batch contains ghost neighbors whose tags are not owned locally")
         return indices[slots]
 
+    def _validate_distributed(self, exchange):
+        # Check even on ranks without neighbors or owned atoms. A partial
+        # fallback would leave the other ranks waiting in a collective.
+        if isinstance(self.model, EnsembleModel) and self.model.compute_uncertainty:
+            raise ValueError("ML-IAP ensemble uncertainty requires a single MPI rank")
+        if (getattr(self, "head", None) is not None
+                or self.scalar_uncertainty_output_keys or self.per_atom_uncertainty_output_keys):
+            raise ValueError("ML-IAP selected heads and uncertainty require a single MPI rank")
+        if self._neighbor_species:
+            return
+        if not self._message_passing:
+            raise ValueError(
+                "Distributed ML-IAP requires a local descriptor or registered message layers. "
+                "Use curator.graph.torch.register_message_passing or run on one MPI rank."
+            )
+        if not exchange:
+            raise ValueError("Distributed ML-IAP requires forward_exchange and reverse_exchange on every rank")
+
     def compute_forces(self, data):
         natoms = int(data.nlocal)
         n_ghost = int(getattr(data, "ntotal", natoms)) - natoms
         if min(natoms, n_ghost, data.npairs) < 0:
             raise ValueError("ML-IAP supplied invalid atom or pair counts")
+        ranks = getattr(data, "nprocs", None)
+        if ranks is not None and ranks < 1:
+            raise ValueError("ML-IAP supplied an invalid MPI rank count")
+        distributed = ranks is not None and ranks > 1
+        descriptor = self._neighbor_species
+        exchange = self._supports_ghost_exchange(data)
+        if distributed:
+            self._validate_distributed(exchange)
+        if n_ghost and exchange and self._mixed_species_modes:
+            raise ValueError("ML-IAP ensemble members require incompatible ghost layouts")
         if getattr(self, "require_uncertainty_bridge", False):
             self._check_uncertainty_bridge(data)
         self.step += 1
         self._manage_profiling()
 
-        if (isinstance(self.model, EnsembleModel) and self.model.compute_uncertainty
-                and getattr(data, "nprocs", 1) != 1):
-            raise ValueError("ML-IAP ensemble uncertainty requires a single MPI rank")
-        descriptor = getattr(self, "_neighbor_species", False)
-        exchange = self._supports_ghost_exchange(data)
-        if n_ghost and exchange and getattr(self, "_mixed_species_modes", False):
-            raise ValueError("ML-IAP ensemble members require incompatible ghost layouts")
         # Empty ranks must still enter all forward AND reverse MPI exchanges.
         # Isolated atoms on a nonempty rank still have finite onsite energies.
         if not natoms:
@@ -466,14 +489,22 @@ class LAMMPS_MLIAP(MLIAPUnified):
             use_ghost_exchange = descriptor or exchange
             with timer("prepare_batch", enabled=self.config.debug_time):
                 owners = None
-                if exchange and getattr(self, "_fold_painn", False):
+                # Only an explicit single-rank communicator makes every
+                # periodic image local. Older bridges may omit nprocs.
+                if ranks == 1 and natoms and not descriptor and (
+                    self._fold_local or not exchange or getattr(data, "host_exchange", False)
+                ):
                     owners = self._single_rank_owners(data, natoms, n_ghost)
-                if owners is not None:
-                    use_ghost_exchange = False
-                    n_ghost = 0
+                    if (not n_ghost or owners is not None
+                            or (self.device.type == "cpu" and getattr(data, "tags", None) is not None)):
+                        use_ghost_exchange = False
+                        n_ghost = 0
                 batch = self._prepare_batch(data, use_ghost_exchange, owners)
 
-            with timer("model_forward", enabled=self.config.debug_time):
+            # MPI_Init may grant only the calling thread permission to use
+            # the communicator. Keep CUDA autograd's reverse exchanges there.
+            with (timer("model_forward", enabled=self.config.debug_time),
+                  torch.autograd.set_multithreading_enabled(False) if distributed and not descriptor else nullcontext()):
                 model_data = data
                 if exchange and use_ghost_exchange and self.device.type == "cuda" and not ordered:
                     model_data = _SynchronousExchange(data, self.device)

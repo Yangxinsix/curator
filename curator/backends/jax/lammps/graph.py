@@ -42,21 +42,28 @@ class GraphBuffers:
         self.dtype = dtype
         self.z = self.edges = self.dr = None
 
-    def pack(self, data, capacity):
+    def pack(self, data, capacity, *, distributed=False):
         xp = self.xp
         n, m, total = data.nlocal, data.npairs, data.ntotal
+        live = total if distributed else n
         nodes, pairs = capacity
+        if nodes < live or pairs < m:
+            raise ValueError("ML-IAP graph exceeds the supplied capacity")
         if self.z is None or len(self.z) != nodes:
             self.z = xp.zeros(nodes, dtype=np.int32)
         if self.edges is None or len(self.edges) != pairs:
             self.edges = xp.zeros((pairs, 2), dtype=np.int32)
             self.dr = xp.zeros((pairs, 3), dtype=self.dtype)
-        elements = data.elems
-        if elements is None or len(elements) < n:
-            raise ValueError("Missing ML-IAP species for owned atoms")
-        if xp is np:
-            _check_indices(elements[:n], len(self.numbers), "species")
-        self.z[:n] = self.numbers[elements[:n]]
+        if live:
+            elements = data.elems
+            if elements is None or len(elements) < live:
+                raise ValueError("Missing ML-IAP species for live atoms")
+            if xp is np:
+                _check_indices(elements[:live], len(self.numbers), "species")
+            self.z[:live] = self.numbers[elements[:live]]
+        if distributed:
+            # Zero distinguishes padding from real ghosts after a rank shrinks.
+            self.z[live:] = 0
         if m:
             i, j, rij = data.pair_i, data.pair_j, data.rij
             if (i is None or j is None or rij is None or i.shape != (m,)
@@ -69,7 +76,7 @@ class GraphBuffers:
                     raise ValueError("ML-IAP requires finite, nonzero pair displacements")
             # The native mapping is invalidated by sorting or neighbor rebuilds.
             # Reacquire it each time, even if the atom counts did not change.
-            if total > n:
+            if not distributed and total > n:
                 owners = getattr(data, "single_rank_owner_map", None)
                 if owners is None and xp is np:
                     owners = _host_owners(data)

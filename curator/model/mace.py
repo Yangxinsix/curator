@@ -320,13 +320,7 @@ class MACE(Representation):
             rep_config["readout"] = partial(readout.__class__, **readout_kwargs)
         return rep_config
             
-    def forward(
-        self,
-        data: properties.Type,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
-    ) -> properties.Type:
+    def forward(self, data: properties.Type) -> properties.Type:
         edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         for m in self.embeddings.values():
             data = m(data)
@@ -346,9 +340,6 @@ class MACE(Representation):
                 data[properties.edge_idx], 
                 data[properties.edge_dist_embedding],
                 data[properties.edge_diff_embedding],
-                lammps_data=lammps_data,
-                n_local=n_local,
-                n_ghost=n_ghost,
             )
             node_feat = product(
                 node_feats=node_feat,

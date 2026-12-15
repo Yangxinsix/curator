@@ -101,13 +101,16 @@ def test_pjrt_only_install_skips_traditional_sources_and_patches(trees):
     for patch in MANIFEST["patches"]:
         (root / patch).unlink()
     expected = {
-        "curator_model_manifest.cpp", "curator_model_manifest.h", "pjrt/curator_pjrt.cpp",
+        "curator_model_manifest.cpp", "curator_model_manifest.h",
+        "distributed/curator_devices.h", "distributed/curator_halo.h",
+        "pjrt/curator_pjrt.cpp", "pjrt/curator_pjrt_halo.h", "pjrt/curator_pjrt_mpi.h",
+        "pjrt/pjrt_c_api_gpu_extension.h",
         "pjrt/curator_pjrt.h", "pjrt/curator_pjrt_api.h", "pjrt/curator_pjrt_cuda.h",
         "pjrt/curator_pjrt_graph.h", "pjrt/pair_curator_pjrt.cpp", "pjrt/pair_curator_pjrt.h",
         "pjrt/pjrt_c_api.h", "pjrt/pjrt_c_api_stream_extension.h", "pjrt/LICENSE.openxla",
     }
     for entry in MANIFEST["files"]:
-        if entry["module"] not in {"manifest", "pjrt", "build"}:
+        if entry["module"] not in {"distributed", "manifest", "pjrt", "build"}:
             (root / entry["source"]).unlink()
     before = {file: file.read_bytes() for file in (target / "src").rglob("*") if file.is_file()}
     assert _install(root, target, "--pjrt-only", "--kokkos-lightweight", check=False).returncode
@@ -138,6 +141,10 @@ include(GNUInstallDirs)
 set(LAMMPS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Modules")
 add_library(lammps STATIC)
+target_include_directories(lammps PRIVATE "${LAMMPS_SOURCE_DIR}")
+if(PKG_ML-IAP)
+  target_sources(lammps PRIVATE "${LAMMPS_SOURCE_DIR}/ML-IAP/pair_mliap.cpp")
+endif()
 function(AddStyleHeader filename kind)
   set_property(GLOBAL APPEND PROPERTY ${kind} "${filename}")
 endfunction()
@@ -155,7 +162,7 @@ endfunction()
 set(STANDARD_PACKAGES
 )
 foreach(PKG ${STANDARD_PACKAGES})
-  if(PKG STREQUAL "CURATOR")
+  if(PKG STREQUAL "CURATOR" AND PKG_CURATOR)
     file(GLOB legacy "${LAMMPS_SOURCE_DIR}/CURATOR/*.cpp")
     target_sources(lammps PRIVATE ${legacy})
   endif()
@@ -175,7 +182,8 @@ def test_pjrt_only_configure_ignores_legacy_styles_in_full_tree(pjrt_cmake, tmp_
         "-DCMAKE_DISABLE_FIND_PACKAGE_Torch=ON", "-DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON",
         f"-DCMAKE_INSTALL_PREFIX={prefix}",
     ], check=True)
-    assert "CUDA::cudart" not in (build / "libraries").read_text()
+    libraries = (build / "libraries").read_text().split(";")
+    assert "CUDA::cudart" not in libraries and "Threads::Threads" not in libraries
     assert sorted(Path(s).name for s in (build / "selected").read_text().split(";")) == [
         "curator_model_manifest.cpp", "curator_pjrt.cpp", "pair_curator_pjrt.cpp", "pair_curator_pjrt.h",
     ]
@@ -208,6 +216,79 @@ def test_pjrt_cuda_cannot_be_enabled_without_pjrt(pjrt_cmake, tmp_path):
         "-DCURATOR_PJRT_CUDA=ON",
     ], capture_output=True, text=True)
     assert result.returncode and "CURATOR_PJRT_CUDA requires CURATOR_PJRT or CURATOR_PJRT_ONLY" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["CURATOR_PJRT_ONLY", "CURATOR_PJRT"])
+def test_curator_pairs_find_shared_device_header_without_halo(pjrt_cmake, tmp_path, mode):
+    root, target = pjrt_cmake
+    for pair in ("pair_curator.cpp", "pjrt/pair_curator_pjrt.cpp"):
+        lines = (INTERFACE / pair).read_text().splitlines()
+        device_include = next(line for line in lines if "curator_devices.h" in line)
+        _write(root / "interface" / pair, device_include + "\n")
+    build = tmp_path / "build"
+    subprocess.run([
+        "cmake", "-S", target / "cmake", "-B", build, "-DPKG_CURATOR=ON", f"-D{mode}=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON",
+    ], check=True)
+    subprocess.run(["cmake", "--build", build], check=True)
+
+
+def test_mliap_can_include_shared_halo_without_curator_package(pjrt_cmake, tmp_path):
+    root, target = pjrt_cmake
+    build = tmp_path / "build"
+    # Exercise the symlink layout. ML-IAP must find the shared header using
+    # the upstream LAMMPS include path, even when PKG_CURATOR is disabled.
+    pair = Path("ML-IAP/pair_mliap.cpp")
+    halo_include = next(line for line in (INTERFACE / pair).read_text().splitlines() if "curator_halo.h" in line)
+    _write(root / "interface" / pair, halo_include + "\n")
+    subprocess.run([
+        "cmake", "-S", target / "cmake", "-B", build, "-DPKG_CURATOR=OFF", "-DPKG_ML-IAP=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Torch=ON", "-DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON",
+    ], check=True)
+    subprocess.run(["cmake", "--build", build], check=True)
+
+
+@pytest.mark.parametrize("mode", ["CURATOR_PJRT_ONLY", "CURATOR_PJRT"])
+def test_pjrt_halo_scopes_ffi_headers_and_macro_to_pjrt(pjrt_cmake, tmp_path, mode):
+    root, target = pjrt_cmake
+    build, include = tmp_path / "build", tmp_path / "jax include"
+    _write(include / "xla/ffi/api/ffi.h", "#define CURATOR_TEST_FFI 1\n")
+    _write(include / "curator_test_marker.h", "")
+    for source in (root / "interface").rglob("*.cpp"):
+        if source.name in {"curator_pjrt.cpp", "pair_curator_pjrt.cpp"}:
+            _write(source, """#include <xla/ffi/api/ffi.h>
+#include "curator_halo.h"
+#if !defined(CURATOR_PJRT_HALO) || !defined(CURATOR_PJRT_CUDA) || !defined(CURATOR_TEST_FFI)
+#error Missing PJRT halo configuration
+#endif
+""")
+        else:
+            _write(source, """#if defined(CURATOR_PJRT_HALO) || __has_include(<curator_test_marker.h>)
+#error PJRT halo options leaked into an unrelated translation unit
+#endif
+""")
+    subprocess.run([
+        "cmake", "-S", target / "cmake", "-B", build, "-DPKG_CURATOR=ON", f"-D{mode}=ON",
+        "-DCURATOR_PJRT_CUDA=ON", "-DBUILD_MPI=ON", "-DCURATOR_PJRT_HALO=ON",
+        f"-DCURATOR_XLA_INCLUDE_DIR={include}",
+    ], check=True)
+    assert "Threads::Threads" in (build / "libraries").read_text().split(";")
+    subprocess.run(["cmake", "--build", build], check=True)
+
+
+@pytest.mark.parametrize(("cuda", "mpi", "missing"), [
+    ("OFF", "ON", "CURATOR_PJRT_CUDA"),
+    ("ON", "OFF", "BUILD_MPI"),
+    ("ON", "ON", "CURATOR_XLA_INCLUDE_DIR"),
+])
+def test_pjrt_halo_requires_cuda_mpi_and_xla_headers(pjrt_cmake, tmp_path, cuda, mpi, missing):
+    _, target = pjrt_cmake
+    result = subprocess.run([
+        "cmake", "-S", target / "cmake", "-B", tmp_path / "build", "-DPKG_CURATOR=ON",
+        "-DCURATOR_PJRT_ONLY=ON", "-DCURATOR_PJRT_HALO=ON", f"-DCURATOR_PJRT_CUDA={cuda}",
+        f"-DBUILD_MPI={mpi}", f"-DCURATOR_XLA_INCLUDE_DIR={tmp_path}",
+    ], capture_output=True, text=True)
+    assert result.returncode and missing in result.stderr
 
 
 def test_incremental_install_refreshes_only_changed_files(trees):

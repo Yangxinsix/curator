@@ -4,6 +4,9 @@
 #ifdef CURATOR_PJRT_CUDA
 #include "curator_pjrt_cuda.h"
 #endif
+#ifdef CURATOR_PJRT_HALO
+#include "curator_pjrt_halo.h"
+#endif
 
 #include <dlfcn.h>
 
@@ -95,7 +98,15 @@ PJRT_NamedValue option(const char *name, PJRT_NamedValue_Type type) {
   return value;
 }
 
-Handle<PJRT_Client> create_client(const PJRT_Api *api) {
+Handle<PJRT_Client> create_client(const PJRT_Api *api, int mpi_device) {
+  if (mpi_device >= 0) {
+#ifdef CURATOR_PJRT_HALO
+    halo_detail::check_cuda(cudaSetDevice(mpi_device));
+    register_halo_ffi(api);
+#else
+    throw std::runtime_error("Multi-rank Curator PJRT requires CURATOR_PJRT_HALO");
+#endif
+  }
   PJRT_NamedValue options[] = {option("allocator", PJRT_NamedValue_kString),
                                option("preallocate", PJRT_NamedValue_kBool),
                                option("memory_fraction", PJRT_NamedValue_kFloat),
@@ -107,8 +118,8 @@ Handle<PJRT_Client> create_client(const PJRT_Api *api) {
   options[2].float_value = memory_fraction();
   // No cross-device collectives. The default can reserve all remaining memory.
   options[3].int64_value = 1 << 20;
-  // Logical device zero respects the caller's CUDA_VISIBLE_DEVICES mapping.
-  static constexpr std::int64_t device = 0;
+  // Each rank compiles a single-device executable in its own visibility mask.
+  const std::int64_t device = mpi_device < 0 ? 0 : mpi_device;
   options[4].int64_array_value = &device;
   auto args = PJRT_ARGS(PJRT_Client_Create_Args);
   args.create_options = options;
@@ -149,12 +160,15 @@ struct PjrtRunner::Impl {
   const PJRT_Buffer_Type precision;
   const std::int64_t result_size;
   const std::size_t width;
+#ifdef CURATOR_PJRT_HALO
+  int ordinal = -1;
+#endif
 #ifdef CURATOR_PJRT_CUDA
   std::unique_ptr<CudaTransfers> transfers;
 #endif
 
-  Impl(std::vector<char> code, int n, int m, bool fp64)
-      : api(load_plugin()), client(create_client(api)), executable(nullptr, Release{api}),
+  Impl(std::vector<char> code, int n, int m, bool fp64, int mpi_device)
+      : api(load_plugin()), client(create_client(api, mpi_device)), executable(nullptr, Release{api}),
         atoms(n), edges(m), precision(fp64 ? PJRT_Buffer_Type_F64 : PJRT_Buffer_Type_F32),
         result_size(atoms + 3 * edges), width(fp64 ? sizeof(double) : sizeof(float)) {
     auto program = PJRT_ARGS(PJRT_Program);
@@ -186,8 +200,13 @@ struct PjrtRunner::Impl {
     device = devices.addressable_devices[0];
     check_signature();
 #ifdef CURATOR_PJRT_CUDA
+#ifdef CURATOR_PJRT_HALO
+    ordinal = mpi_device;
+    if (ordinal >= 0) halo_detail::check_cuda(cudaSetDevice(ordinal));
+#endif
     transfers = std::make_unique<CudaTransfers>(api, client.get(), device,
-        (2 + atoms + 2 * edges) * sizeof(std::int32_t), 3 * edges * width);
+        (2 + atoms + 2 * edges) * sizeof(std::int32_t), 3 * edges * width,
+        mpi_device < 0 ? 0 : mpi_device);
 #endif
   }
 
@@ -235,6 +254,10 @@ struct PjrtRunner::Impl {
   }
 
   void run(const std::int32_t *graph, const void *dr, void *result) const {
+#ifdef CURATOR_PJRT_HALO
+    // The evaluation worker has its own thread-local CUDA device.
+    if (ordinal >= 0) halo_detail::check_cuda(cudaSetDevice(ordinal));
+#endif
     if (!graph || !dr || !result) throw std::invalid_argument("Null PJRT host buffer");
     if (graph[0] < 0 || graph[0] > atoms || graph[1] < 0 || graph[1] > edges)
       throw std::invalid_argument("PJRT graph counts exceed the compiled capacities");
@@ -287,12 +310,13 @@ struct PjrtRunner::Impl {
 
 #undef PJRT_ARGS
 
-PjrtRunner::PjrtRunner(const std::string &path, int max_atoms, int max_edges, bool fp64) {
+PjrtRunner::PjrtRunner(const std::string &path, int max_atoms, int max_edges, bool fp64,
+                       int mpi_device) {
   constexpr auto limit = std::numeric_limits<std::int32_t>::max();
   if (max_atoms < 1 || max_edges < 1 || 2LL + max_atoms + 2LL * max_edges > limit ||
       max_atoms + 3LL * max_edges > limit)
     throw std::invalid_argument("Invalid PJRT graph capacities");
-  impl_ = std::make_unique<Impl>(read_program(path), max_atoms, max_edges, fp64);
+  impl_ = std::make_unique<Impl>(read_program(path), max_atoms, max_edges, fp64, mpi_device);
 }
 
 PjrtRunner::~PjrtRunner() = default;

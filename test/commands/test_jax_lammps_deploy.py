@@ -23,7 +23,7 @@ def weights(tmp_path):
     from curator.backends.jax.tasks.calibration import Calibration
 
     with jax.default_device(jax.devices("cpu")[0]):
-        model = PaiNN(4, 1, 3, 3.5)
+        model = PaiNN(4, 2, 3, 3.5)
         params = model.initialize(7, "float32")
         source = tmp_path / "run" / "checkpoints" / "best.npz"
         return save_weights(source, model, params, Calibration(-.45, 1.67), "float32")
@@ -52,7 +52,8 @@ def test_cli_publishes_portable_jax_run(weights, tmp_path):
     assert adapter.element_types == info["species"] and 2 * adapter.rcutfac == info["cutoff"] == 3.5
 
     runtime = info["runtime"]
-    assert runtime["newton"] == "on" and not runtime["mpi"] and not runtime["kokkos_required"]
+    assert runtime["newton"] == "on" and runtime["mpi"] and not runtime["kokkos_required"]
+    assert runtime["mpi_host_only"] and runtime["mpi_ghost_semantics"] == "owned_energy_ghost_reverse"
     assert runtime["python_required"] and not runtime["libtorch_required"]
     assert runtime["required_lammps_packages"] == ["CURATOR", "ML-IAP", "PYTHON"]
     assert runtime["jax"] and runtime["jaxlib"] and "pytorch" not in runtime
@@ -60,8 +61,9 @@ def test_cli_publishes_portable_jax_run(weights, tmp_path):
     assert set(info["capabilities"]["outputs"]) == outputs
     for kokkos in (True, False):
         validate_capabilities(info, required_outputs=outputs, kokkos=kokkos)
-        with pytest.raises(ValueError, match="one MPI rank"):
-            validate_capabilities(info, mpi_ranks=2, kokkos=kokkos)
+    validate_capabilities(info, mpi_ranks=2, kokkos=False)
+    with pytest.raises(ValueError, match="host brick"):
+        validate_capabilities(info, mpi_ranks=2, kokkos=True)
     with pytest.raises(ValueError, match="type order"):
         validate_capabilities(info, species=["H", "O"])
     with pytest.raises(ValueError, match="units metal"):
@@ -220,7 +222,7 @@ def test_payload_symlinks_cannot_change_the_loader(tmp_path, manifest, backend, 
         read_manifest(tmp_path)
 
 
-def test_pjrt_run_exports_one_self_contained_program(weights, tmp_path):
+def test_pjrt_run_exports_single_rank_and_halo_programs(weights, tmp_path):
     pytest.importorskip("jax.export")
     out = tmp_path / "package"
     path = deploy_main([str(weights.parents[1]), "--target", "lammps", "--backend", "pjrt",
@@ -235,7 +237,12 @@ def test_pjrt_run_exports_one_self_contained_program(weights, tmp_path):
     payload = out / info["payload"]["path"]
     with pytest.raises(ValueError, match="model.json"):
         inspect_model(payload)
-    assert set(out.iterdir()) == {path, payload}
+    halo = out / info["halo_payload"]["path"]
+    assert set(out.iterdir()) == {path, payload, halo}
+    halo_hash = hashlib.sha256(halo.read_bytes()).hexdigest()
+    # The two layers exchange four scalar and twelve vector channels.
+    assert info["halo_payload"] == dict(format="stablehlo", path=f"halo-{halo_hash}.mlirbc",
+                                        sha256=halo_hash, max_width=16)
     data = payload.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     assert b"StableHLO" in data[:32]
@@ -244,14 +251,17 @@ def test_pjrt_run_exports_one_self_contained_program(weights, tmp_path):
     assert runtime["pjrt_abi"] == 1 and runtime["platform"] == "cuda"
     assert runtime["max_atoms"] == 4 and runtime["max_edges"] == 8
     assert runtime["newton"] == "on" and runtime["required_lammps_packages"] == ["CURATOR"]
-    assert not any(runtime[key] for key in ("mpi", "kokkos_required", "python_required", "libtorch_required"))
+    assert runtime["mpi"] and runtime["mpi_ghost_semantics"] == "owned_energy_ghost_reverse"
+    assert not any(runtime[key] for key in ("mpi_host_only", "kokkos_required", "python_required", "libtorch_required"))
     validate_capabilities(info, kokkos=False, required_outputs=[
         "energy", "forces", "atomic_energy", "virial", "atomic_virial",
     ])
     with pytest.raises(ValueError, match="Kokkos"):
         validate_capabilities(info, kokkos=True)
-    with pytest.raises(ValueError, match="one MPI rank"):
-        validate_capabilities(info, mpi_ranks=2)
+    validate_capabilities(info, mpi_ranks=2, kokkos=False)
+    halo.write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="checksum"):
+        read_manifest(path)
 
 
 @pytest.mark.parametrize("backend,flags", [

@@ -1,5 +1,5 @@
 import torch
-from typing import Optional, Dict, Callable, Any
+from typing import Optional, Dict, Callable
 from curator.data import properties
 from .base import Interaction
 from .._ops import (
@@ -29,7 +29,6 @@ class ConvNetLayer(Interaction):
         radial_mlp_width: Optional[int] = None,
         avg_num_neighbors: Optional[float] = None,
         use_sc: bool = True,
-        is_first_layer: bool = False,
         self_connection_field: str = properties.node_attr,
         nonlinearity_scalars: Optional[Dict[int, Callable]] = None,
     ) -> None:
@@ -65,7 +64,6 @@ class ConvNetLayer(Interaction):
         # avg_num_neighbors = torch.ones((1,)) if avg_num_neighbors is None else torch.tensor([avg_num_neighbors])
         self.register_buffer("avg_num_neighbors", avg_num_neigh)
         self.use_sc = use_sc
-        self.is_first_layer = is_first_layer
         self.self_connection_field = self_connection_field
         self.radial_mlp_depth = int(radial_mlp_depth)
         self.radial_mlp_width = int(radial_mlp_width)
@@ -152,29 +150,14 @@ class ConvNetLayer(Interaction):
         edge_idx,
         edge_dist_embedding,
         edge_diff_embedding,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
     ) -> torch.Tensor:
-        """
-        Evaluate interaction Block with ResNet (self-connection).
-
-        :param node_input:
-        :param node_attr:
-        :param edge_src:
-        :param edge_dst:
-        :param edge_attr:
-        :param edge_length_embedded:
-
-        :return:
-        """
+        """Aggregate messages from column 1 of edge_idx into column 0."""
         weight = self.fc(edge_dist_embedding)
 
         if self.sc is not None:
             sc = self.sc(node_feat, sc_attr)
 
         node_feat = self.linear_1(node_feat)
-        node_feat = self.exchange_info(node_feat, lammps_data, n_ghost)
         edge_features = self.tp(
             node_feat[edge_idx[:, 1]], edge_diff_embedding, weight
         )
@@ -185,16 +168,11 @@ class ConvNetLayer(Interaction):
         )
         node_feat = scatter_add(edge_features, edge_idx[:, 0], dim=0, out=out_feat)
 
-        node_feat = self.truncate_ghost(node_feat, n_local)
-        # Necessary to get TorchScript to be able to type infer when its not None
-        # avg_num_neigh: Optional[float] = self.avg_num_neighbors
-        # if avg_num_neigh is not None:
         node_feat = node_feat.div(self.avg_num_neighbors**0.5)
 
         node_feat = self.linear_2(node_feat)
 
         if self.sc is not None:
-            sc = self.truncate_ghost(sc, n_local)
             node_feat = node_feat + sc
 
         return node_feat

@@ -22,6 +22,8 @@ include interface/patches/lammps-mliap-lifetime.patch
 include interface/curator_cuda.h
 include interface/native/curator_cdesc.cpp interface/native/curator_cdesc.h
 include interface/curator_model_manifest.cpp interface/curator_model_manifest.h
+include interface/distributed/curator_devices.h interface/distributed/curator_halo.h
+include interface/pjrt/curator_pjrt_halo.h interface/pjrt/curator_pjrt_mpi.h interface/pjrt/pjrt_c_api_gpu_extension.h
 include interface/pjrt/curator_pjrt.cpp interface/pjrt/curator_pjrt.h interface/pjrt/curator_pjrt_graph.h
 include interface/pjrt/curator_pjrt_api.h interface/pjrt/curator_pjrt_cuda.h interface/pjrt/pjrt_c_api_stream_extension.h
 include interface/pjrt/pair_curator_pjrt.cpp interface/pjrt/pair_curator_pjrt.h
