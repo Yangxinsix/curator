@@ -99,6 +99,13 @@ to the CUDA version used by Kokkos.
 JAX inference in Python requires no Torch import. The current CMake
 build still links LibTorch.
 
+For JAX 0.12 on CUDA, prefer a matching JAX, jaxlib and CUDA plugin
+installation at 0.12.1 or newer. With jaxlib 0.12.0 or 0.12.0.1 the
+LAMMPS kernel disables GEMM Fusion V2 to avoid an
+[XLA layout bug](https://github.com/openxla/xla/pull/51630) that can
+give incorrect forces even when energies agree. The option applies
+only to that kernel. It leaves training and process-wide flags unchanged.
+
 Supply a JAX run directory or a training checkpoint ending in `.npz`.
 List every trained element once, in LAMMPS type order. For a two-element
 model with type 1 H and type 2 O, replace the input and output paths below.

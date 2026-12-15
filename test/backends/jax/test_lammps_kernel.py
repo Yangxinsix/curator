@@ -81,6 +81,23 @@ def test_edge_derivatives_match_periodic_position_and_strain_gradients(name):
     np.testing.assert_allclose(voigt, expected["virial"][0], rtol=1e-11, atol=1e-11)
 
 
+@pytest.mark.parametrize("cuda,version,affected", [
+    (False, "0.12.0", False),
+    (True, "0.4.35", False),  # This JAX predates the compiler_options keyword.
+    (True, "0.12.0", True),
+    (True, "0.12.0.1", True),
+    (True, "0.12.1", False),
+])
+def test_gemm_workaround_is_local_to_affected_cuda_executables(monkeypatch, cuda, version, affected):
+    import jaxlib
+
+    monkeypatch.setattr(jaxlib, "__version__", version)
+    monkeypatch.setattr(jax, "jit", lambda fn, **kwargs: kwargs)
+    options = make_kernel(PaiNN(), Calibration(), cuda=cuda)
+    expected = {"compiler_options": {"xla_gpu_experimental_gemm_fusion_v2": False}}
+    assert options == (expected if affected else {})
+
+
 def test_dynamic_counts_reuse_one_trace_and_keep_directed_edge_order():
     class Springs:
         traces = 0

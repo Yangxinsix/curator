@@ -2,6 +2,7 @@
 
 import jax
 import jax.numpy as jnp
+import jaxlib
 
 from ..models import MultiDomain
 from ..models.finetune import FineTune
@@ -10,7 +11,7 @@ from ..tasks.observables import physical
 from .payload import single_domain
 
 
-def make_kernel(model, calibration):
+def make_kernel(model, calibration, *, cuda=False):
     """Build a single-domain kernel for a full, directed neighbor list.
 
     Call with ``(params, z, edges, dr, n_atoms, n_edges)``. Counts are dynamic
@@ -48,7 +49,6 @@ def make_kernel(model, calibration):
 
     differentiate = jax.grad(energy, argnums=3, has_aux=True)
 
-    @jax.jit
     def apply(params, z, edges, dr, n_atoms, n_edges):
         leaves = jax.tree_util.tree_leaves(params)
         dtype = leaves[0].dtype if leaves else dr.dtype
@@ -57,4 +57,9 @@ def make_kernel(model, calibration):
         forces, atomic = differentiate(params, z, edges, dr.astype(dtype), n_atoms, n_edges)
         return atomic, forces
 
-    return apply
+    # GEMM Fusion V2 in these CUDA builds can silently discard a transpose
+    # in a force derivative. Keep the workaround local to this executable.
+    # https://github.com/openxla/xla/pull/51630
+    if cuda and jaxlib.__version__.split("+")[0] in ("0.12.0", "0.12.0.1"):
+        return jax.jit(apply, compiler_options={"xla_gpu_experimental_gemm_fusion_v2": False})
+    return jax.jit(apply)

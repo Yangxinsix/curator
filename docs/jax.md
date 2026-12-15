@@ -386,6 +386,10 @@ element order, standalone input and single-GPU execution.
 
 To use the same package on one idle GPU, put the Kokkos CUDA build of
 `lmp` on `PATH` and install GPU-enabled JAX and CuPy for its interpreter.
+For JAX 0.12, use matching 0.12.1 or newer CUDA packages to avoid a
+[matrix multiplication issue](https://github.com/jax-ml/jax/issues/41952).
+The [LAMMPS compatibility setting](../interface/README.md#jax-on-cpu-or-one-gpu)
+for 0.12.0 and 0.12.0.1 does not change how training is compiled.
 From `example/train`, run
 
 ```bash

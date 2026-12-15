@@ -120,6 +120,11 @@ automatically, which can trigger recompilation when a capacity is exceeded.
 CuPy assembles the graph on the device and shares arrays with JAX via
 DLPack. LAMMPS reads the global energy scalar on the host when requested.
 
+For JAX 0.12 on CUDA, prefer matching packages at 0.12.1 or newer.
+With jaxlib 0.12.0 or 0.12.0.1, Curator disables GEMM Fusion V2 for the
+LAMMPS kernel to avoid an `XLA layout bug <https://github.com/openxla/xla/pull/51630>`_
+that can corrupt forces. Training and evaluation keep their own compiler settings.
+
 Optional native pressure
 ------------------------
 

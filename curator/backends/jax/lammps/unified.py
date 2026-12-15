@@ -46,7 +46,7 @@ class JAXUnified:
             if {k: v.shape for k, v in self._weights.items()} != model.shapes():
                 raise ValueError("JAX ML-IAP parameter shapes disagree with the model")
             self._params = jax.device_put(self._weights, device)
-            self._apply = make_kernel(model, self._calibration)
+            self._apply = make_kernel(model, self._calibration, cuda=cuda)
         del self._weights
         self._device = device
 
