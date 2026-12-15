@@ -1,0 +1,162 @@
+--- a/src/ML-IAP/mliap_unified.cpp
++++ b/src/ML-IAP/mliap_unified.cpp
+@@ -31,12 +31,22 @@
+
+ /* ---------------------------------------------------------------------- */
+
+-MLIAPDummyDescriptor::MLIAPDummyDescriptor(LAMMPS *_lmp) : Pointers(_lmp), MLIAPDescriptor(_lmp) {}
++// Pair styles can be destroyed outside the Python callback, without the GIL.
++// The two dummy base classes own one reference each, also for Kokkos.
++static void release_unified_interface(PyObject *interface)
++{
++  if (!interface || !Py_IsInitialized()) return;
++  PyGILState_STATE gstate = PyGILState_Ensure();
++  Py_DECREF(interface);
++  PyGILState_Release(gstate);
++}
++
++MLIAPDummyDescriptor::MLIAPDummyDescriptor(LAMMPS *_lmp) :
++    Pointers(_lmp), MLIAPDescriptor(_lmp), unified_interface(nullptr) {}
+
+ MLIAPDummyDescriptor::~MLIAPDummyDescriptor()
+ {
+-  // manually decrement borrowed reference from Python
+-  Py_DECREF(unified_interface);
++  release_unified_interface(unified_interface);
+ }
+
+ /* ----------------------------------------------------------------------
+@@ -115,15 +125,15 @@
+
+ /* ---------------------------------------------------------------------- */
+
+-MLIAPDummyModel::MLIAPDummyModel(LAMMPS *lmp, char *coefffilename) : MLIAPModel(lmp, coefffilename)
++MLIAPDummyModel::MLIAPDummyModel(LAMMPS *lmp, char *coefffilename) :
++    MLIAPModel(lmp, coefffilename), unified_interface(nullptr)
+ {
+   nonlinearflag = 1;
+ }
+
+ MLIAPDummyModel::~MLIAPDummyModel()
+ {
+-  // manually decrement borrowed reference from Python
+-  Py_DECREF(unified_interface);
++  release_unified_interface(unified_interface);
+ }
+
+ int MLIAPDummyModel::get_nparams()
+@@ -199,32 +209,34 @@
+     lmp->error->all(FLERR, "Could not initialize embedded Python");
+   }
+
+-  PyImport_ImportModule("mliap_unified_couple");
+-
+-  if (PyErr_Occurred()) {
++  PyObject *module = PyImport_ImportModule("mliap_unified_couple");
++  if (!module) {
+     PyErr_Print();
+     PyErr_Clear();
+     PyGILState_Release(gstate);
+     lmp->error->all(FLERR, "Loading mliappy unified module failure.");
+   }
++
++  Py_DECREF(module);
+
+   // Connect dummy model, dummy descriptor, data to Python unified
+   auto *model = new MLIAPDummyModel(lmp, coefffilename);
+   auto *descriptor = new MLIAPDummyDescriptor(lmp);
+
+   PyObject *unified_interface = mliap_unified_connect(unified_fname, model, descriptor);
+-  if (PyErr_Occurred()) {
+-    PyErr_Print();
+-    PyErr_Clear();
++  if (!unified_interface) {
++    PyErr_Print();
++    PyErr_Clear();
++    delete model;
++    delete descriptor;
+     PyGILState_Release(gstate);
+     lmp->error->all(FLERR, "Running mliappy unified module failure.");
+   }
+
+-  // Borrowed references must be manually incremented
++  // Cython returns a new reference. Only the descriptor needs another one.
+   model->unified_interface = unified_interface;
+   Py_INCREF(unified_interface);
+   descriptor->unified_interface = unified_interface;
+-  Py_INCREF(unified_interface);
+
+   PyGILState_Release(gstate);
+
+--- a/src/KOKKOS/mliap_unified_kokkos.cpp
++++ b/src/KOKKOS/mliap_unified_kokkos.cpp
+@@ -38,11 +38,7 @@
+   Pointers(_lmp), MLIAPDummyDescriptor(_lmp), MLIAPDescriptorKokkos<DeviceType>(lmp, this) {}
+
+ template <class DeviceType>
+-MLIAPDummyDescriptorKokkos<DeviceType>::~MLIAPDummyDescriptorKokkos()
+-{
+-  // done in base class
+-  // Py_DECREF(unified_interface);
+-}
++MLIAPDummyDescriptorKokkos<DeviceType>::~MLIAPDummyDescriptorKokkos() = default;
+
+ /* ----------------------------------------------------------------------
+    invoke compute_descriptors from Cython interface
+@@ -138,11 +134,7 @@
+ }
+
+ template <class DeviceType>
+-MLIAPDummyModelKokkos<DeviceType>::~MLIAPDummyModelKokkos()
+-{
+-  // manually decrement borrowed reference from Python
+-  Py_DECREF(unified_interface);
+-}
++MLIAPDummyModelKokkos<DeviceType>::~MLIAPDummyModelKokkos() = default;
+
+ template <class DeviceType>
+ int MLIAPDummyModelKokkos<DeviceType>::get_nparams()
+@@ -227,33 +219,35 @@
+     lmp->error->all(FLERR, "Could not initialize embedded Python");
+   }
+
+-  PyImport_ImportModule("mliap_unified_couple_kokkos");
+-
+-  if (PyErr_Occurred()) {
++  PyObject *module = PyImport_ImportModule("mliap_unified_couple_kokkos");
++  if (!module) {
+     PyErr_Print();
+     PyErr_Clear();
+     PyGILState_Release(gstate);
+     lmp->error->all(FLERR, "Loading mliappy unified module failure.");
+   }
++
++  Py_DECREF(module);
+
+   // Connect dummy model, dummy descriptor, data to Python unified
+   MLIAPDummyModelKokkos<DeviceType> *model = new MLIAPDummyModelKokkos<DeviceType>(lmp, coefffilename);
+   MLIAPDummyDescriptorKokkos<DeviceType> *descriptor = new MLIAPDummyDescriptorKokkos<DeviceType>(lmp);
+
+   PyObject *unified_interface = mliap_unified_connect_kokkos(unified_fname, model, descriptor);
+-  if (PyErr_Occurred()) {
+-    PyErr_Print();
+-    PyErr_Clear();
++  if (!unified_interface) {
++    PyErr_Print();
++    PyErr_Clear();
++    delete model;
++    delete descriptor;
+     PyGILState_Release(gstate);
+     lmp->error->all(FLERR, "Running mliappy unified module failure.");
+   }
+
+-  // Borrowed references must be manually incremented
++  // Cython returns a new reference. Only the descriptor needs another one.
+   model->unified_interface = unified_interface;
+   Py_INCREF(unified_interface);
+   descriptor->unified_interface = unified_interface;
+-  Py_INCREF(unified_interface);
+
+   PyGILState_Release(gstate);
+
+   MLIAPBuildUnifiedKokkos_t<DeviceType> build = {data, descriptor, model};

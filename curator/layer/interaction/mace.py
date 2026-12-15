@@ -20,7 +20,7 @@ try:
     from torch_scatter import scatter_add
 except ImportError:
     from curator.utils import scatter_add
-from typing import Optional, Callable, Tuple, Any
+from typing import Optional, Callable, Tuple
 
 @compile_mode("script")
 class EquivariantProductBasisBlock(torch.nn.Module):
@@ -132,15 +132,10 @@ class RealAgnosticInteractionBlock(Interaction):
         edge_idx, 
         edge_dist_embedding,
         edge_diff_embedding,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
-        is_first_layer: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         node_feat = self.linear_up(node_feat)
         
         tp_weights = self.conv_tp_weights(edge_dist_embedding)
-        node_feat = self.exchange_info(node_feat, lammps_data, n_ghost, is_first_layer=is_first_layer)
         edge_feat = self.conv_tp(
             node_feat[edge_idx[:, 0]],
             edge_diff_embedding,
@@ -153,8 +148,6 @@ class RealAgnosticInteractionBlock(Interaction):
             dtype=edge_feat.dtype,
         )
         node_feat = scatter_add(edge_feat, edge_idx[:, 1], dim=0, out=out_feat) # [n_nodes, irreps]， message
-        node_feat = self.truncate_ghost(node_feat, n_local)
-        node_attr = self.truncate_ghost(node_attr, n_local)
 
         node_feat = self.linear(node_feat)
         node_feat = node_feat / self.avg_num_neighbors
@@ -248,16 +241,11 @@ class RealAgnosticResidualInteractionBlock(Interaction):
         edge_idx, 
         edge_dist_embedding,
         edge_diff_embedding,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
-        is_first_layer: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:      
         sc = self.skip_tp(node_feat, node_attr)
         node_feat = self.linear_up(node_feat)
         tp_weights = self.conv_tp_weights(edge_dist_embedding)
 
-        node_feat = self.exchange_info(node_feat, lammps_data, n_ghost, is_first_layer=is_first_layer)
         edge_feat = self.conv_tp(
             node_feat[edge_idx[:, 0]],
             edge_diff_embedding,
@@ -269,9 +257,6 @@ class RealAgnosticResidualInteractionBlock(Interaction):
             dtype=edge_feat.dtype,
         )
         node_feat = scatter_add(edge_feat, edge_idx[:, 1], dim=0, out=out_feat)
-        node_feat = self.truncate_ghost(node_feat, n_local)
-        node_attr = self.truncate_ghost(node_attr, n_local)
-        sc = self.truncate_ghost(sc, n_local)
         node_feat = self.linear(node_feat) / self.avg_num_neighbors
         
         return (self.reshape(node_feat), sc)
@@ -313,16 +298,11 @@ class RealAgnosticDensityInteractionBlock(RealAgnosticInteractionBlock):
         edge_idx,
         edge_dist_embedding,
         edge_diff_embedding,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
-        is_first_layer: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         node_feat = self.linear_up(node_feat)
 
         tp_weights = self.conv_tp_weights(edge_dist_embedding)
         edge_density = torch.tanh(self.density_fn(edge_dist_embedding) ** 2)
-        node_feat = self.exchange_info(node_feat, lammps_data, n_ghost, is_first_layer=is_first_layer)
         edge_feat = self.conv_tp(
             node_feat[edge_idx[:, 0]],
             edge_diff_embedding,
@@ -341,9 +321,6 @@ class RealAgnosticDensityInteractionBlock(RealAgnosticInteractionBlock):
             dtype=edge_density.dtype,
         )
         density = scatter_add(edge_density, edge_idx[:, 1], dim=0, out=density)
-        node_feat = self.truncate_ghost(node_feat, n_local)
-        node_attr = self.truncate_ghost(node_attr, n_local)
-        density = self.truncate_ghost(density, n_local)
 
         node_feat = self.linear(node_feat) / (density + 1.0)
         node_feat = self.skip_tp(node_feat, node_attr)
@@ -383,17 +360,12 @@ class RealAgnosticDensityResidualInteractionBlock(RealAgnosticResidualInteractio
         edge_idx,
         edge_dist_embedding,
         edge_diff_embedding,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
-        is_first_layer: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         sc = self.skip_tp(node_feat, node_attr)
         node_feat = self.linear_up(node_feat)
         tp_weights = self.conv_tp_weights(edge_dist_embedding)
         edge_density = torch.tanh(self.density_fn(edge_dist_embedding) ** 2)
 
-        node_feat = self.exchange_info(node_feat, lammps_data, n_ghost, is_first_layer=is_first_layer)
         edge_feat = self.conv_tp(
             node_feat[edge_idx[:, 0]],
             edge_diff_embedding,
@@ -411,10 +383,6 @@ class RealAgnosticDensityResidualInteractionBlock(RealAgnosticResidualInteractio
             dtype=edge_density.dtype,
         )
         density = scatter_add(edge_density, edge_idx[:, 1], dim=0, out=density)
-        node_feat = self.truncate_ghost(node_feat, n_local)
-        node_attr = self.truncate_ghost(node_attr, n_local)
-        density = self.truncate_ghost(density, n_local)
-        sc = self.truncate_ghost(sc, n_local)
         node_feat = self.linear(node_feat) / (density + 1.0)
 
         return (self.reshape(node_feat), sc)

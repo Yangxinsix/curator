@@ -6,7 +6,10 @@ import json
 import math
 from pathlib import Path
 
-from .manifest import SCHEMA, VERSION, _FORMATS, _sha256, manifest_path, read_manifest
+from .manifest import (
+    JAX_BACKENDS, JAX_PAYLOAD_SUFFIXES, SCHEMA, VERSION, _FORMATS, _OUTPUTS, _sha256, deployment_capacities,
+    manifest_path, read_manifest,
+)
 
 
 def require_conservative_forces(model):
@@ -93,18 +96,21 @@ def _prepare_model(model, species, head, backend, uncertainty_spec):
         if len({getattr(rep, "requires_neighbor_species", False) for rep in reps}) > 1:
             raise ValueError("Ensemble members require incompatible ML-IAP ghost layouts.")
         method = "ensemble"
-    outputs = [p.energy, p.atomic_energy, p.forces, p.virial]
-    if backend in {"mliap", "native_cuda"}:
-        outputs.append("atomic_virial")
+    return _metadata(
+        backend, family=family, species=species, model_species=trained, ensemble_size=len(members),
+        dtype=str(dtype).removeprefix("torch."), cutoff=max(radial, angular),
+        cutoffs=dict(radial=radial, angular=angular), head=head, uncertainty=method,
+    )
+
+
+def _metadata(backend, *, ensemble_size=1, head=None, uncertainty="none", **model):
+    outputs = [key for key in _OUTPUTS if key != "atomic_virial" or backend != "torchscript"]
     return dict(
-        schema=SCHEMA, version=VERSION, backend=backend, family=family,
-        species=species, model_species=trained, ensemble_size=len(members),
-        units="metal", dtype=str(dtype).removeprefix("torch."), cutoff=max(radial, angular),
-        cutoffs=dict(radial=radial, angular=angular), head=head,
-        energy_derivative_scaling_version=1,
+        schema=SCHEMA, version=VERSION, backend=backend, units="metal", **model,
+        head=head, ensemble_size=ensemble_size, energy_derivative_scaling_version=1,
         scaling=dict(applied_in_payload=True, external_scale=1.0, external_shift=0.0),
-        capabilities=dict(outputs=outputs,
-                          uncertainty=method, scalar_uncertainty=[], per_atom_uncertainty=[],
+        capabilities=dict(outputs=outputs, uncertainty=uncertainty,
+                          scalar_uncertainty=[], per_atom_uncertainty=[],
                           charges=False, force_closure=True, production_md=True),
     )
 
@@ -161,6 +167,7 @@ def _save_mliap(model, metadata, path, spec, graph, types, reference):
 
     import torch
     from curator.data import properties as p
+    from curator.graph.torch import freeze_message_passing
     from curator.simulate.lammps_mliap_interface import LAMMPS_MLIAP
     from curator.simulate.uncertainty._deploy import prepare_deploy_uncertainty
 
@@ -170,6 +177,8 @@ def _save_mliap(model, metadata, path, spec, graph, types, reference):
     scalar = wrapper.scalar_uncertainty_output_keys
     atomic = wrapper.per_atom_uncertainty_output_keys
     wrapper.require_uncertainty_bridge = bool(scalar or atomic)
+    # LAMMPS may load the artifact in a process without the caller's registry.
+    freeze_message_passing(wrapper.model)
     torch.save(wrapper, path)
     data = SimpleNamespace(nlocal=3, ntotal=3, npairs=6, elems=types, tags=torch.arange(1, 4),
                            pair_i=graph[p.edge_idx][:, 0], pair_j=graph[p.edge_idx][:, 1],
@@ -211,31 +220,49 @@ def _save_torchscript(model, metadata, path, graph, reference):
     _check(p.virial, output[p.virial], virial)
 
 
-def _runtime(backend, metadata):
+def _runtime(backend, metadata, *, message_passing=False, **capacities):
     import sys
-    import torch
 
     capabilities = metadata["capabilities"]
-    python = backend == "mliap"
-    uncertainty = bool(capabilities["scalar_uncertainty"] or capabilities["per_atom_uncertainty"])
-    from curator.model.descriptor.cdesc import MODEL_KINDS
-    mpi_host = (python and (metadata["family"] == "painn" or metadata["family"] in MODEL_KINDS)
-                and metadata["ensemble_size"] == 1 and metadata["head"] is None and not uncertainty)
+    jax = backend in JAX_BACKENDS
+    python = backend in {"mliap", "jax"}
     native = backend == "native_cuda"
+    uncertainty = bool(capabilities["scalar_uncertainty"] or capabilities["per_atom_uncertainty"])
+    mpi_host = mpi_halo = False
+    if backend == "mliap":
+        from curator.model.descriptor.cdesc import MODEL_KINDS
+
+        single = metadata["ensemble_size"] == 1 and metadata["head"] is None and not uncertainty
+        mpi_host = single and metadata["family"] in MODEL_KINDS
+        mpi_halo = single and message_passing
     packages = ["CURATOR"]
     if python:
         packages.extend(["ML-IAP", "PYTHON"])
     if native:
         packages.append("KOKKOS")
-    return dict(
-        mpi=mpi_host or native, mpi_host_only=mpi_host, mpi_single_node=native,
+    runtime = dict(
+        mpi=mpi_host or mpi_halo or native or jax, mpi_host_only=mpi_host or backend == "jax",
+        mpi_single_node=native,
         newton="on", kokkos_required=native,
-        ghost_semantics="local_periodic_fold" if backend == "torchscript" else "owned_energy_ghost_reverse",
-        python_required=python, libtorch_required=True, required_lammps_packages=packages,
+        ghost_semantics=("local_periodic_fold" if jax or backend == "torchscript"
+                         else "owned_energy_ghost_reverse"),
+        python_required=python, libtorch_required=not jax, required_lammps_packages=packages,
         uncertainty_bridge_required=uncertainty,
-        python=f"{sys.version_info.major}.{sys.version_info.minor}", pytorch=torch.__version__,
-        cuda=torch.version.cuda, libtorch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
+        python=f"{sys.version_info.major}.{sys.version_info.minor}",
     )
+    if jax:
+        from importlib.metadata import version
+
+        runtime.update(jax=version("jax"), jaxlib=version("jaxlib"),
+                       mpi_ghost_semantics="owned_energy_ghost_reverse")
+        if backend == "pjrt":
+            runtime.update(pjrt_abi=1, platform="cuda", **capacities)
+    else:
+        import torch
+
+        runtime.update(pytorch=torch.__version__, cuda=torch.version.cuda,
+                       libtorch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI))
+    return runtime
 
 
 def _parameter_fingerprint(model):
@@ -255,38 +282,16 @@ def _payload(path, backend):
     return dict(format=_FORMATS[backend], path=name, sha256=checksum)
 
 
-def export_lammps_package(
-    model, target: str | Path, *, species=None, backend: str = "auto",
-    uncertainty_spec=None, head: int | None = None, reference_fallback: bool = True,
-    total_charge: float = 0., diagnostic_only: bool = False, replace_manifest: bool = True,
-) -> Path:
-    """Publish a calibrated LAMMPS model, keeping the source unchanged.
-
-    Auto uses ML-IAP. Native CUDA is opt-in and can include a CPU ML-IAP
-    reference from the same weights. TorchScript is an explicit single-model
-    alternative for conservative, scriptable potentials.
-    """
+def _save_torch(model, directory, backend, species, head, uncertainty_spec, reference_fallback):
     import copy
-    from tempfile import TemporaryDirectory
-
     import torch
 
-    backend = {"auto": "mliap", "python": "mliap", "native": "native_cuda"}.get(backend, backend)
-    if backend not in _FORMATS:
-        raise ValueError(f"Unknown LAMMPS deployment backend: {backend!r}")
-    if total_charge or diagnostic_only:
-        raise ValueError("Charged and diagnostic-only LAMMPS packages are not supported.")
     source = copy.deepcopy(model).cpu().eval()
     metadata = _prepare_model(source, species, head, backend, uncertainty_spec)
     if backend != "native_cuda":
         metadata["parameter_sha256"] = _parameter_fingerprint(source)
     graph, types = _probe_graph(metadata)
-    destination = manifest_path(target).absolute()
-    if not replace_manifest and destination.exists():
-        raise FileExistsError(f"Output already exists at {destination}. Choose a new manifest.")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with torch.enable_grad(), TemporaryDirectory(prefix=".curator-export-", dir=destination.parent) as temp:
-        directory = Path(temp)
+    with torch.enable_grad():
         reference = _probe_reference(source, graph)
         payload = directory / "model.pt"
         if backend == "torchscript":
@@ -303,15 +308,86 @@ def export_lammps_package(
                 _save_mliap(source, metadata, fallback, None, graph, types, reference)
                 metadata["fallback"] = dict(backend="mliap", payload=_payload(fallback, "mliap"),
                                             runtime=_runtime("mliap", metadata))
+    return metadata, payload
+
+
+def _save_jax(source, directory, backend, species, head, uncertainty_spec, **capacities):
+    if not isinstance(source, (str, Path)):
+        raise ValueError("JAX deployment requires a single JAX run directory or .npz checkpoint.")
+    if head is not None or (uncertainty_spec or {}).get("method", "none") not in (None, "none"):
+        raise ValueError("JAX deployment does not support head selection or uncertainty.")
+    payload = directory / ("model" + JAX_PAYLOAD_SUFFIXES[backend])
+    try:
+        if backend == "pjrt":
+            from curator.backends.jax.lammps.pjrt import export_stablehlo
+
+            info = export_stablehlo(source, payload, species=species, platform="cuda",
+                                    halo_path=directory / "halo.mlirbc", **capacities)
+        else:
+            from curator.backends.jax.lammps.payload import export_payload
+
+            info = export_payload(source, payload, species=species)
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("jax", "jaxlib", "optax", "e3nn_jax"):
+            raise
+        raise ImportError("Install curator-torch[jax] to deploy a JAX model for LAMMPS.") from exc
+    keys = ("family", "dtype", "species", "model_species", "cutoff", "cutoffs", "parameter_sha256")
+    metadata = _metadata(backend, **{key: info[key] for key in keys})
+    if backend == "pjrt":
+        metadata["halo_payload"] = dict(_payload(directory / "halo.mlirbc", backend),
+                                        max_width=info["max_halo_width"])
+    return metadata, payload
+
+
+def export_lammps_package(
+    model, target: str | Path, *, species=None, backend: str = "auto",
+    uncertainty_spec=None, head: int | None = None, reference_fallback: bool = True,
+    total_charge: float = 0., diagnostic_only: bool = False, replace_manifest: bool = True,
+    max_atoms: int | None = None, max_edges: int | None = None,
+) -> Path:
+    """Publish a calibrated LAMMPS model, keeping the source unchanged.
+
+    Auto uses ML-IAP. Native CUDA is opt-in and can include a CPU ML-IAP
+    reference from the same weights. TorchScript is an explicit single-model
+    alternative for conservative, scriptable potentials. For "jax" and "pjrt",
+    pass a JAX run directory or NPZ checkpoint as the model. "pjrt" also
+    needs fixed per-rank capacities for atoms (including MPI ghosts) and directed edges.
+    """
+    from tempfile import TemporaryDirectory
+
+    backend = {"auto": "mliap", "python": "mliap", "native": "native_cuda"}.get(backend, backend)
+    if backend not in _FORMATS:
+        raise ValueError(f"Unknown LAMMPS deployment backend: {backend!r}")
+    capacities = deployment_capacities(backend, max_atoms, max_edges)
+    if total_charge or diagnostic_only:
+        raise ValueError("Charged and diagnostic-only LAMMPS packages are not supported.")
+    destination = manifest_path(target).absolute()
+    if not replace_manifest and destination.exists():
+        raise FileExistsError(f"Output already exists at {destination}. Choose a new manifest.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".curator-export-", dir=destination.parent) as temp:
+        directory = Path(temp)
+        if backend in JAX_BACKENDS:
+            metadata, payload = _save_jax(model, directory, backend, species, head, uncertainty_spec, **capacities)
+        else:
+            metadata, payload = _save_torch(
+                model, directory, backend, species, head, uncertainty_spec, reference_fallback,
+            )
         metadata["payload"] = _payload(payload, backend)
-        metadata["runtime"] = _runtime(backend, metadata)
+        message_passing = False
+        if backend == "mliap" and metadata["ensemble_size"] == 1:
+            from curator.graph.torch import has_message_passing
+
+            representation = getattr(model, "representation", None)
+            message_passing = representation is not None and has_message_passing(representation)
+        metadata["runtime"] = _runtime(backend, metadata, message_passing=message_passing, **capacities)
         staged = directory / "model.json"
         staged.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         read_manifest(staged)
         # Publish the validated manifest last, after all referenced payloads.
-        for entry in (metadata, metadata.get("fallback")):
+        for entry in (metadata["payload"], metadata.get("halo_payload"), metadata.get("fallback", {}).get("payload")):
             if entry:
-                name = entry["payload"]["path"]
+                name = entry["path"]
                 (directory / name).replace(destination.parent / name)
         if replace_manifest:
             staged.replace(destination)

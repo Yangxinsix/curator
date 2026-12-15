@@ -252,15 +252,20 @@ def deploy_model(
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
     device: str = "cpu",
-    backend: Literal["auto", "mliap", "torchscript", "native_cuda"] = "auto",
+    backend: Literal["auto", "mliap", "torchscript", "native_cuda", "jax", "pjrt"] = "auto",
     head: Optional[int] = None,
     reference_fallback: bool = True,
+    max_atoms: Optional[int] = None,
+    max_edges: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Deploy a model as lammps, torchscript, pair-curator, mliap, or mliap-kk.
 
     With format="lammps", model_path in the result points to model.json.
     Keep its payloads alongside it. The default backend uses ML-IAP. Use head
     for a numeric domain ID and element_types in LAMMPS atom type order.
+    Use backend="jax" for a single JAX training directory or NPZ checkpoint.
+    For CUDA StableHLO use backend="pjrt" with positive max_atoms and max_edges
+    for local atoms and directed edges inside the model cutoff.
     Only native_cuda can omit the ML-IAP reference via reference_fallback=False.
     """
     from curator_mcp.runners.deploy import deploy_model as runner
@@ -277,6 +282,8 @@ def deploy_model(
         backend=backend,
         head=head,
         reference_fallback=reference_fallback,
+        max_atoms=max_atoms,
+        max_edges=max_edges,
     )
 
 

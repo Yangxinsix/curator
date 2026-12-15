@@ -85,13 +85,18 @@ def deploy_model(
     backend: str = "auto",
     head: Optional[int] = None,
     reference_fallback: bool = True,
+    max_atoms: Optional[int] = None,
+    max_edges: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Deploy an existing model into a deployable model format."""
 
     run_dir = ensure_dir(out)
     artifacts: Dict[str, Any] = {}
     try:
+        from curator.simulate.lammps_package.manifest import deployment_capacities
+
         deploy_format = _normalize_format(format)
+        capacities = deployment_capacities(backend, max_atoms, max_edges)
         target_path = _target_file(run_dir, deploy_format)
         source_manifest = _source_uncertainty_manifest(model_path)
         if (
@@ -121,7 +126,8 @@ def deploy_model(
             "element_types": element_types,
         }
         if deploy_format == "lammps":
-            request.update(target="lammps", backend=backend, head=head, reference_fallback=reference_fallback)
+            request.update(target="lammps", backend=backend, head=head, reference_fallback=reference_fallback,
+                           **capacities)
         elif backend != "auto" or head is not None or not reference_fallback:
             raise ValueError("backend, head and reference_fallback require format='lammps'.")
         request_path = run_dir / "deploy_model_request.json"

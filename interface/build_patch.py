@@ -21,7 +21,7 @@ else:
 
 
 def _generate_patch(
-    tarball: Path, root: Path, overrides: Path | None, *, kokkos_lightweight: bool = False,
+    tarball: Path, root: Path, overrides: Path | None, *, kokkos_lightweight: bool = False, pjrt_only: bool = False,
 ) -> bytes:
     with tempfile.TemporaryDirectory(prefix="curator-lammps-") as tmp:
         work = Path(tmp)
@@ -37,7 +37,7 @@ def _generate_patch(
             raise ValueError("The Spack patch requires a clean upstream tarball without Curator.")
         modified = work / "modified"
         shutil.copytree(base, modified, symlinks=True)
-        targets = set(install(root, modified, kokkos_lightweight=kokkos_lightweight))
+        targets = set(install(root, modified, kokkos_lightweight=kokkos_lightweight, pjrt_only=pjrt_only))
         if overrides is not None:
             if not overrides.is_dir():
                 raise FileNotFoundError(overrides)
@@ -77,15 +77,20 @@ def main() -> None:
     parser.add_argument("--lammps-tarball", type=Path, required=True)
     parser.add_argument("--spack-package-dir", type=Path, required=True)
     parser.add_argument("--curator-root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--patch-name", default="curator_pytorch.patch")
+    parser.add_argument("--patch-name", help="Output filename, defaults to curator_pytorch.patch or curator_pjrt.patch")
     parser.add_argument("--override-root", type=Path, help="Optional overrides for files managed by the installer")
-    parser.add_argument("--kokkos-lightweight", action="store_true", help="Opt in to Kokkos NPT launch hints")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--kokkos-lightweight", action="store_true", help="Opt in to Kokkos NPT launch hints")
+    mode.add_argument("--pjrt-only", action="store_true", help="Generate a standalone curator/pjrt patch")
     args = parser.parse_args()
+    if args.patch_name is None:
+        args.patch_name = "curator_pjrt.patch" if args.pjrt_only else "curator_pytorch.patch"
     if not args.patch_name or args.patch_name in ("..", "package.py") or Path(args.patch_name).name != args.patch_name:
         parser.error("--patch-name must be a filename distinct from package.py")
 
     data = _generate_patch(
-        args.lammps_tarball, args.curator_root, args.override_root, kokkos_lightweight=args.kokkos_lightweight,
+        args.lammps_tarball, args.curator_root, args.override_root,
+        kokkos_lightweight=args.kokkos_lightweight, pjrt_only=args.pjrt_only,
     )
     args.spack_package_dir.mkdir(parents=True, exist_ok=True)
     patch = args.spack_package_dir / args.patch_name

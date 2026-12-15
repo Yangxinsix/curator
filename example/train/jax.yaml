@@ -1,4 +1,5 @@
 # From example/train with the jax extra installed, run curator-train cfg=jax.yaml
+# For LAMMPS, keep the full neighbor list and export with --backend jax (docs/jax.md).
 training_backend: jax
 run_path: ../../runs/jax-painn
 device: cpu

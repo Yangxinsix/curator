@@ -17,6 +17,7 @@ resolved configuration before importing the numerical runtime.
 | Native kernels | [native](../curator/native) | CPU neighbor search, CUDA kernels for local descriptors, optional PaiNN message fusion. |
 | Torch input pipeline | [data](../curator/data) | Database access, readers, graph transforms, collation, sampling, padding and data modules. |
 | Torch model layers | [layer](../curator/layer) | Geometry and readouts at package level, message passing in `interaction/`, electrostatics and repulsion in `physics/`, features in `feature/` and backend-specific layers in `wrappers/`. |
+| Distributed messages | [graph](../curator/graph) declares Torch layer inputs and scopes exchange to one evaluation. [JAX](../curator/backends/jax/distributed.py) packs and restores node feature trees. |
 | Torch potentials | [model](../curator/model) | Representations, domain mapping in `multi_domain.py`, checkpoint upgrades and historical class names in `compat.py`. |
 | External models | [model/adapter](../curator/model/adapter), [model/external](../curator/model/external), [model/foundation](../curator/model/foundation), [model/conversion](../curator/model/conversion) | Select an external loader, wrap a backbone, look up a pretrained model or convert weights. |
 | Torch optimization | [model/lit_module.py](../curator/model/lit_module.py), [train](../curator/train) | Lightning lifecycle, output definitions, loss reductions, callbacks, metrics and teacher labels. |
@@ -36,6 +37,9 @@ Common fixtures stay in [test/conftest.py](../test/conftest.py). Run
 chooses integer pairs and periodic images. The model recomputes the Cartesian
 vector `positions[j] - positions[i] + shift @ cell` for each center `i` and
 neighbor `j`. Gradients flow through geometry with the topology held fixed.
+For JAX in LAMMPS, the [edge kernel](../curator/backends/jax/lammps/kernel.py)
+uses the image-corrected vectors supplied by the pair style and differentiates
+energy with respect to those vectors. LAMMPS scatters the forces and tallies the virial.
 
 | Operation | Start here | Implementation and boundary |
 |---|---|---|
@@ -47,6 +51,7 @@ neighbor `j`. Gradients flow through geometry with the topology held fixed.
 | NEP | [Torch formula](../curator/model/nep.py) → [adapter](../curator/model/nep_backend.py) → [CUDA](../curator/native/nep) | Pair-dependent radial expansions and spherical harmonic densities feed an atomic network. |
 | PaiNN message sum | [interaction](../curator/layer/interaction/painn_message.py) → [eligibility](../curator/native/painn) → [Triton](../curator/native/painn/_triton.py) | `CURATOR_PAINN_FUSED=1` opts into eager inference on eligible CUDA FP32 inputs (compute capability ≥ 8, 1–256 features). Triton handles the sum and first derivatives. Higher derivatives use a Torch pullback. Training, scripting and unsupported inputs use Torch. |
 | JAX geometry and pooling | [geometry](../curator/backends/jax/ops/geometry.py) → [reductions](../curator/backends/jax/ops/reductions.py) | `edge_vectors` uses the current cell under strain. `edge_directions` masks padding before computing norms. Models mask messages and atomic outputs before `sum_per_graph`. `energy_and_forces` differentiates summed energies with respect to positions. [Observables](../curator/backends/jax/tasks/observables.py) also differentiate strain. |
+| JAX equivariant operators | [equivariant](../curator/backends/jax/models/equivariant.py) | MACE, NequIP and Allegro use `mix_channels` to keep atoms or edges on the first axis. NequIP and Allegro also share `tensor_product`, which uses multiplication or a normalized inner product for scalar couplings and Clebsch-Gordan coefficients for other paths. |
 
 The [shared descriptor adapter](../curator/model/descriptor/backend.py) handles
 native dispatch, versioned input caches and gradient replay for ACE, CACE,
@@ -71,12 +76,49 @@ Start with a [deployment example](../interface/README.md). Each layer owns a dif
 | Concern | Entry point |
 | --- | --- |
 | CLI and model loading | [deploy.py](../curator/commands/deploy.py) selects the checkpoint and handles legacy formats. [JAX interop](../curator/backends/jax/interop.py) converts eligible PaiNN weights on CPU. |
-| Model package | [export.py](../curator/simulate/lammps_package/export.py) checks a calibrated graph and publishes the manifest last. [manifest.py](../curator/simulate/lammps_package/manifest.py) checks files and capabilities without loading Torch. |
+| Model package | [export.py](../curator/simulate/lammps_package/export.py) checks a calibrated Torch graph or verifies JAX weights and calibration, then publishes the manifest last. [manifest.py](../curator/simulate/lammps_package/manifest.py) checks files and capabilities without loading Torch. |
 | Simulation | [LammpsEngine](../curator/simulate/engines/lammps/engine.py) writes the structure, launches LAMMPS and converts the dump. [runtime.py](../curator/simulate/engines/lammps/runtime.py) checks the rendered input and launcher flags. |
 | Runtime selection | [pair_curator.cpp](../interface/pair_curator.cpp) dispatches the selected model. [curator_model_manifest.cpp](../interface/curator_model_manifest.cpp) independently validates the package for direct LAMMPS runs. |
 | Execution | [TorchScript](../interface/pair_curator_torch.cpp) folds periodic images, [ML-IAP](../curator/simulate/lammps_mliap_interface.py) exchanges features, and [native CUDA](../interface/native/pair_curator_desc_kokkos.cpp) dispatches the model and accumulates observables. |
+| JAX execution | The [ML-IAP adapter](../curator/backends/jax/lammps/unified.py) packs [local or partitioned graphs](../curator/backends/jax/lammps/graph.py). The [kernel](../curator/backends/jax/lammps/kernel.py) computes calibrated atomic energies and edge derivatives. The [CUDA bridge](../curator/backends/jax/lammps/cuda.py) shares single-GPU arrays via DLPack. |
+| MPI communication | [Host ML-IAP](../interface/ML-IAP/pair_mliap.cpp) for Torch and JAX, and [PJRT](../interface/pjrt/curator_pjrt_mpi.h) for JAX, share [LAMMPS brick communication](../interface/distributed/curator_halo.h). [Torch](../curator/graph/torch.py) and [JAX](../curator/backends/jax/lammps/halo.py) each define the reverse exchange for autodiff. |
 | Native CUDA data | The [CDESC reader](../interface/native/curator_cdesc.cpp) validates model fields. The [Kokkos adapter](../interface/native/descriptor_neighbors.cpp) caches the directed neighbor graph and refreshes edge vectors. It preserves ghost indices for LAMMPS reverse communication. |
 | Native CUDA inference | The [model dispatcher](../interface/native/descriptor_model.cpp) evaluates MTP, NEP, ACE, CACE or DPA4C Nano on that graph. The pair style scatters edge derivatives to forces and tallies virials. The optional [pressure compute](../interface/native/compute_curator_pressure_kokkos.cpp) reuses the global virial for each force evaluation. |
+
+### Register an external Torch layer
+
+[Built-in registrations](../curator/graph/builtins.py) cover PaiNN, NequIP
+and MACE, including the density variants. A compatible external model can
+use the same [ML-IAP MPI path](../interface/README.md#mpi-with-ml-iap).
+For example, suppose `model` is a Curator `NeuralNetworkPotential` whose
+`MessageBlock.forward(node_feat, node_attr, edge_idx, edge_features)`
+returns updated node features and an optional node skip tensor. Register
+the class in the process exporting the model.
+
+```python
+from curator.graph.torch import register_message_passing
+from curator.simulate.lammps_package import export_lammps_package
+from your_package.layers import MessageBlock
+
+register_message_passing(MessageBlock, inputs=("node_feat", "node_attr"))
+export_lammps_package(model, "runs/external", backend="mliap", species=["H", "O"])
+```
+
+The wrapper exchanges the named inputs in one call and trims node outputs
+to owned rows. Include every required node field, even static attributes.
+For a mixed result such as `(nodes, edge_features)`, specify `outputs=(0,)`.
+Inputs and node outputs must have the node axis first. Use
+`reverse_edges=True` for layers that receive at `edge_idx[:, 1]`, as in
+MACE. All layers must agree on direction. The adapter reverses both indices
+and displacement while preserving the original force slots.
+
+Each registered call must use one neighborhood and execute on every rank,
+including empty partitions. The ordinary forward pass still needs to
+produce a calibrated sum of atomic energies with conservative edge
+derivatives. The export stores the declarations on its copy. Make the
+model's Python classes importable in LAMMPS. Training uses the original
+modules. See the [folded-graph tests](../test/model/test_builtin_message_passing.py)
+for checks of forces and gradients across partitions.
 
 ## Training management
 
@@ -116,6 +158,7 @@ Numerical kernels and device state stay in each engine.
 | [Top level](../curator/backends/jax) | `runner.py` validates and dispatches, `registry.py` maps representation selectors, `checkpoint.py` saves and restores NPZ state, `interop.py` handles PaiNN conversion. |
 | [data](../curator/backends/jax/data) | `sources` and `cache` read datasets and cached topology, `frames` and `labels` build host graphs, `datasets` creates training domains, `batching` packs static shapes. |
 | [ops](../curator/backends/jax/ops) | Differentiable edge geometry, graph reductions and force evaluation shared by representations. |
+| [lammps](../curator/backends/jax/lammps) | `payload` packages calibrated EMA weights. `unified` handles ML-IAP callbacks, `graph` packs neighbors, `kernel` differentiates edge vectors and `cuda` shares device buffers. `host_exchange` serves CPU MPI. `pjrt` exports the single-rank and halo programs for the [standalone C++ pair style](../interface/pjrt/README.md). |
 | [models](../curator/backends/jax/models) | `factory` builds, loads and transfers models. Each representation has its own module alongside shared `equivariant` and `descriptors` functions. `finetune` handles freezing and LoRA. |
 | [tasks](../curator/backends/jax/tasks) | `observables` differentiates energy, `calibration` restores units, `objectives` handles masks and reductions, `metrics` reports physical errors, `torchmetrics` adds optional CPU metrics, `distill` supplies teachers. |
 | [train](../curator/backends/jax/train) | `engine` owns the loop, `pipeline` supplies batches, `step` and `updates` compute gradients, `optim` updates weights, `callbacks` validates settings and schedules the learning rate, `loggers` emits scalars. |

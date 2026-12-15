@@ -259,19 +259,43 @@ class NeuralNetworkPotential(nn.Module):
         n_local: Optional[int] = None,
         n_ghost: Optional[int] = None,
     ) -> properties.Type:
+        from curator.graph.torch import parallelize_model, requires_reverse_edges
+
         data = data.copy()
         if force_domain is not None:
             dom = torch.tensor([force_domain], dtype=torch.long, device=data[properties.n_atoms].device)
             data[properties.domain] = dom
+        # The pair list is always [owned center, neighbor]. Some backbones
+        # receive at column 1 instead. Reorient the whole edge, including its
+        # displacement, while retaining the original force differentiation
+        # variable and the original LAMMPS slot order.
+        descriptor = getattr(self.representation, "requires_neighbor_species", False)
+        parallel = lammps_data is not None and not descriptor
+        reverse = parallel and requires_reverse_edges(self.representation)
+        if parallel:
+            # An external backbone may compute its own distances. Establish the
+            # derivative anchor before its first message, even on an empty rank.
+            dr = data[properties.edge_diff].requires_grad_()
+        if reverse:
+            edges = data[properties.edge_idx]
+            data[properties.edge_idx], data[properties.edge_diff] = edges.flip(1), -dr
         for m in self.input_modules:
             data = m(data)
 
-        data = self.representation(
-            data,
-            lammps_data=lammps_data,
-            n_local=n_local,
-            n_ghost=n_ghost,
-        )
+        if descriptor:
+            # Local descriptors consume ghost species directly, with no
+            # inter-layer communication.
+            data = self.representation(data, n_local=n_local, n_ghost=n_ghost)
+        elif lammps_data is None:
+            data = self.representation(data)
+        else:
+            with parallelize_model(self.representation, lammps_data, n_local, n_ghost,
+                                   anchor=data[properties.edge_diff]) as graph:
+                data = self.representation(data)
+                if properties.energy in data:
+                    data[properties.energy] = graph.connect(data[properties.energy])
+            if reverse:
+                data[properties.edge_idx], data[properties.edge_diff] = edges, dr
 
         for m in self.output_modules:
             data = m(data)

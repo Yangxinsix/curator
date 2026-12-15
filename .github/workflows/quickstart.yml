@@ -93,4 +93,4 @@ jobs:
         run: |
           python -m benchmarks.jax_parity --help
           python -m benchmarks.jax_steps --help
-          python -m pytest -q test/backends/jax
+          python -m pytest -q test/backends/jax test/commands/test_jax_lammps_deploy.py

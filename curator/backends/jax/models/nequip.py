@@ -11,10 +11,12 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 
+from ..distributed import exchange_nodes
 from .equivariant import (
     SCALAR,
     EquivariantPotential,
     label,
+    mix_channels,
     mlp,
     mlp_shapes,
     product_paths,
@@ -91,10 +93,12 @@ class NequIP(EquivariantPotential):
         types, known = self.atom_types(batch)
         features = {SCALAR: params["embedding.weight"][types, :, None]}
         for i, inputs, paths, _, outputs in self._layers():
+            if i:
+                features = exchange_nodes(batch, features)
             prefix = f"interactions.{i}"
             filters = mlp(params, f"{prefix}.radial", radial, self.radial_mlp_depth) * envelope
             projected = {
-                key: jnp.einsum("nci,co->noi", x, params[f"{prefix}.in.{label(key)}.weight"])[neighbor]
+                key: mix_channels(x, params[f"{prefix}.in.{label(key)}.weight"])[neighbor]
                 for key, x in features.items()
             }
             fields = {}
@@ -110,10 +114,10 @@ class NequIP(EquivariantPotential):
                     jnp.concatenate(products, axis=1), center, num_segments=types.shape[0]
                 )
                 weight = params[f"{prefix}.out.{label(key)}.weight"]
-                x = self.normalization * jnp.einsum("nci,co->noi", aggregated, weight)
+                x = self.normalization * mix_channels(aggregated, weight)
                 if i and key in inputs:
                     skip = params[f"{prefix}.skip.{label(key)}.weight"][types]
-                    x += jnp.einsum("nci,nco->noi", features[key], skip)
+                    x += mix_channels(features[key], skip)
                 fields[key] = x
 
             gates = jax.nn.silu(fields[SCALAR])

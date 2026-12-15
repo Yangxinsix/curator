@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from curator.data import properties as p
+from curator.graph.torch import parallelize_model
 from curator.layer import GradientOutput, PairwiseDistance, PainnMessage
 from curator.model import NeuralNetworkPotential, Painn
 from curator.native import painn
@@ -109,12 +110,13 @@ def test_exchange_only_owned_rows_and_truncate_after_sum(initial_ghosts):
     diff = torch.tensor([[1., .1, .2], [-2., .1, .2], [2., -.1, -.2]],
                         dtype=torch.double, requires_grad=True)
 
-    def evaluate(features, indices, **kwargs):
-        output = model(features, indices, diff.norm(dim=1), diff, **kwargs)
+    def evaluate(features, indices):
+        output = model(features, indices, diff.norm(dim=1), diff)
         return output, torch.autograd.grad(output.square().sum(), (node, diff))
 
     expected = evaluate(node, owners[edges])
-    actual = evaluate(node[owners] if initial_ghosts else node, edges, lammps_data=_Halo(), n_local=2, n_ghost=2)
+    with parallelize_model(model, _Halo(), n_local=2, n_ghost=2, anchor=diff):
+        actual = evaluate(node[owners] if initial_ghosts else node, edges)
     torch.testing.assert_close(actual, expected)
 
 

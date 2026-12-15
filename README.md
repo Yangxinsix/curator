@@ -47,7 +47,7 @@ Every stage can run independently, while [MyQueue](https://myqueue.readthedocs.i
 | **Selection** | Select structures using gradient or latent features with LCMD, DIRECT/BIRCH, MaxDist, MaxDet or CUR. [KME v2](curator/select/README.md) adds pool-calibrated Q5 maps and anchored selection. |
 | **Labeling** | VASP and GPAW adapters for DFT labeling. |
 | **Evaluation** | Built-in energy/force metrics and diagnostic plots support. |
-| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript or native CUDA kernels for ACE, CACE, DPA4C Nano, MTP and NEP. ML-IAP supports ensembles and Mahalanobis distance. |
+| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript, [JAX](docs/jax.md#run-a-jax-model-in-lammps), [C++/PJRT](interface/pjrt/README.md) or native CUDA kernels for ACE, CACE, DPA4C Nano, MTP and NEP. ML-IAP supports ensembles and Mahalanobis distance. |
 
 All stages use the same YAML configuration system without requiring the full workflow to run as one monolith.
 
@@ -201,12 +201,20 @@ curator-deploy runs/train/model_path --target lammps \
 (cd example/simulate/lammps && CUDA_VISIBLE_DEVICES="" curator-simulate cfg=simulate.yaml)
 ```
 
-The default executor is ML-IAP. A standard single-domain JAX PaiNN run can
-replace `runs/train/model_path` with `runs/jax-painn`. Use `--backend native_cuda`
+The default ML-IAP export converts standard single-domain JAX PaiNN to
+Torch. To run any of the seven short-range JAX families directly, use
+[`--backend jax`](docs/jax.md#run-a-jax-model-in-lammps) with a JAX run
+directory or NPZ checkpoint. For standalone CUDA inference, use
+[`--backend pjrt`](interface/pjrt/README.md) with fixed atom and edge
+capacities. This C++ path runs without Python or Kokkos. Use `--backend native_cuda`
 for supported conservative FP32 ACE, CACE, DPA4C Nano, MTP and NEP models.
-[DPA4C Small](docs/dpa4c.md) can use TorchScript or ML-IAP. The [interface guide](interface/README.md)
-covers the element order, MPI and CUDA limits, virial conventions, uncertainty
-outputs and legacy exports.
+[DPA4C Small](docs/dpa4c.md) can use TorchScript or ML-IAP.
+
+For [MPI with ML-IAP](interface/README.md#mpi-with-ml-iap), Torch PaiNN,
+MACE and NequIP support CPU and Kokkos CUDA. JAX ML-IAP supports MPI on
+CPU. For JAX on multiple GPUs, use the [PJRT halo build](interface/pjrt/README.md#run-with-mpi)
+with one GPU per rank. Message passing exchanges features between layers
+using a single model cutoff for the neighbor list.
 
 Use `--help` with the stage, evaluation, conversion, and deployment commands. The MyQueue workflow entry point reads `user_cfg.yaml` from the working directory. Hydra-driven commands also accept direct overrides such as `device=cpu`, `run_path=runs/train`, or `trainer.max_epochs=10`.
 

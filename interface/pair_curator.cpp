@@ -17,6 +17,9 @@
 #include "pair_mliap.h"
 #ifdef CURATOR_HAS_KOKKOS
 #include "pair_mliap_kokkos.h"
+#ifdef KOKKOS_ENABLE_CUDA
+#include "CURATOR/distributed/curator_devices.h"
+#endif
 #endif
 #endif
 #ifdef CURATOR_NATIVE_CUDA
@@ -97,8 +100,6 @@ void PairCurator::coeff(int narg, char **arg)
   else if (executor_) failure = "Curator model coefficients may only be set once";
   else if (std::strcmp(update->unit_style, "metal"))
     failure = "Curator requires units metal";
-  else if (legacy && force->newton_pair)
-    failure = "Raw Curator TorchScript requires newton pair off and numeric atomic numbers";
   else if (!legacy && !force->newton_pair)
     failure = "Curator model packages require newton pair on";
   check_load_error(failure);
@@ -107,6 +108,9 @@ void PairCurator::coeff(int narg, char **arg)
   try {
     const std::vector<std::string> elements(arg+3, arg+narg);
     if (legacy) {
+      curator::require_raw_torchscript_path(path);
+      if (force->newton_pair)
+        throw std::runtime_error("Raw Curator TorchScript requires newton pair off and numeric atomic numbers");
       model.backend = "torchscript";
       model.payload = path;
       model.species = elements;
@@ -143,6 +147,18 @@ void PairCurator::coeff(int narg, char **arg)
     if (key != root_key)
       failure = "Could not load Curator deployment: MPI ranks selected different Curator executors or payloads";
     check_load_error(failure);
+#if defined(CURATOR_HAS_MLIAP) && defined(CURATOR_HAS_KOKKOS) && defined(KOKKOS_ENABLE_CUDA)
+    if (use_kokkos_ && model.backend == "mliap") {
+      // A bad mapping may affect only one node. Agree across the simulation
+      // before any other node can enter the ML-IAP executor's collectives.
+      try {
+        curator::mpi_device(world, comm->me, Kokkos::Cuda().cuda_device());
+      } catch (const std::exception &e) {
+        failure = e.what();
+      }
+      check_load_error(failure);
+    }
+#endif
   }
 
   auto settings = settings_;
@@ -197,7 +213,7 @@ std::unique_ptr<Pair> PairCurator::create_executor(const curator::Deployment &mo
     coefficients.push_back(model.payload);
     for (const auto &s : model.species)
       coefficients.push_back(legacy ? s : std::to_string(curator::atomic_number(s)));
-  } else if (model.backend == "mliap") {
+  } else if (model.backend == "mliap" || model.backend == "jax") {
 #ifdef CURATOR_HAS_MLIAP
 #ifdef CURATOR_HAS_KOKKOS
     if (use_kokkos_) executor = std::make_unique<PairMLIAPKokkos<LMPDeviceType>>(lmp);

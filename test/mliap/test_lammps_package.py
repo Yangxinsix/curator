@@ -129,8 +129,12 @@ def test_eager_and_scripted_payloads_preserve_calibrated_outputs_and_type_order(
     assert info["runtime"]["mpi"] is (backend == "auto")
     if backend == "auto":
         validate_capabilities(info, mpi_ranks=4, kokkos=False)
+        validate_capabilities(info, mpi_ranks=2, kokkos=True)
+        # A package exported with the old host-only bridge keeps its limit.
+        info["runtime"]["mpi_host_only"] = True
         with pytest.raises(ValueError, match="brick"):
             validate_capabilities(info, mpi_ranks=2, kokkos=True)
+        info["runtime"]["mpi_host_only"] = False
     payload = tmp_path / info["payload"]["path"]
     vectors = torch.tensor([[.7, -.28, .3], [-.7, .28, -.3]], dtype=torch.double)
     edges = torch.tensor([[0, 1], [1, 0]])

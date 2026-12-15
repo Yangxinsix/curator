@@ -16,7 +16,8 @@ from curator.native import neighbor_pairs
 # This smoke environment has only NumPy. Both optional backends must be
 # discoverable without importing a training framework or plugin runtime.
 for package in (
-    "curator.api", "curator.core", "curator.backends.jax", "curator.simulate.lammps_package",
+    "curator.api", "curator.core", "curator.backends.jax", "curator.backends.jax.lammps",
+    "curator.simulate.lammps_package",
     "curator_mcp", "curator_mcp.direct",
 ):
     importlib.import_module(package)

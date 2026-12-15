@@ -17,7 +17,7 @@ from curator.layer import (
 )
 from curator.model.base import ParameterGroup, Representation
 
-from typing import Any, Dict, List, Optional, Sequence, Union, Callable, Type
+from typing import Dict, List, Optional, Sequence, Union, Callable, Type
 from functools import partial
 
 
@@ -184,7 +184,6 @@ class Nequip(Representation):
             layer_conv_kwargs["radial_mlp_depth"] = radial_mlp_depth
             layer_conv_kwargs["radial_mlp_width"] = radial_mlp_width
             layer_conv_kwargs["use_sc"] = layer_i != 0
-            layer_conv_kwargs["is_first_layer"] = layer_i == 0
             layer_conv_kwargs["self_connection_field"] = properties.node_embedding
 
             interaction = InteractionLayer(
@@ -283,13 +282,7 @@ class Nequip(Representation):
             rep_config["readout"] = partial(readout.__class__, **readout_kwargs)
         return rep_config
 
-    def forward(
-        self,
-        data: properties.Type,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
-    ) -> properties.Type:
+    def forward(self, data: properties.Type) -> properties.Type:
         edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         for module in self.embeddings.values():
             data = module(data)
@@ -306,9 +299,6 @@ class Nequip(Representation):
                 data[properties.edge_idx],
                 data[properties.edge_dist_embedding],
                 data[properties.edge_diff_embedding],
-                lammps_data=lammps_data,
-                n_local=n_local,
-                n_ghost=n_ghost,
             )
 
         data[properties.node_feat] = node_feat

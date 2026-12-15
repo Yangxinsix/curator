@@ -201,13 +201,7 @@ class Painn(Representation):
             rep_config["readout"] = partial(self.readout.__class__, **readout_kwargs)
         return rep_config
 
-    def forward(
-        self,
-        data: properties.Type,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
-    ) -> properties.Type:
+    def forward(self, data: properties.Type) -> properties.Type:
         mask = data.get("edge_mask")
         edge_cache = self._apply_cutoff_mask(data, self.cutoff)
         geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
@@ -231,17 +225,13 @@ class Painn(Representation):
                 data[properties.edge_idx],
                 data[properties.edge_dist],
                 data[properties.edge_diff],
-                lammps_data=lammps_data,
-                n_local=n_local,
-                n_ghost=n_ghost,
                 geometry=geometry,
                 edge_mask=mask,
             )
             if not message.resnet:
                 # The message is a delta. Only scalar residuals are scaled.
-                owned = node_feat[:result.shape[0]]
-                scalar = residual(owned[:, :self.num_features], result[:, :self.num_features])
-                vector = owned[:, self.num_features:] + result[:, self.num_features:]
+                scalar = residual(node_feat[:, :self.num_features], result[:, :self.num_features])
+                vector = node_feat[:, self.num_features:] + result[:, self.num_features:]
                 result = torch.cat([scalar, vector], dim=-1)
             node_feat = update(result)
             if self._has_layer_scales:
@@ -249,8 +239,7 @@ class Painn(Representation):
                 if torch.jit.is_scripting():
                     scalar = layer_scale(scalar)
                 elif isinstance(layer_scale, VarianceScale):
-                    valid = data.get("node_mask")
-                    scalar = layer_scale(scalar, mask=valid[:scalar.shape[0]] if valid is not None else None)
+                    scalar = layer_scale(scalar, mask=data.get("node_mask"))
                 else:
                     scalar = layer_scale(scalar)
                 node_feat = torch.cat([scalar, node_feat[:, self.num_features:]], dim=-1)

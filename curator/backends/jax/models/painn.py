@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .. import ops
+from ..distributed import exchange_nodes
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,8 @@ class PaiNN:
         s = params["atom_embedding.weight"][batch["atomic_numbers"]]
         v = jnp.zeros((s.shape[0], 3, self.num_features), dtype=s.dtype)
         for i in range(self.num_interactions):
+            if i:
+                s, v = exchange_nodes(batch, (s, v))
             msg = f"message_layers.{i}"
             filters = linear(f"{msg}.filter_layer", basis) * envelope
             message = mlp(f"{msg}.scalar_message_mlp", s)[neighbor] * filters

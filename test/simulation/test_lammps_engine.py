@@ -86,22 +86,30 @@ def package(tmp_path):
     root.mkdir()
 
     def entry(backend):
-        fmt = {"mliap": "python", "native_cuda": "cdesc", "torchscript": "torchscript"}[backend]
-        payload = root / f"model.{fmt}"
+        fmt = {"mliap": "python", "native_cuda": "cdesc", "torchscript": "torchscript",
+               "pjrt": "stablehlo"}[backend]
+        payload = root / ("model.mlirbc" if backend == "pjrt" else f"model.{fmt}")
         payload.write_bytes(b"payload")
+        runtime = {"mpi": False, "newton": "on"}
+        if backend == "pjrt":
+            runtime.update(pjrt_abi=1, max_atoms=2, max_edges=8, platform="cuda",
+                           python_required=False, libtorch_required=False, kokkos_required=False,
+                           required_lammps_packages=["CURATOR"])
         return {
             "backend": backend,
-            "runtime": {"mpi": False, "newton": "on"},
+            "runtime": runtime,
             "payload": {"format": fmt, "path": payload.name, "sha256": hashlib.sha256(b"payload").hexdigest()},
         }
 
-    def build(backend="mliap", fallback=False, **capabilities):
+    def build(backend="mliap", fallback=False, runtime=None, **capabilities):
         manifest = {
             "schema": "curator.lammps.model", "version": 1, "units": "metal", "species": ["H", "O"],
             "cutoff": 4.0, "dtype": "float32",
             "capabilities": {"outputs": ["energy", "atomic_energy", "forces", "virial"], **capabilities},
             **entry(backend),
         }
+        if runtime:
+            manifest["runtime"].update(runtime)
         if fallback:
             manifest["fallback"] = entry("mliap")
         filename = root / "model.json"
@@ -111,7 +119,7 @@ def package(tmp_path):
     return build
 
 
-@pytest.mark.parametrize("backend", ["native_cuda", "mliap", "torchscript"])
+@pytest.mark.parametrize("backend", ["native_cuda", "mliap", "torchscript", "pjrt"])
 def test_package_uses_manifest_order_for_missing_species(package, system, tmp_path, backend):
     filename = package(backend, fallback=backend == "native_cuda")
     engine = LammpsEngine(model_path=[filename.parent], outputs={"raw_dir": tmp_path / "raw dir"})
@@ -122,7 +130,8 @@ def test_package_uses_manifest_order_for_missing_species(package, system, tmp_pa
     assert engine._build_command()[:2] == ["lmp", "-in"]
     engine._materialize_input(steps=3)
     lines = engine.input_file.read_text().splitlines()
-    assert "newton on" in lines and "pair_style curator" in lines
+    style = "curator/pjrt" if backend == "pjrt" else "curator"
+    assert "newton on" in lines and f"pair_style {style}" in lines
     assert f'pair_coeff * * "{filename}" H O' in lines
     assert lines.count("fix curator_nve all nve") == 1
     data = read(engine.data_file, format="lammps-data", atom_style="atomic")
@@ -233,6 +242,59 @@ def test_native_mpi_unsupported_kokkos_flags(package, flags):
         package_command(f"srun --ntasks=2 lmp -pk kokkos {flags}".split(), doc, True)
 
 
+@pytest.mark.parametrize("command, expected", [
+    ("mpirun -np 2 lmp", "mpirun -np 2 lmp"),
+    ("lmp -sf kk", "lmp -sf kk -k on g 1 -pk kokkos neigh half newton on"),
+    ("mpirun -n 2 lmp -sf kk",
+     "mpirun -n 2 lmp -sf kk -k on g 2 -pk kokkos neigh half newton on comm no gpu/aware off"),
+    ("srun --ntasks=4 lmp -k on",
+     "srun --ntasks=4 lmp -k on g 4 -sf kk -pk kokkos neigh half newton on comm no gpu/aware off"),
+    ("lmp -kokkos on threads 1", "lmp -kokkos on threads 1 -sf kk -pk kokkos neigh half newton on"),
+    ("mpirun -np 2 lmp -k on t 1",
+     "mpirun -np 2 lmp -k on t 1 -sf kk -pk kokkos neigh half newton on comm no gpu/aware off"),
+    ("mpiexec -n 2 lmp -k on g 1 -pk kokkos comm no cuda/aware off",
+     "mpiexec -n 2 lmp -k on g 1 -pk kokkos comm no cuda/aware off neigh half newton on -sf kk"),
+])
+def test_mliap_mpi_launch_options(package, system, tmp_path, command, expected):
+    from curator.simulate.engines.lammps.runtime import package_command
+
+    path = package(runtime={"mpi": True})
+    engine = LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}, command=command)
+    engine.setup(system)
+    launch = engine._build_command()[:-4]
+    assert launch == expected.split()
+    assert package_command(launch, engine.model_manifest, False) == launch
+    assert engine.command == command.split()
+
+
+@pytest.mark.parametrize("flags", [
+    "gpu/aware on", "cuda/aware true", "comm host", "comm/pair/reverse device", "comm no comm no",
+])
+def test_mliap_mpi_rejects_conflicting_communication(package, system, tmp_path, flags):
+    path = package(runtime={"mpi": True})
+    command = "mpirun -np 2 lmp"
+    engine = LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path},
+                          command=f"{command} -pk kokkos {flags}")
+    with pytest.raises(ValueError, match="gpu/aware off|comm no"):
+        engine.setup(system)
+    # The rendered input can override -pk after initialization.
+    engine = LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}, command=command,
+                          input_text=f"package kokkos neigh half newton on {flags}\n{CUSTOM}",
+                          input_variables={"setting": "on"})
+    with pytest.raises(ValueError, match="gpu/aware off|comm no"):
+        engine.setup(system)
+
+
+@pytest.mark.parametrize("runtime, error", [
+    ({"mpi": False}, "one MPI rank"), ({"mpi": True, "mpi_host_only": True}, "host brick"),
+])
+def test_legacy_mliap_preserves_mpi_restrictions(package, system, tmp_path, runtime, error):
+    path = package(runtime=runtime)
+    engine = LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}, command="srun -n2 lmp -sf kk")
+    with pytest.raises(ValueError, match=error):
+        engine.setup(system)
+
+
 def test_native_package_requires_kokkos_or_fallback(package, system, tmp_path):
     engine = LammpsEngine(model_path=package("native_cuda"), outputs={"raw_dir": tmp_path})
     with pytest.raises(ValueError, match="fallback"):
@@ -301,3 +363,77 @@ def test_legacy_wrapper_is_recognized_without_executing_it(tmp_path, monkeypatch
     assert detect_model_kind(root) == "mliap"
     assert detect_model_kind(nested) == "unknown"
     assert detect_model_kind(tmp_path) == "unknown"
+
+
+@pytest.mark.parametrize("style", ["curator/pjrt", "{pair_style}", "hybrid/overlay curator/pjrt zero 5.0"])
+def test_pjrt_custom_input_selects_a_single_program(package, system, tmp_path, style):
+    source = CUSTOM.replace("pair_style curator", f"suffix off\npair_style {style}")
+    if style.startswith("hybrid"):
+        source = source.replace("pair_coeff * *", "pair_coeff * * zero\npair_coeff * * curator/pjrt")
+    engine = LammpsEngine(model_path=package("pjrt"), input_text=source, input_variables={"setting": "on"},
+                          outputs={"raw_dir": tmp_path})
+    engine.setup(system)
+    assert "curator/pjrt" in engine.input_file.read_text()
+    assert engine._build_command()[:2] == ["lmp", "-in"]
+
+
+@pytest.mark.parametrize("backend,style,extra,match", [
+    ("pjrt", "curator", "", "curator/pjrt"),
+    ("pjrt", "curator/kk", "", "curator/pjrt"),
+    ("pjrt", "hybrid/overlay curator/pjrt curator", "", "curator/pjrt"),
+    ("mliap", "curator/pjrt", "", "pair_style curator"),
+    ("pjrt", "curator/pjrt", "atom_style charge", "atom_style atomic"),
+    ("pjrt", "curator/pjrt", "suffix kk", "Kokkos"),
+    ("pjrt", "curator/pjrt", "package kokkos", "Kokkos"),
+    ("pjrt", "curator/pjrt", "package kokkos neigh half newton on", "Kokkos"),
+])
+def test_pjrt_rejects_incompatible_scripts(package, system, tmp_path, backend, style, extra, match):
+    source = CUSTOM.replace("pair_style curator", f"{extra}\npair_style {style}")
+    engine = LammpsEngine(model_path=package(backend), input_text=source, input_variables={"setting": "on"},
+                          outputs={"raw_dir": tmp_path})
+    with pytest.raises(ValueError, match=match):
+        engine.setup(system)
+
+
+@pytest.mark.parametrize("command", [
+    "lmp -k on g 1", "lmp -sf kk", "lmp -pk kokkos neigh half newton on", "mpirun -np 2 lmp",
+    "lmp -k yes g 1", "lmp -kokkos true", "lmp -sf hybrid kk omp",
+])
+def test_pjrt_rejects_incompatible_launchers(package, system, tmp_path, command):
+    engine = LammpsEngine(model_path=package("pjrt"), command=command, outputs={"raw_dir": tmp_path})
+    with pytest.raises(ValueError, match="Kokkos|one MPI rank"):
+        engine.setup(system)
+
+
+def test_pjrt_requires_a_manifest_and_sufficient_atom_capacity(package, system, tmp_path):
+    path = package("pjrt")
+    with pytest.raises(ValueError, match="model.json"):
+        LammpsEngine(model_path=path.with_suffix(".mlirbc"), outputs={"raw_dir": tmp_path}).setup(system)
+    system.atoms += system.atoms[:1]
+    with pytest.raises(ValueError, match="max_atoms=2"):
+        LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}).setup(system)
+
+
+def test_pjrt_mpi_defers_atom_capacity_to_lammps(package, system, tmp_path):
+    path = package("pjrt")
+    system.atoms += system.atoms[:1]
+    launch = "mpirun -np 2 lmp"
+    engine = LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}, command=launch)
+    # Legacy single-program packages still reject MPI even for large systems.
+    with pytest.raises(ValueError, match="one MPI rank"):
+        engine.setup(system)
+
+    doc = json.loads(path.read_text())
+    doc["runtime"].update(mpi=True, mpi_ghost_semantics="owned_energy_ghost_reverse")
+    halo = path.parent / "halo.mlirbc"
+    halo.write_bytes(b"halo")
+    doc["halo_payload"] = dict(format="stablehlo", path=halo.name, max_width=64,
+                               sha256=hashlib.sha256(b"halo").hexdigest())
+    path.write_text(json.dumps(doc))
+    engine.setup(system)
+    assert engine._build_command()[:-4] == launch.split()
+    assert "pair_style curator/pjrt" in engine.input_file.read_text()
+    # The very same package still needs the full system to fit on one rank.
+    engine = LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}, command="mpirun -np 1 lmp")
+    with pytest.raises(ValueError, match="max_atoms=2"):
+        engine.setup(system)

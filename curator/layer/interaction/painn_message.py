@@ -6,7 +6,7 @@ from .._ops import ScalarLinear
 from .base import Interaction
 from ..cutoff import CosineCutoff
 from ..radial_basis import SineBasis
-from typing import Any, Callable, Optional, Tuple
+from typing import Callable, Optional, Tuple
 try:
     from torch_scatter import scatter_add
 except ImportError:
@@ -127,16 +127,9 @@ class PainnMessage(Interaction):
         edge_idx,
         edge_dist,
         edge_diff,
-        lammps_data: Optional[Any] = None,
-        n_local: Optional[int] = None,
-        n_ghost: Optional[int] = None,
         geometry: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         edge_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not torch.jit.is_scripting() and lammps_data is not None:
-            # Halo exchange appends ghost rows. A first block can already
-            # have ghost species in its input, so send owned rows only.
-            node_feat = self.truncate_ghost(node_feat, n_local)
         if geometry is None:
             geometry = self.geometry(edge_dist, edge_diff, edge_mask)
         basis, envelope, direction = geometry
@@ -160,11 +153,6 @@ class PainnMessage(Interaction):
             vector_gates, scalar = node_scalar.split([2 * self.num_features, self.num_features], dim=1)
             node_scalar = torch.cat((vector_gates * self.message_vector_scale, scalar), dim=1)
 
-        # exchange node features between processors
-        new_node_feat = torch.cat([node_scalar, node_vector], dim=-1)
-        new_node_feat = self.exchange_info(new_node_feat, lammps_data, n_ghost)
-        node_scalar, node_vector = new_node_feat.split([self.num_features * 3, self.num_features * 3], dim=-1)
-
         residual: Optional[torch.Tensor] = None
         if not torch.jit.is_scripting():
             if not self.training and node_scalar.is_cuda:
@@ -172,7 +160,6 @@ class PainnMessage(Interaction):
         if residual is None:
             residual = self._sum_messages(node_scalar, node_vector, filter_weight, direction, edge_idx)
 
-        residual = self.truncate_ghost(residual, n_local)
         if not self.resnet:
             return residual
-        return self.truncate_ghost(node_feat, n_local) + residual
+        return node_feat + residual

@@ -1,5 +1,6 @@
 # Run from example/simulate/lammps with the package exported in interface/README.md.
 # Override model_path and simulator.engine.command on the command line as needed.
+# For the JAX example in docs/jax.md, pass model_path=../../../runs/lammps-jax.
 defaults:
   - simulator: lammps
 model_path: ../../../runs/lammps-painn

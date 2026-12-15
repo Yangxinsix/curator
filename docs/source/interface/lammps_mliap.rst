@@ -20,28 +20,63 @@ Keep a separate build directory for each combination of Python and Torch.
    export PYTHONPATH="$LAMMPS_SRC/python:$PWD:$PYTHONPATH"
    CUDA_VISIBLE_DEVICES="" lmp -in in.lammps
 
-For host MPI, use a single PaiNN, MTP or NEP with no uncertainty and no
-selected head. Check ``runtime.mpi`` in the manifest. Use brick
-communication. Each rank owns the energies of its local atoms, including
-those with no neighbors. Message passing exchanges halo features and
-returns their gradients to their owners. LAMMPS applies the reverse
-force communication.
+For MPI, use one conservative model with no uncertainty or selected head.
+Rebuild the updated bindings with MPI, check ``runtime.mpi`` in
+``model.json`` and use ``comm_style brick``. Older single-rank packages
+need a new export for MPI. The host pair supports Torch PaiNN, MACE,
+NequIP, MTP, NEP, ACE, CACE and DPA4C. Local descriptors use ghost species
+directly. Each rank counts the energy of its owned atoms only.
+
+Curator registers the PaiNN, MACE and NequIP message layers automatically.
+One model cutoff covers the neighbors required at each layer. The wrapper
+refreshes ghost features at the layer input and trims the output to owned
+rows. The backward pass returns feature gradients to the owners in reverse
+order. LAMMPS communicates the ghost forces.
 
 .. code-block:: bash
 
    CUDA_VISIBLE_DEVICES="" mpirun -np 2 lmp -in in.lammps
 
-Use one rank on CUDA. Add Kokkos CUDA and a compatible CUDA array bridge
-to the Python environment. Use the same ``model.json`` and element order.
+Torch message-passing models also support MPI with Kokkos Serial and CUDA.
+Use the matching command for your build. For CUDA, install a compatible
+array bridge and assign a distinct GPU to each rank. The example assumes
+two GPUs visible to both ranks. Use ``g 1`` when the scheduler exposes one
+GPU per process.
 
 .. code-block:: bash
 
-   lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in in.lammps
+   CUDA_VISIBLE_DEVICES="" mpirun -np 2 lmp -k on t 1 -sf kk \
+     -pk kokkos neigh half newton on comm no gpu/aware off -in in.lammps
+   mpirun -np 2 lmp -k on g 2 -sf kk \
+     -pk kokkos neigh half newton on comm no gpu/aware off -in in.lammps
 
-The optional ``CURATOR_PAINN_SINGLE_RANK=1`` uses a local owner map
-for eligible single-model PaiNN runs. ``CURATOR_PAINN_FUSED=1`` requests
-fused message passing on supported inputs. Compare the energies, forces
-and pressure of a moving structure with the reference model before
+On one rank, registered Torch models map periodic images to local owners
+using atom IDs or the Kokkos owner map when available. Legacy bridges with
+exchange callbacks and no rank count continue to exchange features.
+``CURATOR_PAINN_SINGLE_RANK=0`` keeps self-exchange for PaiNN on Kokkos.
+The host path still maps by ID. ``CURATOR_PAINN_FUSED=1`` separately
+requests fused message passing on supported inputs.
+
+External Torch layers
+---------------------
+
+For an importable message class in a Curator potential, declare the node
+arguments before export. For example, the following registration expects
+``forward(node_feat, node_attr, edge_idx, edge_features)`` with node outputs.
+
+.. code-block:: python
+
+   from curator.graph.torch import register_message_passing
+   from your_package.layers import MessageBlock
+
+   register_message_passing(MessageBlock, inputs=("node_feat", "node_attr"))
+
+Use ``reverse_edges=True`` for layers receiving at the second endpoint,
+as in MACE. All layers must agree on direction and run in the same order
+on every rank, including empty partitions. Use ``outputs=(0,)`` to trim
+only the first tensor in a result such as ``(nodes, edges)``. Export
+preserves the declarations. LAMMPS must be able to import the model
+classes. Compare the energies, forces and pressure with one rank before
 timing a new workload.
 
 Ensembles and Mahalanobis distance

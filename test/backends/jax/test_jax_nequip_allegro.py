@@ -5,7 +5,7 @@ import pytest
 from ase import Atoms
 
 jax = pytest.importorskip("jax")
-pytest.importorskip("e3nn_jax")
+e3nn = pytest.importorskip("e3nn_jax")
 try:
     from jax import enable_x64
 except ImportError:
@@ -13,8 +13,41 @@ except ImportError:
 
 from curator.backends.jax.models.allegro import Allegro, build_allegro
 from curator.backends.jax.data import Frame, collate
+from curator.backends.jax.models.equivariant import tensor_product
 from curator.backends.jax.models.nequip import build_nequip
 from curator.core.batching import Bucket
+
+
+@pytest.mark.parametrize("degree,ell,out,channels", [
+    (0, 0, 0, 1), (0, 1, 1, 1), (2, 0, 2, 4),
+    (1, 1, 0, 1), (2, 2, 0, 4), (3, 3, 0, 1),
+])
+def test_scalar_coupling_and_both_derivatives(degree, ell, out, channels):
+    # NequIP shares one harmonic across channels. Allegro uses one per channel.
+    rng = np.random.default_rng(31)
+    a = rng.normal(size=(7, 4, 2 * degree + 1))
+    b = rng.normal(size=(7, channels, 2 * ell + 1))
+    cotangent = rng.normal(size=(7, 4, 2 * out + 1))
+    cg = e3nn.clebsch_gordan(degree, ell, out) * np.sqrt(2 * out + 1)
+
+    def couple(left, right):
+        return tensor_product(left, right, degree, ell, out)
+
+    @jax.jit
+    def evaluate(left, right, grad):
+        value, backward = jax.vjp(couple, left, right)
+        return value, *backward(grad)
+
+    with enable_x64():
+        actual = evaluate(a, b, cotangent)
+    db = np.einsum("eck,eci,ijk->ecj", cotangent, a, cg)
+    expected = (
+        np.einsum("eci,ecj,ijk->eck", a, b, cg),
+        np.einsum("eck,ecj,ijk->eci", cotangent, b, cg),
+        db if channels == 4 else db.sum(axis=1, keepdims=True),
+    )
+    for value, reference in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(value, reference, rtol=1.e-13, atol=1.e-13)
 
 
 @pytest.fixture(params=["nequip", "allegro"])

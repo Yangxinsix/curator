@@ -3,7 +3,7 @@ atom_style atomic
 boundary {boundary}
 newton {newton}
 read_data "{data_file}"
-pair_style curator
+pair_style {pair_style}
 pair_coeff * * "{model_file}" {type_map}
 neighbor 2.0 bin
 neigh_modify every 1 delay 0 check yes

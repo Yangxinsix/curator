@@ -39,8 +39,24 @@ def product_paths(inputs, lmax, parity, remaining):
     return paths
 
 
+def mix_channels(features, weights):
+    """Mix channels with shared or per-item weights, preserving irrep components."""
+    # Keep atoms or edges outermost for both [c, q] and [n, c, q] weights.
+    # A shared nci,co->noi einsum can lower to a transposed GEMM on GPU.
+    # In a fused readout or its derivative that can mix adjacent items.
+    return (features.swapaxes(1, 2) @ weights).swapaxes(1, 2)
+
+
 def tensor_product(left, right, degree, ell, out):
     """Channelwise Clebsch-Gordan coupling with component normalization."""
+    # For a scalar input the normalized coupling is the identity. For a
+    # scalar output it is a scaled inner product of equal-degree irreps.
+    # Keep these paths in edge order. Fusing the dense identity contractions
+    # on GPU can transpose the edge and component axes in the angular VJP.
+    if degree == 0 or ell == 0:
+        return left * right
+    if out == 0:
+        return jnp.sum(left * right, axis=-1, keepdims=True) / math.sqrt(2 * ell + 1)
     cg = e3nn.clebsch_gordan(degree, ell, out) * math.sqrt(2 * out + 1)
     return jnp.einsum("eci,ecj,ijk->eck", left, right, jnp.asarray(cg, left.dtype))
 

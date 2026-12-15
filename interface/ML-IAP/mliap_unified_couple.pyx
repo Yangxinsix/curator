@@ -1,7 +1,7 @@
 # cython: language_level=3
 # distutils: language = c++
 
-import pickle
+import os
 import numpy as np
 cimport numpy as np
 import lammps.mliap
@@ -501,14 +501,21 @@ cdef public void compute_forces_python(unified_int, MLIAPData *data) except * wi
 cdef public object mliap_unified_connect(char *fname, MLIAPDummyModel * model,
                                          MLIAPDummyDescriptor * descriptor) with gil:
     str_fname = fname.decode('utf-8')
+    is_jax = str_fname.endswith(".npz")
     if str_fname == 'EXISTS':
         if LOADED_MODEL is None:
             raise ValueError("No unified model loaded")
         unified = LOADED_MODEL
+    elif str_fname.lower().endswith(".npz") or os.path.realpath(str_fname).lower().endswith(".npz"):
+        if not (is_jax and os.path.realpath(str_fname).endswith(".npz")):
+            raise ValueError("Curator JAX payloads require the lowercase .npz suffix")
+        from curator.backends.jax.lammps import load_unified
+        unified = load_unified(str_fname)
     elif str_fname.endswith(".pt") or str_fname.endswith('.pth'):
         import torch
         unified = torch.load(str_fname,weights_only=False)
     else:
+        import pickle
         with open(str_fname, 'rb') as pfile:
             unified = pickle.load(pfile)
 
@@ -516,8 +523,10 @@ cdef public object mliap_unified_connect(char *fname, MLIAPDummyModel * model,
     unified_int.model = model
     unified_int.descriptor = descriptor
 
-    unified.interface = unified_int
-    #print(unified_int)
+    # Keep the legacy callback API. JAX has no use for a cycle that
+    # would retain parameters and outstanding device buffers until GC.
+    if not is_jax:
+        unified.interface = unified_int
 
     if unified.ndescriptors is None:
         raise ValueError("no descriptors set")

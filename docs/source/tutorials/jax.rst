@@ -426,6 +426,16 @@ shape from the LiFePO₄ example, use the Hydra form of the same command.
        "datapath=$run/validation.traj" "run_path=$run/eval-fixed" evaluator.batch_size=2 \
        evaluator.save_data=true 'jax.buckets=[{graphs:3,atoms:64,edges:2560}]'
 
+Run JAX in LAMMPS
+-----------------
+
+For a single-domain short-range model trained with full neighbor lists,
+see :doc:`the LAMMPS deployment guide </interface/lammps>`. Choose
+``--backend jax`` for ML-IAP on CPU with optional MPI or on one Kokkos CUDA
+GPU. Choose ``--backend pjrt`` for :ref:`standalone C++ inference <curator-pjrt>`
+with one GPU per rank and fixed graph capacities. Both use the calibrated EMA
+weights and merge LoRA during export.
+
 Convert standard PaiNN weights
 -------------------------------
 

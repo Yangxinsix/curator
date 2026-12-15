@@ -25,7 +25,7 @@ from .io import (
     touch_empty_file,
     write_lammps_data,
 )
-from .runtime import package_command, validate_package_input
+from .runtime import mpi_rank_count, package_command, validate_package_input
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -123,7 +123,6 @@ class LammpsEngine(BaseEngine):
                 raise ValueError("The default LAMMPS input requires a model_path.")
             return None
 
-        pair_style = detect_pair_style(lammps_input)
         paths = self.model_path if isinstance(self.model_path, (list, tuple, ListConfig)) else [self.model_path]
         resolved_paths = []
         for path in paths:
@@ -146,11 +145,22 @@ class LammpsEngine(BaseEngine):
                 self.model_manifest, species=self._resolved_specorder,
                 required_outputs=("virial",) if self._use_default_input else (),
             )
+            # Only a single rank folds all periodic images onto this ASE system.
+            # In MPI, LAMMPS checks owned + ghost rows separately on each rank.
+            if self.model_manifest["backend"] == "pjrt" and mpi_rank_count(self.command) == 1:
+                capacity = self.model_manifest["runtime"]["max_atoms"]
+                if len(self.atoms) > capacity:
+                    raise ValueError(f"System has {len(self.atoms)} atoms, exceeding PJRT max_atoms={capacity}.")
             unknown = set(self.atoms.get_chemical_symbols()) - set(self._resolved_specorder)
             if unknown:
                 raise ValueError(f"Atoms contain species absent from the LAMMPS package: {sorted(unknown)}")
             return filename
 
+        pair_style = detect_pair_style(lammps_input)
+        if pair_style == "{pair_style}":
+            pair_style = "curator" if self._use_default_input else self.input_variables.get("pair_style", "curator")
+        if pair_style == "curator/pjrt" or (single_path and single_path.suffix.lower() == ".mlirbc"):
+            raise ValueError("pair_style curator/pjrt requires the deployed PJRT model.json package.")
         model_kind = detect_model_kind(single_path)
         if pair_style in {"curator", "curator/kk"}:
             if model_kind == "mliap":
@@ -206,7 +216,9 @@ class LammpsEngine(BaseEngine):
         if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
             raise ValueError("LAMMPS steps must be a non-negative integer.")
         numbers = [atomic_numbers[symbol] for symbol in self._resolved_specorder]
+        pjrt = self.model_manifest and self.model_manifest["backend"] == "pjrt"
         variables = {
+            "pair_style": "curator/pjrt" if pjrt else "curator",
             "newton": "on" if self.model_manifest else "off",
             "type_map": self._resolved_specorder if self.model_manifest else numbers,
             "atom_style": "atomic",
@@ -243,7 +255,7 @@ class LammpsEngine(BaseEngine):
         if self.model_manifest:
             self._atom_style, self._kokkos_requested = validate_package_input(
                 rendered, manifest=self.model_manifest, model_file=self._model_file,
-                run_dir=self.run_dir, steps=steps,
+                run_dir=self.run_dir, steps=steps, mpi_ranks=mpi_rank_count(self.command),
             )
         self.input_file.parent.mkdir(parents=True, exist_ok=True)
         self.input_file.write_text(rendered)

@@ -87,12 +87,13 @@ def test_empty_partition_clears_fields_and_keeps_communication(exchange, nghost)
         energy=123., clear_uncertainties=scalars.clear, clear_uncertainty_arrays=arrays.clear,
     )
     if exchange:
+        data.nprocs = 2
         data.forward_exchange = communicate("forward")
         data.reverse_exchange = communicate("reverse")
     adapter.compute_forces(data)
     assert data.energy == 0.
     assert not scalars and not arrays
-    assert calls == (["forward", "forward", "reverse"] if exchange else [])
+    assert calls == (["forward", "forward", "reverse", "reverse"] if exchange else [])
 
 
 def test_eatoms_follow_neighbor_list_and_detect_short_force_buffer():
@@ -205,10 +206,9 @@ def test_periodic_folding_matches_halo_across_same_shape_reordering(monkeypatch,
     owners = np.array([0, 1, 1, 0], dtype=np.int32)
     ref = periodic_graph(owners, nprocs=2)
     data = periodic_graph(owners, exchange=exchange)
-    # Capture the deployment switch at initialization in the LAMMPS process.
+    monkeypatch.delenv("CURATOR_PAINN_SINGLE_RANK", raising=False)
     adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
     reference = LAMMPS_MLIAP(potential(), ["Li", "O"])
-    monkeypatch.setenv("CURATOR_PAINN_SINGLE_RANK", "1")
     for step in range(2):
         if step:
             owners[:] = [0, 1, 0, 1]
@@ -223,21 +223,91 @@ def test_periodic_folding_matches_halo_across_same_shape_reordering(monkeypatch,
         np.testing.assert_array_equal(data.pair_j, raw_j)
         np.testing.assert_array_equal(data.rij, raw_rij)
         assert not data.calls
-        assert ref.calls[-3:] == ["forward", "forward", "reverse"]
+        assert ref.calls[-4:] == ["forward", "forward", "reverse", "reverse"]
 
 
 @pytest.mark.parametrize("nprocs,enabled", [(None, True), (2, True), (1, False)])
-def test_folding_requires_explicit_switch_and_single_rank_communicator(monkeypatch, nprocs, enabled):
-    if enabled:
-        monkeypatch.setenv("CURATOR_PAINN_SINGLE_RANK", "1")
-    else:
-        monkeypatch.delenv("CURATOR_PAINN_SINGLE_RANK", raising=False)
+def test_folding_respects_painn_opt_out_and_requires_one_confirmed_rank(monkeypatch, nprocs, enabled):
+    monkeypatch.setenv("CURATOR_PAINN_SINGLE_RANK", "1" if enabled else "0")
     owners = np.array([0, 1, 1, 0], dtype=np.int32)
     data = periodic_graph(owners, nprocs=nprocs)
     # The borrowed map is never consulted on these paths.
     data.single_rank_owner_map = object()
     LAMMPS_MLIAP(potential(), ["Li", "O"]).compute_forces(data)
-    assert data.calls == ["forward", "forward", "reverse"]
+    assert data.calls == ["forward", "forward", "reverse", "reverse"]
+
+
+@pytest.mark.parametrize("name", ["mace", "nequip"])
+def test_registered_models_use_local_owners_without_touching_pair_order(name, monkeypatch):
+    from curator.model.mace import MACE
+    from curator.model.nequip import Nequip
+
+    monkeypatch.setenv("CURATOR_PAINN_SINGLE_RANK", "0")  # Only a PaiNN override.
+    options = dict(num_interactions=2, num_features=4, num_basis=3, cutoff=3., lmax=1,
+                   species=["Li", "O"], heads=[dict(key=p.energy, write_atomwise=True)])
+    rep = (MACE(**options, correlation=2, radial_MLP=[4]) if name == "mace"
+           else Nequip(**options, radial_mlp_width=4))
+    model = NeuralNetworkPotential(rep, [PairwiseDistance()], [GradientOutput()]).double().eval()
+    adapter = LAMMPS_MLIAP(model, ["Li", "O"])
+    owners = np.array([0, 1, 1, 0], dtype=np.int32)
+    data = periodic_graph(owners)
+    expected = adapter.model({
+        p.n_atoms: torch.tensor([2]), p.Z: torch.tensor([3, 8]), p.n_pairs: torch.tensor([data.npairs]),
+        p.edge_idx: torch.tensor(np.stack([data.pair_i, owners[data.pair_j]], axis=1)),
+        p.edge_diff: torch.tensor(data.rij),
+    })
+    adapter.compute_forces(data)
+    assert not data.calls
+    np.testing.assert_allclose(data.eatoms, expected[p.atomic_energy].detach().numpy(), atol=1e-10)
+    np.testing.assert_allclose(data.forces[-1], expected[p.edge_forces].numpy(), atol=1e-10)
+
+
+@pytest.mark.parametrize("nlocal", [0, 2])
+def test_distributed_message_passing_requires_both_callbacks_even_without_ghosts(nlocal):
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    data = SimpleNamespace(nlocal=nlocal, ntotal=nlocal, nprocs=2, npairs=0,
+                           forward_exchange=lambda *args: pytest.fail("unexpected communication"),
+                           reverse_exchange=None)
+    with pytest.raises(ValueError, match="forward_exchange and reverse_exchange"):
+        adapter.compute_forces(data)
+
+
+def test_unregistered_message_layers_are_rejected_before_distributed_communication():
+    model = potential()
+    model.representation = torch.nn.Identity()
+    model.representation.cutoff = 3.
+    adapter = LAMMPS_MLIAP(model, ["Li", "O"])
+    data = periodic_graph(np.array([0, 1, 1, 0]), nprocs=2)
+    with pytest.raises(ValueError, match="register_message_passing"):
+        adapter.compute_forces(data)
+    assert not data.calls and not data.forces
+
+
+def test_distributed_adapter_cannot_bypass_selected_head_restriction():
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"], head=1)
+    data = periodic_graph(np.array([0, 1, 1, 0]), nprocs=2)
+    with pytest.raises(ValueError, match="single MPI rank"):
+        adapter.compute_forces(data)
+    assert not data.calls and not data.forces
+
+
+def test_single_rank_requires_owners_or_exchange_for_periodic_neighbors():
+    adapter = LAMMPS_MLIAP(potential(), ["Li", "O"])
+    data = periodic_graph(None, exchange=False)
+    del data.tags
+    with pytest.raises(ValueError, match="owner map or halo exchange"):
+        adapter.compute_forces(data)
+    data.single_rank_owner_map = np.array([0, 1, 1, 0])
+    adapter.compute_forces(data)
+    assert np.isfinite(data.energy) and not data.calls
+
+
+def test_distributed_descriptor_uses_ghost_species_without_exchange():
+    data = periodic_graph(None, exchange=False, nprocs=2)
+    del data.tags
+    LAMMPS_MLIAP(potential("mtp"), ["Li", "O"]).compute_forces(data)
+    assert not data.calls and np.isfinite(data.energy)
+    assert data.eatoms.shape == (2,) and data.forces[0].shape == (3, 3)
 
 
 def test_local_tag_map_requires_unique_owned_ids():
@@ -253,7 +323,7 @@ def test_missing_owners_retains_halo_and_malformed_map_fails(monkeypatch):
     data = periodic_graph(np.array([0, 1, 1, 0], dtype=np.int32))
     del data.single_rank_owner_map
     adapter.compute_forces(data)
-    assert data.calls == ["forward", "forward", "reverse"]
+    assert data.calls == ["forward", "forward", "reverse", "reverse"]
     data.single_rank_owner_map = np.array([0, 1, -1, 0], dtype=np.int32)
     with pytest.raises(ValueError, match="owner map"):
         adapter.compute_forces(data)
@@ -295,7 +365,7 @@ def test_exported_uncertainty_requires_runtime_storage():
     data.reverse_exchange = lambda src, dst, width: calls.append("reverse")
     adapter.compute_forces(data)
     assert data.energy == 0 and not scalars and not arrays
-    assert calls == ["forward", "forward", "reverse"] * 2
+    assert calls == ["forward", "forward", "reverse", "reverse"] * 2
 
 
 def test_memory_limit_is_applied_to_selected_device(monkeypatch):
@@ -317,6 +387,7 @@ def test_host_exchange_only_on_distributed_partitions():
     owners = np.array([0, 1, 1, 0], dtype=np.int32)
     single = periodic_graph(owners, nprocs=1)
     single.host_exchange = True
+    del single.single_rank_owner_map
     single.tags = np.array([71, 15, 15, 71])
     distributed = periodic_graph(owners, nprocs=2)
     distributed.host_exchange = True
@@ -324,7 +395,7 @@ def test_host_exchange_only_on_distributed_partitions():
     adapter.compute_forces(single)
     assert not single.calls
     adapter.compute_forces(distributed)
-    assert distributed.calls == ["forward", "forward", "reverse"]
+    assert distributed.calls == ["forward", "forward", "reverse", "reverse"]
     np.testing.assert_allclose(single.eatoms, distributed.eatoms, atol=1e-6)
     np.testing.assert_allclose(single.forces[0], distributed.forces[0], atol=1e-6)
 
@@ -344,6 +415,9 @@ def test_export_does_not_freeze_runtime_or_debug_paths(tmp_path, monkeypatch):
     loaded = torch.load(filename, weights_only=False, map_location="cpu")
     assert not loaded.config.force_cpu and loaded.config.debug_dump_dir == "current-process"
     assert not loaded.initialized and loaded.step == 0
-    loaded.__setstate__(adapter.__dict__)  # legacy export with runtime fields
+    legacy = dict(adapter.__dict__, _fold_painn=False)
+    del legacy["_message_passing"]
+    loaded.__setstate__(legacy)
+    assert loaded._message_passing
     assert not loaded.config.force_cpu and loaded.config.debug_dump_dir == "current-process"
     assert not loaded.initialized and loaded.step == 0

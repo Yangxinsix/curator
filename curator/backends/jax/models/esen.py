@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .. import ops
+from ..distributed import exchange_nodes
 
 
 # Frobenius-orthonormal basis of real symmetric traceless 3x3 tensors.
@@ -194,6 +195,8 @@ class ESEN:
         embedding = params["embeddings.weight"]
         state = (matches.astype(embedding.dtype) @ embedding, None, None)
         for i in range(self.num_interactions):
+            if i:
+                state = exchange_nodes(batch, state)
             state = self._convolve(params, i, state, geometry, axes)
         scalar = jax.nn.silu(state[0] @ params["readout.hidden.weight"])
         atomic = (scalar @ params["readout.energy.weight"])[:, 0]
