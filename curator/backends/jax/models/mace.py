@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .. import ops
+from .equivariant import mix_channels
 
 
 def _irreps(lmax, parity):
@@ -91,15 +92,6 @@ def _radial(distance, mask, cutoff, num_basis, power):
     frequencies = jnp.arange(1, num_basis + 1, dtype=distance.dtype)
     bessel = jnp.sin(jnp.pi * x[:, None] * frequencies) / distance[:, None]
     return sqrt(2. / cutoff) * bessel * envelope[:, None]
-
-
-def _mix(features, weights):
-    """Mix channels, sharing coefficients across all components of an irrep."""
-    # Keep atoms outermost for both shared [c, q] and species-specific
-    # [n, c, q] projections. The shared einsum can lower to a [q, n] GEMM.
-    # When fused into the final readout, XLA GPU can then reinterpret the
-    # [n, q] residual in channel-major order, mixing data between atoms.
-    return (features.swapaxes(1, 2) @ weights).swapaxes(1, 2)
 
 
 @dataclass(frozen=True)
@@ -224,7 +216,7 @@ class MACE:
 
         projected = []
         for ell, (basis, paths_for_m) in zip(inputs, blocks):
-            features = _mix(nodes[ell], params[f"{name}.linear_up.{ell}.weight"])
+            features = mix_channels(nodes[ell], params[f"{name}.linear_up.{ell}.weight"])
             angular = jnp.einsum("ej,ijk->eik", sh, jnp.asarray(basis, sh.dtype))
             messages = jnp.einsum("eci,eik->eck", features[src], angular)
             messages = messages * filters[:, :, paths_for_m]
@@ -233,9 +225,9 @@ class MACE:
         density = []
         for ell, group in enumerate(components):
             block = aggregate[:, :, group].reshape(n, c * (len(group) // (2 * ell + 1)), 2 * ell + 1)
-            block = _mix(block, params[f"{name}.linear.{ell}.weight"])
+            block = mix_channels(block, params[f"{name}.linear.{ell}.weight"])
             if i == 0:
-                block = _mix(block, params[f"{name}.skip_tp.{ell}.weight"][types])
+                block = mix_channels(block, params[f"{name}.skip_tp.{ell}.weight"][types])
             density.append(block)
         return jnp.concatenate(density, axis=-1)
 
@@ -252,10 +244,10 @@ class MACE:
                 weight = params[f"products.{i}.order{degree}.{ell}.weight"][types]
                 result[ell] = result[ell] + jnp.einsum("ncmd,ncm->ncd", equivariant, weight)
         for ell in outputs:
-            result[ell] = _mix(result[ell], params[f"products.{i}.linear.{ell}.weight"])
+            result[ell] = mix_channels(result[ell], params[f"products.{i}.linear.{ell}.weight"])
             if i:
                 skip = params[f"interactions.{i}.skip_tp.{ell}.weight"][types]
-                result[ell] += _mix(nodes[ell], skip)
+                result[ell] += mix_channels(nodes[ell], skip)
         return result
 
     def atomic_energy(self, params, batch, positions):

@@ -39,6 +39,14 @@ def product_paths(inputs, lmax, parity, remaining):
     return paths
 
 
+def mix_channels(features, weights):
+    """Mix channels with shared or per-item weights, preserving irrep components."""
+    # Keep atoms or edges outermost for both [c, q] and [n, c, q] weights.
+    # A shared nci,co->noi einsum can lower to a transposed GEMM on GPU.
+    # In a fused readout or its derivative that can mix adjacent items.
+    return (features.swapaxes(1, 2) @ weights).swapaxes(1, 2)
+
+
 def tensor_product(left, right, degree, ell, out):
     """Channelwise Clebsch-Gordan coupling with component normalization."""
     # For a scalar input the normalized coupling is the identity. For a

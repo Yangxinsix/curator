@@ -17,6 +17,7 @@ from .equivariant import (
     SCALAR,
     EquivariantPotential,
     label,
+    mix_channels,
     mlp,
     mlp_shapes,
     product_paths,
@@ -109,7 +110,7 @@ class Allegro(EquivariantPotential):
             latent = (latent + delta) / math.sqrt(2)
             if remaining:
                 tensors = {
-                    key: jnp.einsum("eci,co->eoi", x, params[f"{prefix}.out.{label(key)}.weight"])
+                    key: mix_channels(x, params[f"{prefix}.out.{label(key)}.weight"])
                     for key, x in products.items()
                 }
 

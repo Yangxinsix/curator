@@ -28,7 +28,8 @@ OPTIONS = {
     # Keep the full cubic, lmax=3 paths in the CPU vs CUDA comparison.
     "mace": dict(num_features=32, num_interactions=3, num_basis=8, lmax=3, correlation=3),
     "nequip": dict(num_features=4, num_interactions=2, num_basis=4, radial_mlp_width=8),
-    "allegro": dict(num_features=4, num_interactions=2, num_basis=4, lmax=1, feature_dim=8, radial_mlp_width=8),
+    # Exercise the derivative of a shared scalar projection through degree two.
+    "allegro": dict(num_features=4, num_interactions=3, num_basis=4, lmax=2, feature_dim=8, radial_mlp_width=8),
     "esen": dict(feature_dim=8, num_interactions=2, num_basis=4, lmax=1),
     "mtp": dict(n_max=2, max_level=8),
     "nep": dict(n_max_radial=2, n_max_angular=2, l_max=2, num_neurons=8, typewise_network=True),

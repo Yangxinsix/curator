@@ -36,6 +36,9 @@ Common fixtures stay in [test/conftest.py](../test/conftest.py). Run
 chooses integer pairs and periodic images. The model recomputes the Cartesian
 vector `positions[j] - positions[i] + shift @ cell` for each center `i` and
 neighbor `j`. Gradients flow through geometry with the topology held fixed.
+For JAX in LAMMPS, the [edge kernel](../curator/backends/jax/lammps/kernel.py)
+uses the image-corrected vectors supplied by the pair style and differentiates
+energy with respect to those vectors. LAMMPS scatters the forces and tallies the virial.
 
 | Operation | Start here | Implementation and boundary |
 |---|---|---|
@@ -47,6 +50,7 @@ neighbor `j`. Gradients flow through geometry with the topology held fixed.
 | NEP | [Torch formula](../curator/model/nep.py) → [adapter](../curator/model/nep_backend.py) → [CUDA](../curator/native/nep) | Pair-dependent radial expansions and spherical harmonic densities feed an atomic network. |
 | PaiNN message sum | [interaction](../curator/layer/interaction/painn_message.py) → [eligibility](../curator/native/painn) → [Triton](../curator/native/painn/_triton.py) | `CURATOR_PAINN_FUSED=1` opts into eager inference on eligible CUDA FP32 inputs (compute capability ≥ 8, 1–256 features). Triton handles the sum and first derivatives. Higher derivatives use a Torch pullback. Training, scripting and unsupported inputs use Torch. |
 | JAX geometry and pooling | [geometry](../curator/backends/jax/ops/geometry.py) → [reductions](../curator/backends/jax/ops/reductions.py) | `edge_vectors` uses the current cell under strain. `edge_directions` masks padding before computing norms. Models mask messages and atomic outputs before `sum_per_graph`. `energy_and_forces` differentiates summed energies with respect to positions. [Observables](../curator/backends/jax/tasks/observables.py) also differentiate strain. |
+| JAX equivariant operators | [equivariant](../curator/backends/jax/models/equivariant.py) | MACE, NequIP and Allegro use `mix_channels` to keep atoms or edges on the first axis. NequIP and Allegro also share `tensor_product`, which uses multiplication or a normalized inner product for scalar couplings and Clebsch-Gordan coefficients for other paths. |
 
 The [shared descriptor adapter](../curator/model/descriptor/backend.py) handles
 native dispatch, versioned input caches and gradient replay for ACE, CACE,

@@ -16,7 +16,8 @@ except ImportError:
     from jax.experimental import enable_x64
 
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.models.mace import MACE, _mix, _product_basis, build_mace
+from curator.backends.jax.models.equivariant import mix_channels
+from curator.backends.jax.models.mace import MACE, _product_basis, build_mace
 from curator.core.batching import Bucket
 
 
@@ -47,7 +48,7 @@ def test_scalar_residual_readout_keeps_atoms_independent():
     )
 
     def readout(x, y, shared, skip, hidden):
-        scalar = (_mix(x, shared) + _mix(y, skip))[:, :, 0]
+        scalar = (mix_channels(x, shared) + mix_channels(y, skip))[:, :, 0]
         return jax.nn.silu(scalar @ hidden)[1].sum()
 
     with jax.default_matmul_precision("highest"):
