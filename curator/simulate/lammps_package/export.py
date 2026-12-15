@@ -6,7 +6,10 @@ import json
 import math
 from pathlib import Path
 
-from .manifest import SCHEMA, VERSION, _FORMATS, _OUTPUTS, _sha256, manifest_path, read_manifest
+from .manifest import (
+    JAX_BACKENDS, JAX_PAYLOAD_SUFFIXES, SCHEMA, VERSION, _FORMATS, _OUTPUTS, _sha256, deployment_capacities,
+    manifest_path, read_manifest,
+)
 
 
 def require_conservative_forces(model):
@@ -214,10 +217,11 @@ def _save_torchscript(model, metadata, path, graph, reference):
     _check(p.virial, output[p.virial], virial)
 
 
-def _runtime(backend, metadata):
+def _runtime(backend, metadata, **capacities):
     import sys
 
     capabilities = metadata["capabilities"]
+    jax = backend in JAX_BACKENDS
     python = backend in {"mliap", "jax"}
     native = backend == "native_cuda"
     uncertainty = bool(capabilities["scalar_uncertainty"] or capabilities["per_atom_uncertainty"])
@@ -235,16 +239,18 @@ def _runtime(backend, metadata):
     runtime = dict(
         mpi=mpi_host or native, mpi_host_only=mpi_host, mpi_single_node=native,
         newton="on", kokkos_required=native,
-        ghost_semantics=("local_periodic_fold" if backend in {"torchscript", "jax"}
+        ghost_semantics=("local_periodic_fold" if jax or backend == "torchscript"
                          else "owned_energy_ghost_reverse"),
-        python_required=python, libtorch_required=backend != "jax", required_lammps_packages=packages,
+        python_required=python, libtorch_required=not jax, required_lammps_packages=packages,
         uncertainty_bridge_required=uncertainty,
         python=f"{sys.version_info.major}.{sys.version_info.minor}",
     )
-    if backend == "jax":
+    if jax:
         from importlib.metadata import version
 
         runtime.update(jax=version("jax"), jaxlib=version("jaxlib"))
+        if backend == "pjrt":
+            runtime.update(pjrt_abi=1, platform="cuda", **capacities)
     else:
         import torch
 
@@ -299,40 +305,49 @@ def _save_torch(model, directory, backend, species, head, uncertainty_spec, refe
     return metadata, payload
 
 
-def _save_jax(source, directory, species, head, uncertainty_spec):
+def _save_jax(source, directory, backend, species, head, uncertainty_spec, **capacities):
     if not isinstance(source, (str, Path)):
         raise ValueError("JAX deployment requires a single JAX run directory or .npz checkpoint.")
     if head is not None or (uncertainty_spec or {}).get("method", "none") not in (None, "none"):
         raise ValueError("JAX deployment does not support head selection or uncertainty.")
-    from curator.backends.jax.lammps.payload import export_payload
-
-    payload = directory / "model.npz"
+    payload = directory / ("model" + JAX_PAYLOAD_SUFFIXES[backend])
     try:
-        info = export_payload(source, payload, species=species)
+        if backend == "pjrt":
+            from curator.backends.jax.lammps.pjrt import export_stablehlo
+
+            info = export_stablehlo(source, payload, species=species, platform="cuda", **capacities)
+        else:
+            from curator.backends.jax.lammps.payload import export_payload
+
+            info = export_payload(source, payload, species=species)
     except ModuleNotFoundError as exc:
         if exc.name not in ("jax", "jaxlib", "optax", "e3nn_jax"):
             raise
         raise ImportError("Install curator-torch[jax] to deploy a JAX model for LAMMPS.") from exc
-    return _metadata("jax", **info), payload
+    keys = ("family", "dtype", "species", "model_species", "cutoff", "cutoffs", "parameter_sha256")
+    return _metadata(backend, **{key: info[key] for key in keys}), payload
 
 
 def export_lammps_package(
     model, target: str | Path, *, species=None, backend: str = "auto",
     uncertainty_spec=None, head: int | None = None, reference_fallback: bool = True,
     total_charge: float = 0., diagnostic_only: bool = False, replace_manifest: bool = True,
+    max_atoms: int | None = None, max_edges: int | None = None,
 ) -> Path:
     """Publish a calibrated LAMMPS model, keeping the source unchanged.
 
     Auto uses ML-IAP. Native CUDA is opt-in and can include a CPU ML-IAP
     reference from the same weights. TorchScript is an explicit single-model
-    alternative for conservative, scriptable potentials. For backend="jax",
-    pass a Curator JAX run directory or NPZ checkpoint as the model.
+    alternative for conservative, scriptable potentials. For "jax" and "pjrt",
+    pass a JAX run directory or NPZ checkpoint as the model. "pjrt" also
+    needs fixed capacities for local atoms and directed edges.
     """
     from tempfile import TemporaryDirectory
 
     backend = {"auto": "mliap", "python": "mliap", "native": "native_cuda"}.get(backend, backend)
     if backend not in _FORMATS:
         raise ValueError(f"Unknown LAMMPS deployment backend: {backend!r}")
+    capacities = deployment_capacities(backend, max_atoms, max_edges)
     if total_charge or diagnostic_only:
         raise ValueError("Charged and diagnostic-only LAMMPS packages are not supported.")
     destination = manifest_path(target).absolute()
@@ -341,14 +356,14 @@ def export_lammps_package(
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".curator-export-", dir=destination.parent) as temp:
         directory = Path(temp)
-        if backend == "jax":
-            metadata, payload = _save_jax(model, directory, species, head, uncertainty_spec)
+        if backend in JAX_BACKENDS:
+            metadata, payload = _save_jax(model, directory, backend, species, head, uncertainty_spec, **capacities)
         else:
             metadata, payload = _save_torch(
                 model, directory, backend, species, head, uncertainty_spec, reference_fallback,
             )
         metadata["payload"] = _payload(payload, backend)
-        metadata["runtime"] = _runtime(backend, metadata)
+        metadata["runtime"] = _runtime(backend, metadata, **capacities)
         staged = directory / "model.json"
         staged.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         read_manifest(staged)

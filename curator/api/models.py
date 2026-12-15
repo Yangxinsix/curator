@@ -87,7 +87,7 @@ def _deployment_info(path: Path) -> dict:
             kind="lammps", format="lammps", version=package["version"], backend=package["backend"],
             path=str(path), architecture=package.get("family"), species=package["species"],
             model_species=package.get("model_species", package["species"]), cutoff=package["cutoff"],
-            dtype=package.get("dtype", "float32"), capabilities=package["capabilities"],
+            dtype=package.get("dtype", "float32"), capabilities=package["capabilities"], runtime=package["runtime"],
             parameter_sha256=package.get("parameter_sha256"), fallback=package.get("fallback", {}).get("backend"),
         )
 
@@ -135,6 +135,8 @@ def _model_info(model: str | Path) -> dict:
         raise FileNotFoundError(f"Model file not found: {path}")
     if path.suffix in {".json", ".cdesc"}:
         return _deployment_info(path)
+    if path.suffix.lower() == ".mlirbc":
+        raise ValueError("Inspect the LAMMPS model.json manifest or package directory for this StableHLO payload.")
     kind = {".pt": "compiled", ".pth": "checkpoint", ".ckpt": "checkpoint", ".npz": "jax"}.get(path.suffix)
     if kind is None:
         raise ValueError(f"Expected a .ckpt, .pth, .pt, .npz, .cdesc or LAMMPS model, got {path}.")

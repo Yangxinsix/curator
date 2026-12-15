@@ -72,6 +72,9 @@ Select a backend
 * ``--backend jax`` runs single-domain PaiNN, MACE, NequIP, MTP, NEP,
   Allegro or eSEN on one CPU process or one GPU. Use conservative
   forces without uncertainty, ensembles or multiple MPI ranks.
+* ``--backend pjrt`` runs the same seven JAX families through
+  :ref:`a standalone C++ pair style <curator-pjrt>` on one GPU.
+  Supply fixed atom and directed edge capacities.
 * ``--backend torchscript`` runs a single scriptable potential on one
   rank with LibTorch. It requires the CURATOR package and atom IDs.
 * ``--backend native_cuda`` selects the native FP32 executor for supported
@@ -124,6 +127,56 @@ For JAX 0.12 on CUDA, prefer matching packages at 0.12.1 or newer.
 With jaxlib 0.12.0 or 0.12.0.1, Curator disables GEMM Fusion V2 for the
 LAMMPS kernel to avoid an `XLA layout bug <https://github.com/openxla/xla/pull/51630>`_
 that can corrupt forces. Training and evaluation keep their own compiler settings.
+
+.. _curator-pjrt:
+
+Standalone JAX via PJRT
+-----------------------
+
+This build runs LAMMPS without Python, LibTorch, Kokkos or ML-IAP. It
+uses a host neighbor list and calls the CUDA plugin directly. From the
+Curator checkout root, set ``LAMMPS_SRC`` to a clean LAMMPS source tree
+and ``CUDA_HOME`` to the CUDA toolkit root. The build uses C++17, CMake
+3.17 or newer, OpenSSL development headers and a Python interpreter.
+
+.. code-block:: bash
+
+   python interface/install_lammps.py --pjrt-only "$LAMMPS_SRC"
+   cmake -S "$LAMMPS_SRC/cmake" -B build/lammps-pjrt \
+     -DCMAKE_BUILD_TYPE=Release -DBUILD_MPI=OFF -DPKG_CURATOR=ON \
+     -DCURATOR_PJRT_ONLY=ON -DCURATOR_PJRT_CUDA=ON -DCUDAToolkit_ROOT="$CUDA_HOME"
+   cmake --build build/lammps-pjrt --target lmp --parallel 4
+   CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu curator-deploy runs/jax-painn \
+     --target lammps --backend pjrt --max-atoms 32 --max-edges 2048 \
+     --element-types Li O P Fe --target-path runs/lammps-pjrt
+
+The example capacities are for the 28-atom tutorial structure. Include all
+directed edges strictly inside the cutoff, counting periodic images and
+both directions. Allow for the densest configuration. A capacity overflow
+stops the simulation. Export a larger package to increase the limits.
+
+Keep the StableHLO file next to its manifest. In the input above, use
+``atom_style atomic`` and replace the two pair commands with
+
+.. code-block:: text
+
+   pair_style curator/pjrt
+   pair_coeff * * runs/lammps-pjrt/model.json Li O P Fe
+
+Set ``CURATOR_PJRT_PLUGIN`` to the absolute path of a trusted CUDA PJRT
+shared library. The tested plugin comes from ``jax-cuda12-pjrt`` 0.12.1
+and uses PJRT C API 0.118. Run on one free device without Kokkos flags.
+
+.. code-block:: bash
+
+   CUDA_VISIBLE_DEVICES=0 XLA_CLIENT_MEM_FRACTION=0.10 \
+     build/lammps-pjrt/lmp -in in.pjrt
+
+The first load compiles the model. The stream build reuses device input
+buffers and transfers results back to the host on every step. To build
+without the CUDA toolkit, drop ``-DCUDAToolkit_ROOT`` and turn
+``CURATOR_PJRT_CUDA`` off. This selects the plugin's host transfer API.
+Both builds need the CUDA driver and the GPU plugin at run time.
 
 Optional native pressure
 ------------------------

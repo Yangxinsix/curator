@@ -354,11 +354,15 @@ The default remains the JAX setting of the launching environment.
 
 ## Run a JAX model in LAMMPS
 
-Use `--backend jax` for PaiNN, MACE, NequIP, MTP, NEP, Allegro or eSEN.
+Choose `--backend jax` for ML-IAP with Python on CPU or Kokkos CUDA, or
+[`--backend pjrt`](#standalone-cuda-with-pjrt) for a standalone C++ runtime
+on one CUDA device. Both support PaiNN, MACE, NequIP, MTP, NEP, Allegro and eSEN.
 Train a single domain with a full directed neighbor list
 (`data.max_neighbors=null`). The executor supports one process and
 conservative forces. It excludes QEq, direct force heads, ensembles and
 uncertainty outputs.
+
+### ML-IAP with Python
 
 First [install the current Curator patches and rebuild LAMMPS](../interface/README.md#build-lammps)
 with ML-IAP and Python support, including the Cython bindings. After the
@@ -410,6 +414,30 @@ selects the GPU pair style in the LAMMPS process. Check for both
 For standard single-domain PaiNN, omitting `--backend` or using
 `--backend auto` converts the model to Torch once on CPU and packages it
 for ML-IAP. Use `--backend torchscript` for a scripted Torch model.
+
+### Standalone CUDA with PJRT
+
+From the checkout root, export the quick-start model for the 28-atom
+example. The export can run on CPU. The pair style calls the CUDA plugin
+directly from C++.
+
+```bash
+CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu curator-deploy runs/jax-painn \
+  --target lammps --backend pjrt --element-types Li O P Fe \
+  --max-atoms 32 --max-edges 2048 --target-path runs/lammps-pjrt
+```
+
+Keep the manifest and the StableHLO payload together. Choose capacities
+for the largest number of owned atoms and directed neighbors inside the
+cutoff. Include periodic images. Exceeding either capacity stops the
+simulation. The [standalone guide](../interface/pjrt/README.md) covers
+the minimal build, `CURATOR_PJRT_PLUGIN`, a complete input file and
+a matched Kokkos benchmark. A direct input uses
+
+```lammps
+pair_style curator/pjrt
+pair_coeff * * runs/lammps-pjrt/model.json Li O P Fe
+```
 
 ## Exchange standard PaiNN weights with Torch
 

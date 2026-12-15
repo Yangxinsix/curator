@@ -14,12 +14,14 @@ from tempfile import TemporaryDirectory
 def _configure(text: str) -> str:
     if "set(CURATOR_SOURCES" in text:
         raise ValueError("Use a fresh LAMMPS tree without the legacy Curator patch.")
-    # Upstream registers all top-level .cpp and style headers in src/CURATOR.
-    # Register optional styles after Kokkos setup, before generating headers.
+    # Bypass the top-level source/style glob in PJRT-only builds, including
+    # when this tree also holds the traditional Torch-based pair styles.
     packages = "set(STANDARD_PACKAGES\n"
+    loop = "foreach(PKG ${STANDARD_PACKAGES})\n"
     styles = "GenerateStyleHeaders(${LAMMPS_STYLE_HEADERS_DIR})"
     for anchor, replacement in (
         (packages, packages + "  CURATOR\n"),
+        (loop, loop + '  if(PKG STREQUAL "CURATOR" AND CURATOR_PJRT_ONLY)\n    continue()\n  endif()\n'),
         (styles, "include(Packages/Curator)\n" + styles),
     ):
         if text.count(anchor) != 1:
@@ -48,7 +50,11 @@ def _prepare_patch(patch: Path, target: Path) -> tuple[list[str], list[str]]:
     return paths, []
 
 
-def install(root: Path, target: Path, symlink: bool = False, *, kokkos_lightweight: bool = False) -> list[str]:
+def install(
+    root: Path, target: Path, symlink: bool = False, *, kokkos_lightweight: bool = False, pjrt_only: bool = False,
+) -> list[str]:
+    if pjrt_only and kokkos_lightweight:
+        raise ValueError("PJRT-only installations cannot apply Kokkos launch hints.")
     root, target = root.resolve(), target.resolve()
     cmake = target / "cmake/CMakeLists.txt"
     if not cmake.is_file() or not (target / "src/pair.h").is_file():
@@ -62,7 +68,9 @@ def install(root: Path, target: Path, symlink: bool = False, *, kokkos_lightweig
 
     manifest = json.loads((root / "interface/sources.json").read_text())
     files = manifest["files"]
-    patches = list(manifest["patches"])
+    if pjrt_only:
+        files = [entry for entry in files if entry["module"] in {"build", "manifest", "pjrt"}]
+    patches = [] if pjrt_only else list(manifest["patches"])
     if kokkos_lightweight:
         patches.append(manifest["optional_patches"]["kokkos_lightweight"])
     sources = [entry["source"] for entry in files] + patches
@@ -121,7 +129,13 @@ if __name__ == "__main__":
     parser.add_argument("lammps_source", type=Path)
     parser.add_argument("--curator-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("-e", "--symlink", action="store_true", help="Link Curator sources instead of copying them")
-    parser.add_argument("--kokkos-lightweight", action="store_true", help="Opt in to Kokkos NPT launch hints")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--kokkos-lightweight", action="store_true", help="Opt in to Kokkos NPT launch hints")
+    mode.add_argument("--pjrt-only", action="store_true", help="Install curator/pjrt without ML-IAP or Kokkos patches")
     args = parser.parse_args()
-    installed = install(args.curator_root, args.lammps_source, args.symlink, kokkos_lightweight=args.kokkos_lightweight)
-    print(f"Installed {len(installed)} source and build files. Configure with -D PKG_CURATOR=on.")
+    installed = install(
+        args.curator_root, args.lammps_source, args.symlink,
+        kokkos_lightweight=args.kokkos_lightweight, pjrt_only=args.pjrt_only,
+    )
+    flags = "-DPKG_CURATOR=ON" + (" -DCURATOR_PJRT_ONLY=ON" if args.pjrt_only else "")
+    print(f"Installed {len(installed)} source and build files. Configure with {flags}.")

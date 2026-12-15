@@ -47,7 +47,7 @@ Every stage can run independently, while [MyQueue](https://myqueue.readthedocs.i
 | **Selection** | Select structures using gradient or latent features with LCMD, DIRECT/BIRCH, MaxDist, MaxDet or CUR. [KME v2](curator/select/README.md) adds pool-calibrated Q5 maps and anchored selection. |
 | **Labeling** | VASP and GPAW adapters for DFT labeling. |
 | **Evaluation** | Built-in energy/force metrics and diagnostic plots support. |
-| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript, [JAX](docs/jax.md#run-a-jax-model-in-lammps) or native CUDA kernels for ACE, CACE, DPA4C Nano, MTP and NEP. ML-IAP supports ensembles and Mahalanobis distance. |
+| **Deployment** | Run a [LAMMPS model package](interface/README.md) with ML-IAP, TorchScript, [JAX](docs/jax.md#run-a-jax-model-in-lammps), [C++/PJRT](interface/pjrt/README.md) or native CUDA kernels for ACE, CACE, DPA4C Nano, MTP and NEP. ML-IAP supports ensembles and Mahalanobis distance. |
 
 All stages use the same YAML configuration system without requiring the full workflow to run as one monolith.
 
@@ -204,7 +204,10 @@ curator-deploy runs/train/model_path --target lammps \
 The default ML-IAP export converts standard single-domain JAX PaiNN to
 Torch. To run any of the seven short-range JAX families directly, use
 [`--backend jax`](docs/jax.md#run-a-jax-model-in-lammps) with a JAX run
-directory or NPZ checkpoint. Use `--backend native_cuda`
+directory or NPZ checkpoint. For standalone CUDA inference, use
+[`--backend pjrt`](interface/pjrt/README.md) with fixed atom and edge
+capacities. That LAMMPS build requires neither Python nor Kokkos at run
+time. Use `--backend native_cuda`
 for supported conservative FP32 ACE, CACE, DPA4C Nano, MTP and NEP models.
 [DPA4C Small](docs/dpa4c.md) can use TorchScript or ML-IAP. The [interface guide](interface/README.md)
 covers the element order, MPI and CUDA limits, virial conventions, uncertainty

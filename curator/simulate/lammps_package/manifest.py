@@ -15,7 +15,12 @@ from typing import Iterable
 
 SCHEMA = "curator.lammps.model"
 VERSION = 1
-_FORMATS = {"mliap": "python", "torchscript": "torchscript", "native_cuda": "cdesc", "jax": "npz"}
+_FORMATS = {
+    "mliap": "python", "torchscript": "torchscript", "native_cuda": "cdesc",
+    "jax": "npz", "pjrt": "stablehlo",
+}
+JAX_PAYLOAD_SUFFIXES = {"jax": ".npz", "pjrt": ".mlirbc"}
+JAX_BACKENDS = tuple(JAX_PAYLOAD_SUFFIXES)
 BACKENDS = ("auto", *_FORMATS)
 _OUTPUTS = ("energy", "atomic_energy", "forces", "virial", "atomic_virial")
 
@@ -43,6 +48,32 @@ def _validate_sha256(value) -> None:
         raise ValueError("Expected a lowercase hexadecimal SHA-256 checksum.")
 
 
+def deployment_capacities(backend: str, max_atoms: int | None, max_edges: int | None) -> dict:
+    """Check the two fixed buffer sizes shared by the PJRT exporter and runner."""
+    if backend != "pjrt":
+        if max_atoms is not None or max_edges is not None:
+            raise ValueError("--max-atoms and --max-edges require --backend pjrt.")
+        return {}
+    from curator.backends.jax.lammps.pjrt import validate_capacity
+
+    validate_capacity(max_atoms, max_edges)
+    return {"max_atoms": max_atoms, "max_edges": max_edges}
+
+
+def _check_pjrt_runtime(runtime: dict) -> None:
+    abi = runtime.get("pjrt_abi")
+    if type(abi) is not int or abi != 1 or runtime.get("platform") != "cuda":
+        raise ValueError("PJRT requires pjrt_abi=1 and platform=cuda.")
+    deployment_capacities("pjrt", runtime.get("max_atoms"), runtime.get("max_edges"))
+    for key in ("python_required", "libtorch_required", "kokkos_required"):
+        if runtime.get(key) is not False:
+            raise ValueError(f"PJRT requires {key}=false.")
+    if runtime.get("mpi_host_only") or runtime.get("mpi_requires_kokkos_halo"):
+        raise ValueError("PJRT does not support MPI communication.")
+    if runtime.get("required_lammps_packages") != ["CURATOR"]:
+        raise ValueError("PJRT requires only the CURATOR LAMMPS package.")
+
+
 def _read_entry(root: Path, entry: dict, verify: bool) -> None:
     backend = entry.get("backend") if isinstance(entry, dict) else None
     if not isinstance(backend, str) or backend not in _FORMATS:
@@ -54,10 +85,15 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
                 "mpi_single_node", "uncertainty_bridge_required"):
         if key in runtime and type(runtime[key]) is not bool:
             raise ValueError(f"LAMMPS runtime flag {key} must be boolean.")
-    if backend == "jax" and runtime["mpi"]:
-        raise ValueError("The JAX executor supports one MPI rank.")
-    if backend == "jax" and runtime.get("uncertainty_bridge_required"):
-        raise ValueError("The JAX executor does not support an uncertainty bridge.")
+    if backend in JAX_BACKENDS:
+        if runtime["mpi"]:
+            raise ValueError(f"The {backend.upper()} executor supports one MPI rank.")
+        if runtime.get("uncertainty_bridge_required"):
+            raise ValueError(f"The {backend.upper()} executor does not support an uncertainty bridge.")
+    if backend == "pjrt":
+        _check_pjrt_runtime(runtime)
+    elif {"max_atoms", "max_edges", "pjrt_abi"}.intersection(runtime):
+        raise ValueError("Only a PJRT package can declare fixed buffer sizes or a PJRT ABI.")
     if runtime.get("mpi_single_node", False) != (runtime["mpi"] and backend == "native_cuda"):
         raise ValueError("Only single-node MPI is supported for native Curator CUDA models.")
     if runtime.get("newton", "on") != "on":
@@ -73,11 +109,12 @@ def _read_entry(root: Path, entry: dict, verify: bool) -> None:
     if not filename.is_relative_to(root):
         raise ValueError("LAMMPS model payload symlinks must stay inside the package.")
     # ML-IAP chooses its loader by suffix. Check both sides of any symlink.
-    if backend == "jax":
-        if Path(name).suffix != ".npz" or filename.suffix != ".npz":
-            raise ValueError("JAX payloads require the lowercase .npz suffix.")
-    elif name.lower().endswith(".npz") or filename.name.lower().endswith(".npz"):
-        raise ValueError("An .npz payload requires the jax backend.")
+    for owner, suffix in JAX_PAYLOAD_SUFFIXES.items():
+        if backend == owner:
+            if Path(name).suffix != suffix or filename.suffix != suffix:
+                raise ValueError(f"{owner.upper()} payloads require the lowercase {suffix} suffix.")
+        elif name.lower().endswith(suffix) or filename.name.lower().endswith(suffix):
+            raise ValueError(f"The {suffix} suffix requires the {owner} backend.")
     if not filename.is_file():
         raise FileNotFoundError(filename)
     _validate_sha256(payload.get("sha256"))
@@ -129,6 +166,8 @@ def read_manifest(path: str | Path, *, verify: bool = True) -> dict:
     scaling_version = metadata.get("energy_derivative_scaling_version", 1)
     if type(scaling_version) is not int or scaling_version != 1:
         raise ValueError("LAMMPS deployment requires energy derivative scaling version 1.")
+    if metadata.get("backend") == "pjrt" and "dtype" not in metadata:
+        raise ValueError("A PJRT package must declare its dtype.")
     if metadata.get("dtype", "float32") not in ("float32", "float64"):
         raise ValueError("LAMMPS model dtype must be float32 or float64.")
     cutoff = metadata.get("cutoff")
@@ -150,7 +189,7 @@ def read_manifest(path: str | Path, *, verify: bool = True) -> dict:
         keys = capabilities.get(key, [])
         if not isinstance(keys, list) or not all(k in outputs for k in keys):
             raise ValueError(f"LAMMPS capability {key} must list declared outputs.")
-    if metadata.get("backend") == "jax":
+    if metadata.get("backend") in JAX_BACKENDS:
         size = metadata.get("ensemble_size", 1)
         if type(size) is not int or size != 1 or metadata.get("head") is not None:
             raise ValueError("JAX deployment requires a single model without a selected head.")
@@ -188,7 +227,9 @@ def validate_capabilities(
     runtime = entry["runtime"]
     if type(mpi_ranks) is not int or mpi_ranks < 1:
         raise ValueError("mpi_ranks must be a positive integer.")
-    if mpi_ranks > 1 and (entry["backend"] == "jax" or not runtime["mpi"]):
+    if kokkos and entry["backend"] == "pjrt":
+        raise ValueError("PJRT requires pair_style curator/pjrt without Kokkos.")
+    if mpi_ranks > 1 and (entry["backend"] in JAX_BACKENDS or not runtime["mpi"]):
         raise ValueError("This model executor supports one MPI rank.")
     if mpi_ranks > 1 and kokkos and runtime.get("mpi_host_only"):
         raise ValueError("Multi-rank ML-IAP is validated with the host brick communicator only.")

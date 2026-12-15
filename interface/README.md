@@ -2,7 +2,9 @@
 
 Use `curator-deploy --target lammps` to export a directory. Give LAMMPS
 `model.json` and give `curator-simulate` either that file or its directory.
-The same input works with ML-IAP, TorchScript, JAX and native CUDA.
+ML-IAP, TorchScript, JAX Unified and native CUDA share `pair_style curator`.
+The [standalone JAX path](pjrt/README.md) uses `pair_style curator/pjrt`.
+The Python launcher selects the style from the manifest.
 Keep the manifest and its payloads together.
 
 ## First run with a trained model
@@ -64,6 +66,7 @@ pair style and coefficients again. Keep the same package and element order.
 | --- | --- | --- |
 | `auto` or `mliap` | Python model, PyTorch, ML-IAP with Python and the Curator bridge | CPU or Kokkos CUDA. The default for ensembles, uncertainty and selected domain heads. |
 | [`jax`](#jax-on-cpu-or-one-gpu) | Weights-only NPZ, JAX and Curator's patched ML-IAP Python bridge | One process on CPU or one Kokkos CUDA GPU. Single-domain short-range models. |
+| [`pjrt`](pjrt/README.md) | StableHLO with frozen JAX weights and a CUDA PJRT plugin | One GPU, host neighbors and fixed graph capacities. The C++ runtime runs without Python, Torch or Kokkos. |
 | `torchscript` | Scripted potential with LibTorch | Single rank. A conservative, scriptable model with one head. Host neighbor construction. The Torch module may run on CPU or CUDA. |
 | `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Supported MTP, NEP, ACE, CACE and DPA4C Nano configurations. One GPU or experimental [single-node MPI](#native-mtp-and-nep-on-multiple-gpus). |
 
@@ -358,6 +361,10 @@ uncertainty must include both endpoints of each edge. The bridge requires
 a valid owner mapping when ghost endpoints occur.
 
 ## Build LAMMPS
+
+For a small standalone PJRT installation follow the [PJRT build instructions](pjrt/README.md#build-standalone-lammps).
+For a full installation with the extra `curator/pjrt` style, include
+`-DCURATOR_PJRT=ON` in the CMake configuration below.
 
 The [cluster build guide](../docs/lammps/hhu-build.md) provides reusable
 CPU, SM80 and SM86 CMake configurations, optional Kokkos launch hints,

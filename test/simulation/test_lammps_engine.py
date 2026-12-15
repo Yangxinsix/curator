@@ -86,12 +86,18 @@ def package(tmp_path):
     root.mkdir()
 
     def entry(backend):
-        fmt = {"mliap": "python", "native_cuda": "cdesc", "torchscript": "torchscript"}[backend]
-        payload = root / f"model.{fmt}"
+        fmt = {"mliap": "python", "native_cuda": "cdesc", "torchscript": "torchscript",
+               "pjrt": "stablehlo"}[backend]
+        payload = root / ("model.mlirbc" if backend == "pjrt" else f"model.{fmt}")
         payload.write_bytes(b"payload")
+        runtime = {"mpi": False, "newton": "on"}
+        if backend == "pjrt":
+            runtime.update(pjrt_abi=1, max_atoms=2, max_edges=8, platform="cuda",
+                           python_required=False, libtorch_required=False, kokkos_required=False,
+                           required_lammps_packages=["CURATOR"])
         return {
             "backend": backend,
-            "runtime": {"mpi": False, "newton": "on"},
+            "runtime": runtime,
             "payload": {"format": fmt, "path": payload.name, "sha256": hashlib.sha256(b"payload").hexdigest()},
         }
 
@@ -111,7 +117,7 @@ def package(tmp_path):
     return build
 
 
-@pytest.mark.parametrize("backend", ["native_cuda", "mliap", "torchscript"])
+@pytest.mark.parametrize("backend", ["native_cuda", "mliap", "torchscript", "pjrt"])
 def test_package_uses_manifest_order_for_missing_species(package, system, tmp_path, backend):
     filename = package(backend, fallback=backend == "native_cuda")
     engine = LammpsEngine(model_path=[filename.parent], outputs={"raw_dir": tmp_path / "raw dir"})
@@ -122,7 +128,8 @@ def test_package_uses_manifest_order_for_missing_species(package, system, tmp_pa
     assert engine._build_command()[:2] == ["lmp", "-in"]
     engine._materialize_input(steps=3)
     lines = engine.input_file.read_text().splitlines()
-    assert "newton on" in lines and "pair_style curator" in lines
+    style = "curator/pjrt" if backend == "pjrt" else "curator"
+    assert "newton on" in lines and f"pair_style {style}" in lines
     assert f'pair_coeff * * "{filename}" H O' in lines
     assert lines.count("fix curator_nve all nve") == 1
     data = read(engine.data_file, format="lammps-data", atom_style="atomic")
@@ -301,3 +308,52 @@ def test_legacy_wrapper_is_recognized_without_executing_it(tmp_path, monkeypatch
     assert detect_model_kind(root) == "mliap"
     assert detect_model_kind(nested) == "unknown"
     assert detect_model_kind(tmp_path) == "unknown"
+
+
+@pytest.mark.parametrize("style", ["curator/pjrt", "{pair_style}", "hybrid/overlay curator/pjrt zero 5.0"])
+def test_pjrt_custom_input_selects_a_single_program(package, system, tmp_path, style):
+    source = CUSTOM.replace("pair_style curator", f"suffix off\npair_style {style}")
+    if style.startswith("hybrid"):
+        source = source.replace("pair_coeff * *", "pair_coeff * * zero\npair_coeff * * curator/pjrt")
+    engine = LammpsEngine(model_path=package("pjrt"), input_text=source, input_variables={"setting": "on"},
+                          outputs={"raw_dir": tmp_path})
+    engine.setup(system)
+    assert "curator/pjrt" in engine.input_file.read_text()
+    assert engine._build_command()[:2] == ["lmp", "-in"]
+
+
+@pytest.mark.parametrize("backend,style,extra,match", [
+    ("pjrt", "curator", "", "curator/pjrt"),
+    ("pjrt", "curator/kk", "", "curator/pjrt"),
+    ("pjrt", "hybrid/overlay curator/pjrt curator", "", "curator/pjrt"),
+    ("mliap", "curator/pjrt", "", "pair_style curator"),
+    ("pjrt", "curator/pjrt", "atom_style charge", "atom_style atomic"),
+    ("pjrt", "curator/pjrt", "suffix kk", "Kokkos"),
+    ("pjrt", "curator/pjrt", "package kokkos", "Kokkos"),
+    ("pjrt", "curator/pjrt", "package kokkos neigh half newton on", "Kokkos"),
+])
+def test_pjrt_rejects_incompatible_scripts(package, system, tmp_path, backend, style, extra, match):
+    source = CUSTOM.replace("pair_style curator", f"{extra}\npair_style {style}")
+    engine = LammpsEngine(model_path=package(backend), input_text=source, input_variables={"setting": "on"},
+                          outputs={"raw_dir": tmp_path})
+    with pytest.raises(ValueError, match=match):
+        engine.setup(system)
+
+
+@pytest.mark.parametrize("command", [
+    "lmp -k on g 1", "lmp -sf kk", "lmp -pk kokkos neigh half newton on", "mpirun -np 2 lmp",
+    "lmp -k yes g 1", "lmp -kokkos true", "lmp -sf hybrid kk omp",
+])
+def test_pjrt_rejects_incompatible_launchers(package, system, tmp_path, command):
+    engine = LammpsEngine(model_path=package("pjrt"), command=command, outputs={"raw_dir": tmp_path})
+    with pytest.raises(ValueError, match="Kokkos|one MPI rank"):
+        engine.setup(system)
+
+
+def test_pjrt_requires_a_manifest_and_sufficient_atom_capacity(package, system, tmp_path):
+    path = package("pjrt")
+    with pytest.raises(ValueError, match="model.json"):
+        LammpsEngine(model_path=path.with_suffix(".mlirbc"), outputs={"raw_dir": tmp_path}).setup(system)
+    system.atoms += system.atoms[:1]
+    with pytest.raises(ValueError, match="max_atoms=2"):
+        LammpsEngine(model_path=path, outputs={"raw_dir": tmp_path}).setup(system)

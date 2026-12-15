@@ -25,7 +25,6 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -98,10 +97,6 @@ void PairCurator::coeff(int narg, char **arg)
   else if (executor_) failure = "Curator model coefficients may only be set once";
   else if (std::strcmp(update->unit_style, "metal"))
     failure = "Curator requires units metal";
-  else if (legacy && curator::has_npz_suffix(path))
-    failure = "Curator JAX requires a model.json package instead of a raw .npz payload";
-  else if (legacy && force->newton_pair)
-    failure = "Raw Curator TorchScript requires newton pair off and numeric atomic numbers";
   else if (!legacy && !force->newton_pair)
     failure = "Curator model packages require newton pair on";
   check_load_error(failure);
@@ -110,8 +105,9 @@ void PairCurator::coeff(int narg, char **arg)
   try {
     const std::vector<std::string> elements(arg+3, arg+narg);
     if (legacy) {
-      if (curator::has_npz_suffix(std::filesystem::weakly_canonical(path).string()))
-        throw std::runtime_error("Curator JAX requires a model.json package");
+      curator::require_raw_torchscript_path(path);
+      if (force->newton_pair)
+        throw std::runtime_error("Raw Curator TorchScript requires newton pair off and numeric atomic numbers");
       model.backend = "torchscript";
       model.payload = path;
       model.species = elements;

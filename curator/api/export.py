@@ -164,6 +164,8 @@ def deploy(
     backend: str = "auto",
     head: int | None = None,
     reference_fallback: bool = True,
+    max_atoms: int | None = None,
+    max_edges: int | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Export one model or an ensemble to a file, defaulting to TorchScript.
@@ -174,6 +176,8 @@ def deploy(
     For a complete LAMMPS package use format="lammps" with a directory or a
     manifest filename. artifacts.model points to the published manifest.
     With format="lammps", backend="jax" exports a JAX run or NPZ directly.
+    Use backend="pjrt" with max_atoms and max_edges for a fixed-capacity
+    CUDA StableHLO package for pair_style curator/pjrt.
     The default auto backend converts single-domain JAX PaiNN to Torch.
     Use format="cdesc" for the raw tensor file in model species order.
     """
@@ -181,7 +185,7 @@ def deploy(
         _check_cdesc_request, _check_jax_source, _resolve_target_path, deploy as export_model,
         resolve_uncertainty_spec,
     )
-    from ..simulate.lammps_package.manifest import BACKENDS
+    from ..simulate.lammps_package.manifest import BACKENDS, JAX_BACKENDS, deployment_capacities
 
     paths = as_list(model)
     if not paths or not all(isinstance(path, (str, Path)) and str(path).strip() for path in paths):
@@ -195,6 +199,7 @@ def deploy(
         raise ValueError("backend, head and reference_fallback require format='lammps'.")
     if backend not in BACKENDS:
         raise ValueError(f"Unknown LAMMPS backend {backend!r}.")
+    capacities = deployment_capacities(backend, max_atoms, max_edges)
     if not reference_fallback and backend != "native_cuda":
         raise ValueError("Only native_cuda supports disabling reference fallback.")
     if head is not None and (type(head) is not int or head < 0 or backend not in {"auto", "mliap"}):
@@ -215,12 +220,16 @@ def deploy(
     if not package or dry_run:
         _check_target(target, sources)
     cfg = None
+    base_spec = None
     if cfg_path is not None:
+        from omegaconf import OmegaConf
+
         from ..config_utils import read_user_config
 
         cfg = read_user_config(cfg_path, config_name="train", prune_targets=False)
+        base_spec = OmegaConf.select(cfg, "deploy.uncertainty", default=None)
     spec = resolve_uncertainty_spec(
-        base_spec=cfg.get("deploy", {}).get("uncertainty") if cfg is not None else None,
+        base_spec=base_spec,
         override_spec=None if isinstance(uncertainty, str) else uncertainty,
         method=uncertainty if isinstance(uncertainty, str) else None,
         dataset=str(dataset) if dataset is not None else None,
@@ -228,13 +237,14 @@ def deploy(
     )
     if cdesc:
         _check_cdesc_request(sources, spec, element_types)
-    if backend == "jax":
+    if backend in JAX_BACKENDS:
         _check_jax_source(sources, load_weights_only)
-    if backend in {"torchscript", "native_cuda", "jax"} and (
+    if backend not in {"auto", "mliap"} and (
         len(sources) > 1 or (spec or {}).get("method", "none") != "none"
     ):
         raise ValueError("Ensembles and uncertainty require the ML-IAP backend.")
-    package_options = dict(backend=backend, head=head, reference_fallback=reference_fallback) if package else {}
+    package_options = dict(backend=backend, head=head, reference_fallback=reference_fallback,
+                           **capacities) if package else {}
     if not dry_run:
         options = dict(
             model_path=sources, device=device, load_weights_only=load_weights_only,
@@ -248,8 +258,8 @@ def deploy(
         else:
             with _output_file(target) as staged:
                 export_model(target_path=str(staged), **options)
-    if backend == "jax":
-        # JAX packages contain only the NPZ. There is no reference executor.
+    if backend in JAX_BACKENDS:
+        # Neither JAX executor publishes a second payload.
         package_options["reference_fallback"] = False
     return to_jsonable({
         "ok": True, "status": "preview" if dry_run else "completed", "command": "deploy",

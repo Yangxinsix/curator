@@ -71,7 +71,14 @@ def test_cli_publishes_portable_jax_run(weights, tmp_path):
         read_manifest(path)
 
 
-def test_cli_npz_and_config_do_not_import_torch(weights, tmp_path):
+@pytest.mark.parametrize("backend", ["jax", "pjrt"])
+def test_cli_npz_and_config_do_not_import_torch(weights, tmp_path, backend):
+    capacities = {}
+    flags = []
+    if backend == "pjrt":
+        pytest.importorskip("jax.export")
+        capacities = {"max_atoms": 4, "max_edges": 8}
+        flags = ["--max-atoms", "4", "--max-edges", "8"]
     cfg = tmp_path / "deploy.yaml"
     cfg.write_text("deploy:\n  uncertainty:\n    method: none\n")
     out = tmp_path / "custom.json"
@@ -79,7 +86,7 @@ def test_cli_npz_and_config_do_not_import_torch(weights, tmp_path):
         sys.executable, "-c",
         "import sys\nfrom curator.commands.deploy import deploy_cli\n"
         "status = deploy_cli()\nassert 'torch' not in sys.modules\nsys.exit(status)",
-        str(weights), "--format", "lammps", "--backend", "jax", "--cfg-path", str(cfg),
+        str(weights), "--format", "lammps", "--backend", backend, *flags, "--cfg-path", str(cfg),
         "--element-types", "H", "O", "-o", str(out), "--json",
     ]
     result = subprocess.run(command, text=True, capture_output=True,
@@ -87,9 +94,10 @@ def test_cli_npz_and_config_do_not_import_torch(weights, tmp_path):
     assert result.returncode == 0, result.stderr + result.stdout
     response = json.loads(result.stdout)
     assert response["artifacts"]["model"] == str(out) and not response["reference_fallback"]
+    assert response["backend"] == backend and capacities.items() <= response.items()
     before = out.read_bytes()
     with pytest.raises(FileExistsError):
-        deploy(weights, format="lammps", backend="jax", element_types=["H", "O"], out=out)
+        deploy(weights, format="lammps", backend=backend, element_types=["H", "O"], out=out, **capacities)
     assert out.read_bytes() == before and read_manifest(out)["species"] == ["H", "O"]
 
 
@@ -114,18 +122,24 @@ def test_auto_still_converts_jax_painn_to_torch(weights, tmp_path):
     assert info["backend"] == "mliap" and info["payload"]["format"] == "python"
 
 
-def test_mcp_jax_package(weights, tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["jax", "pjrt"])
+def test_mcp_jax_package(weights, tmp_path, monkeypatch, backend):
     from curator_mcp import server
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("JAX_PLATFORMS", "cpu")
-    assert "jax" in get_args(get_type_hints(server.deploy_model)["backend"])
+    assert backend in get_args(get_type_hints(server.deploy_model)["backend"])
+    capacities = {}
+    if backend == "pjrt":
+        pytest.importorskip("jax.export")
+        capacities = {"max_atoms": 4, "max_edges": 8}
     out = tmp_path / "mcp"
-    result = server.deploy_model(str(weights), format="lammps", out=str(out), backend="jax",
-                                 element_types=["H", "O"])
+    result = server.deploy_model(str(weights), format="lammps", out=str(out), backend=backend,
+                                 element_types=["H", "O"], **capacities)
     assert result["ok"], result
     info = read_manifest(result["model_path"])
-    assert result["capabilities"]["backend"] == info["backend"] == "jax"
+    assert result["capabilities"]["backend"] == info["backend"] == backend
+    assert capacities.items() <= info["runtime"].items()
     assert result["capabilities"]["runtime"] == info["runtime"]
     assert Path(result["artifacts"]["payload"]) == out / info["payload"]["path"]
 
@@ -148,9 +162,10 @@ def test_preview_and_rejections_without_loading_checkpoint(tmp_path, capsys):
     assert not target.exists()
 
 
-def test_missing_jax_only_blocks_real_export(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend,capacities", [("jax", {}), ("pjrt", dict(max_atoms=2, max_edges=8))])
+def test_missing_jax_only_blocks_real_export(tmp_path, monkeypatch, backend, capacities):
     monkeypatch.setitem(sys.modules, "jax", None)
-    options = dict(format="lammps", backend="jax", out=tmp_path)
+    options = dict(format="lammps", backend=backend, out=tmp_path, **capacities)
     assert deploy("future.npz", dry_run=True, **options)["status"] == "preview"
     with pytest.raises(ImportError, match=r"curator-torch\[jax\]"):
         deploy("future.npz", **options)
@@ -203,3 +218,80 @@ def test_payload_symlinks_cannot_change_the_loader(tmp_path, manifest, backend, 
     (tmp_path / "model.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="npz"):
         read_manifest(tmp_path)
+
+
+def test_pjrt_run_exports_one_self_contained_program(weights, tmp_path):
+    pytest.importorskip("jax.export")
+    out = tmp_path / "package"
+    path = deploy_main([str(weights.parents[1]), "--target", "lammps", "--backend", "pjrt",
+                        "--max-atoms", "4", "--max-edges", "8", "--element-types", "O", "H",
+                        "--target-path", str(out)])
+    weights.unlink()
+    info = read_manifest(path)
+    assert info["backend"] == "pjrt" and info["species"] == ["O", "H"]
+    assert info["dtype"] == "float32" and info["family"] == "painn" and info["cutoff"] == 3.5
+    inspection = inspect_model(path)
+    assert inspection["parameter_sha256"] == info["parameter_sha256"] and inspection["runtime"] == info["runtime"]
+    payload = out / info["payload"]["path"]
+    with pytest.raises(ValueError, match="model.json"):
+        inspect_model(payload)
+    assert set(out.iterdir()) == {path, payload}
+    data = payload.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    assert b"StableHLO" in data[:32]
+    assert info["payload"] == dict(format="stablehlo", path=f"model-{digest}.mlirbc", sha256=digest)
+    runtime = info["runtime"]
+    assert runtime["pjrt_abi"] == 1 and runtime["platform"] == "cuda"
+    assert runtime["max_atoms"] == 4 and runtime["max_edges"] == 8
+    assert runtime["newton"] == "on" and runtime["required_lammps_packages"] == ["CURATOR"]
+    assert not any(runtime[key] for key in ("mpi", "kokkos_required", "python_required", "libtorch_required"))
+    validate_capabilities(info, kokkos=False, required_outputs=[
+        "energy", "forces", "atomic_energy", "virial", "atomic_virial",
+    ])
+    with pytest.raises(ValueError, match="Kokkos"):
+        validate_capabilities(info, kokkos=True)
+    with pytest.raises(ValueError, match="one MPI rank"):
+        validate_capabilities(info, mpi_ranks=2)
+
+
+@pytest.mark.parametrize("backend,flags", [
+    ("pjrt", []), ("pjrt", ["--max-atoms", "1"]), ("pjrt", ["--max-edges", "8"]),
+    ("pjrt", ["--max-atoms", "4", "--max-edges", "0"]),
+    ("pjrt", ["--max-atoms", "-1", "--max-edges", "8"]),
+    ("jax", ["--max-atoms", "1"]), ("auto", ["--max-edges", "8"]),
+])
+def test_cli_rejects_missing_or_misplaced_pjrt_capacity(tmp_path, capsys, backend, flags):
+    args = ["future.npz", "--target", "lammps", "--backend", backend, *flags,
+            "--target-path", str(tmp_path / "out"), "--json", "--dry-run"]
+    assert deploy_main(args) != 0
+    assert "--max-" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("atoms,edges", [(True, 8), (4, 1.5), ("4", 8), (2**29, 1), (1, 2**30)])
+def test_invalid_pjrt_capacity_never_stages_a_package(tmp_path, atoms, edges):
+    options = dict(backend="pjrt", max_atoms=atoms, max_edges=edges)
+    with pytest.raises(ValueError, match="positive integers|int32|NEIGHMASK"):
+        deploy("future.npz", format="lammps", dry_run=True, out=tmp_path, **options)
+    with pytest.raises(ValueError, match="positive integers|int32|NEIGHMASK"):
+        export_lammps_package("future.npz", tmp_path, **options)
+    assert not list(tmp_path.iterdir())
+
+
+def test_pjrt_preview_preserves_capacity_and_rejects_unsupported_options(tmp_path, capsys):
+    target = tmp_path / "preview"
+    options = dict(format="lammps", backend="pjrt", out=target, max_atoms=4, max_edges=8, dry_run=True)
+    assert deploy_main(["future.npz", "--target", "lammps", "--backend", "pjrt", "--max-atoms", "4",
+                        "--max-edges", "8", "--target-path", str(target), "--json", "--dry-run"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == deploy("future.npz", **options)
+    assert result["max_atoms"] == 4 and result["max_edges"] == 8
+    config = tmp_path / "empty.yaml"
+    config.write_text("deploy: null\n")
+    assert deploy("future.npz", cfg_path=config, **options)["status"] == "preview"
+    for extra in (dict(head=0), dict(uncertainty="ensemble"), dict(load_weights_only=True)):
+        with pytest.raises(ValueError):
+            deploy("future.npz", **options, **extra)
+    with pytest.raises(ValueError, match="one JAX"):
+        deploy(["a.npz", "b.npz"], **options)
+    assert not target.exists()

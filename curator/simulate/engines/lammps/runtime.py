@@ -62,13 +62,18 @@ def validate_package_input(
         raise ValueError("Curator model packages require newton on.")
 
     styles = commands.get("pair_style", [])
+    pjrt = manifest["backend"] == "pjrt"
     if len(styles) != 1 or not styles[0]:
-        raise ValueError("A model package requires exactly one pair_style curator.")
+        expected = "curator/pjrt" if pjrt else "curator"
+        raise ValueError(f"A model package requires exactly one pair_style {expected}.")
     style = styles[0]
     hybrid = style[0] in {"hybrid", "hybrid/overlay"}
     candidates = style[1:] if hybrid else style[:1]
-    selected = [name for name in candidates if name in {"curator", "curator/kk"}]
-    if len(selected) != 1:
+    selected = [name for name in candidates if name in {"curator", "curator/kk", "curator/pjrt"}]
+    if pjrt:
+        if selected != ["curator/pjrt"]:
+            raise ValueError("A PJRT model package requires pair_style curator/pjrt.")
+    elif len(selected) != 1 or selected[0] == "curator/pjrt":
         raise ValueError("Curator model packages require pair_style curator (optionally /kk).")
     coeffs = commands.get("pair_coeff", [])
     if hybrid:
@@ -91,25 +96,34 @@ def validate_package_input(
             if style == "centroid/stress/atom":
                 raise ValueError("Curator does not provide centroid/stress/atom.")
             required.add("virial" if style == "pressure" else "atomic_virial")
-    validate_capabilities(manifest, species=coeffs[0][3:], required_outputs=required)
-
     capabilities = manifest["capabilities"]
     if not capabilities.get("production_md", True):
         if steps or "minimize" in commands or any(args[:1] != ["0"] for args in commands.get("run", [])):
             raise ValueError("Diagnostic Curator models support only run 0.")
     atom_style = commands.get("atom_style", [["atomic"]])[-1]
+    if pjrt and atom_style != ["atomic"]:
+        raise ValueError("Curator PJRT requires atom_style atomic.")
     if atom_style not in (["atomic"], ["charge"], ["full"]):
         raise ValueError("Curator model packages require atom_style atomic, charge or full.")
     kokkos = selected[0] == "curator/kk"
     for args in commands.get("package", []):
         if args[:1] == ["kokkos"]:
+            if pjrt:
+                raise ValueError("Curator PJRT does not support Kokkos. Remove package kokkos.")
             if _validate_kokkos_options(args[1:]):
                 raise ValueError("An explicit package kokkos command must set neigh half newton on.")
             kokkos = True
     for args in commands.get("suffix", []):
+        if pjrt:
+            if len(args) != 1 or args[0] not in {"off", "no", "false"}:
+                raise ValueError("Curator PJRT requires suffix off and does not support Kokkos.")
+            continue
         if args != ["kk"]:
             raise ValueError("Only suffix kk is supported in a Curator model package script.")
         kokkos = True
+    # The launcher may still enable Kokkos when the script does not mention it.
+    validate_capabilities(manifest, species=coeffs[0][3:], required_outputs=required,
+                          kokkos=True if kokkos else None)
     return atom_style[0], kokkos
 
 
@@ -148,7 +162,8 @@ def package_command(command: list[str], manifest: dict, kokkos_requested: bool) 
     k_end, k_args = flags.get("kokkos", (0, []))
     _, suffix = flags.get("suffix", (0, []))
     pk_end, pk_args = flags.get("package", (0, []))
-    kokkos = kokkos_requested or k_args[:1] == ["on"] or suffix == ["kk"] or bool(pk_args)
+    enabled = bool(k_args) and k_args[0] in {"on", "yes", "true"}
+    kokkos = kokkos_requested or enabled or "kk" in suffix or bool(pk_args)
     ranks = _mpi_ranks(command)
     validate_capabilities(
         manifest, mpi_ranks=ranks, kokkos=kokkos,
@@ -156,7 +171,7 @@ def package_command(command: list[str], manifest: dict, kokkos_requested: bool) 
     )
     if not kokkos:
         return command
-    if (k_args and k_args[0] != "on") or (suffix and suffix != ["kk"]):
+    if (k_args and not enabled) or (suffix and suffix != ["kk"]):
         raise ValueError("Conflicting Kokkos options. Curator requires -k on and -sf kk.")
 
     native_mpi = manifest["backend"] == "native_cuda" and ranks > 1

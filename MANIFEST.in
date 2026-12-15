@@ -1,5 +1,6 @@
 include README.md
 include .github/scripts/check_native_wheel.py
+include benchmarks/lammps_pjrt.py
 
 recursive-include curator *.py *.cpp *.cu *.h *.yaml *.in *LICENSE.txt
 recursive-include scripts *
@@ -21,6 +22,10 @@ include interface/patches/lammps-mliap-lifetime.patch
 include interface/curator_cuda.h
 include interface/native/curator_cdesc.cpp interface/native/curator_cdesc.h
 include interface/curator_model_manifest.cpp interface/curator_model_manifest.h
+include interface/pjrt/curator_pjrt.cpp interface/pjrt/curator_pjrt.h interface/pjrt/curator_pjrt_graph.h
+include interface/pjrt/curator_pjrt_api.h interface/pjrt/curator_pjrt_cuda.h interface/pjrt/pjrt_c_api_stream_extension.h
+include interface/pjrt/pair_curator_pjrt.cpp interface/pjrt/pair_curator_pjrt.h
+include interface/pjrt/pjrt_c_api.h interface/pjrt/LICENSE.openxla interface/pjrt/README.md
 include interface/pair_curator.cpp interface/pair_curator.h interface/pair_curator_kokkos.h
 include interface/pair_curator_torch.cpp interface/pair_curator_torch.h
 include interface/native/pair_curator_desc_kokkos.cpp interface/native/pair_curator_desc_kokkos.h

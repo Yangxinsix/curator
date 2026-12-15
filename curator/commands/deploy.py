@@ -129,6 +129,7 @@ def _parse_args(argv: Optional[List[str]] = None):
             "  LAMMPS model package (Torch or single-domain JAX)\n"
             "    curator-deploy model.ckpt --target lammps --element-types Li O P Fe --target-path potential\n"
             "    curator-deploy jax-run --target lammps --backend jax --element-types H O --target-path potential\n"
+            "    curator-deploy jax-run --target lammps --backend pjrt --max-atoms 128 --max-edges 8192\n"
             "    curator-deploy best.npz --target lammps --backend torchscript --element-types Li O P Fe\n"
             "\n"
             "  standalone pair_style curator\n"
@@ -180,7 +181,9 @@ def _parse_args(argv: Optional[List[str]] = None):
     parser.add_argument("--target", choices=["lammps"], help="Create a model.json deployment package")
     parser.add_argument("--backend", choices=BACKENDS,
                         help="LAMMPS executor. auto uses ML-IAP (converting JAX PaiNN to Torch). "
-                             "Use jax to keep a JAX checkpoint in NPZ format.")
+                             "Use jax for NPZ or pjrt for CUDA StableHLO.")
+    parser.add_argument("--max-atoms", type=int, help="PJRT only. Maximum local atom count (required).")
+    parser.add_argument("--max-edges", type=int, help="PJRT only. Maximum directed edges inside cutoff (required).")
     parser.add_argument("--head", type=int, help="Domain ID for a multi-domain ML-IAP package")
     parser.add_argument("--no-reference-fallback", action="store_true",
                         help="Omit the ML-IAP reference payload for a native CUDA package")
@@ -341,6 +344,7 @@ def deploy_main(argv: Optional[List[str]] = None) -> Union[int, Path]:
             backend=args.backend or "auto",
             head=args.head,
             reference_fallback=not args.no_reference_fallback,
+            max_atoms=args.max_atoms, max_edges=args.max_edges,
             format=args.target or (formats[0] if formats else "torchscript"),
             out=args.target_path,
             device=args.device or "cpu",
@@ -407,7 +411,11 @@ def deploy(
     reference_fallback: bool = True,
     replace_manifest: bool = True,
     lammps_desc: bool = False,
+    max_atoms: Optional[int] = None,
+    max_edges: Optional[int] = None,
 ):
+    from ..simulate.lammps_package.manifest import JAX_BACKENDS, deployment_capacities
+
     ensure_resolvers()
     package = target == "lammps"
     if target is not None and not package:
@@ -416,6 +424,8 @@ def deploy(
         raise ValueError("LAMMPS package deployment returns the manifest path and requires no legacy flags.")
     if not package and (backend != "auto" or head is not None or not reference_fallback):
         raise ValueError("A deployment backend, head or reference fallback requires target='lammps'.")
+    capacities = deployment_capacities(backend, max_atoms, max_edges)
+    jax_package = backend in JAX_BACKENDS
     if not reference_fallback and backend != "native_cuda":
         raise ValueError("Only native_cuda deployments support disabling reference fallback.")
     if package and target_path == "compiled_model.pt":
@@ -433,9 +443,9 @@ def deploy(
         from ..config_utils import command_config, read_user_config
 
         if isinstance(cfg_path, DictConfig):
-            cfg = cfg_path if backend == "jax" else command_config(cfg_path, "train")
+            cfg = cfg_path if jax_package else command_config(cfg_path, "train")
         else:
-            cfg = read_user_config(cfg_path, config_name="train", prune_targets=backend != "jax")
+            cfg = read_user_config(cfg_path, config_name="train", prune_targets=not jax_package)
         cfg_uncertainty_spec = OmegaConf.select(cfg, "deploy.uncertainty", default=None)
 
     uncertainty_spec = resolve_uncertainty_spec(
@@ -449,9 +459,9 @@ def deploy(
     if lammps_desc:
         _check_cdesc_request(sources, uncertainty_spec, element_types)
     uncertainty_method = str((uncertainty_spec or {}).get("method", "none")).strip().lower()
-    if backend == "jax" or (package and any(_jax_input(source) for source in sources)):
+    if jax_package or (package and any(_jax_input(source) for source in sources)):
         _check_jax_source(sources, load_weights_only)
-        model = sources[0] if backend == "jax" else _load_jax_potential(sources[0])
+        model = sources[0] if jax_package else _load_jax_potential(sources[0])
     else:
         ensure_torch_safe_globals()
         from ..model import EnsembleModel
@@ -485,7 +495,7 @@ def deploy(
         return export_lammps_package(
             model, target_path, backend=backend, species=element_types, head=head,
             uncertainty_spec=uncertainty_spec, reference_fallback=reference_fallback,
-            replace_manifest=replace_manifest,
+            replace_manifest=replace_manifest, **capacities,
         )
 
     import torch

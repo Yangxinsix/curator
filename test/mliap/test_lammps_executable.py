@@ -218,9 +218,14 @@ def test_cpp_rejects_inconsistent_npz_dispatch(tmp_path, backend, fmt, name, tar
     _invoke(tmp_path, atoms, package="model.json", mapping="Si", newton="on", fail=error)
 
 
-def test_cpp_rejects_raw_npz_before_torchscript(tmp_path):
-    (tmp_path / "model.npz").write_bytes(b"invalid payload")
+@pytest.mark.parametrize("name,error", [
+    ("model.npz", "requires a model.json package"),
+    ("model.mlirbc", "pair_style curator/pjrt"),
+    ("model.MLIRBC", "pair_style curator/pjrt"),
+])
+def test_cpp_rejects_raw_jax_payload_before_torchscript(tmp_path, name, error):
+    (tmp_path / name).write_bytes(b"invalid payload")
     atoms = Atoms("Si", positions=[[1., 1., 1.]], cell=[12] * 3, pbc=True)
-    _invoke(tmp_path, atoms, package="model.npz", fail="requires a model.json package")
-    (tmp_path / "alias.pt").symlink_to("model.npz")
-    _invoke(tmp_path, atoms, package="alias.pt", fail="requires a model.json package")
+    _invoke(tmp_path, atoms, package=name, fail=error)
+    (tmp_path / "alias.pt").symlink_to(name)
+    _invoke(tmp_path, atoms, package="alias.pt", fail=error)
