@@ -433,6 +433,17 @@ CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cpu CURATOR_TEST_LAMMPS_JAX=gpu \
   python -m pytest -q test/mliap/test_lammps_jax.py
 ```
 
+To check the CUDA buffer lifetimes independently of LAMMPS, run the
+following test separately. It alternates the default stream and two
+nonblocking streams, grows and reuses buffers, and checks the force
+arrays only after all 40 calls for each precision.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda CURATOR_TEST_CUDA=1 \
+  XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_CLIENT_MEM_FRACTION=0.3 \
+  python -m pytest -q test/mliap/test_jax_cuda_buffers.py
+```
+
 ## Legacy files
 
 Existing naked payloads use their original LAMMPS commands. Choose the
