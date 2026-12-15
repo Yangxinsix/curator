@@ -384,6 +384,25 @@ element references. Keep `model.json` and its weights-only NPZ together.
 See the [LAMMPS guide](../interface/README.md#jax-on-cpu-or-one-gpu) for
 element order, standalone input and single-GPU execution.
 
+To use the same package on one idle GPU, put the Kokkos CUDA build of
+`lmp` on `PATH` and install GPU-enabled JAX and CuPy for its interpreter.
+From `example/train`, run
+
+```bash
+(
+  cd ../simulate/lammps
+  CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda JAX_DEFAULT_MATMUL_PRECISION=highest \
+    XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_CLIENT_MEM_FRACTION=0.3 \
+    curator-simulate cfg=simulate.yaml model_path=../../../runs/lammps-jax \
+      run_path=../../../runs/lammps-jax-gpu '++simulator.engine.command="lmp -sf kk"'
+)
+grep -E 'Curator selected backend|kokkos_device' ../../runs/lammps-jax-gpu/lammps.log
+```
+
+The Python launcher can still report `Device: cpu`. The `-sf kk` suffix
+selects the GPU pair style in the LAMMPS process. Check for both
+`Curator selected backend: jax` and `kokkos_device` in that process's log.
+
 For standard single-domain PaiNN, omitting `--backend` or using
 `--backend auto` converts the model to Torch once on CPU and packages it
 for ML-IAP. Use `--backend torchscript` for a scripted Torch model.
