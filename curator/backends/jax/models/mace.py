@@ -95,8 +95,11 @@ def _radial(distance, mask, cutoff, num_basis, power):
 
 def _mix(features, weights):
     """Mix channels, sharing coefficients across all components of an irrep."""
-    equation = "nci,cq->nqi" if weights.ndim == 2 else "nci,ncq->nqi"
-    return jnp.einsum(equation, features, weights)
+    # Keep atoms outermost for both shared [c, q] and species-specific
+    # [n, c, q] projections. The shared einsum can lower to a [q, n] GEMM.
+    # When fused into the final readout, XLA GPU can then reinterpret the
+    # [n, q] residual in channel-major order, mixing data between atoms.
+    return (features.swapaxes(1, 2) @ weights).swapaxes(1, 2)
 
 
 @dataclass(frozen=True)

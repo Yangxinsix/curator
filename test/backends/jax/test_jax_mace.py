@@ -16,7 +16,7 @@ except ImportError:
     from jax.experimental import enable_x64
 
 from curator.backends.jax.data import Frame, collate
-from curator.backends.jax.models.mace import MACE, _product_basis, build_mace
+from curator.backends.jax.models.mace import MACE, _mix, _product_basis, build_mace
 from curator.core.batching import Bucket
 
 
@@ -35,6 +35,29 @@ def _batch(atoms=9, edges=48):
 def _model():
     return MACE(species=(1, 8), avg_num_neighbors=3., cutoff=3.5, num_interactions=2,
                 num_features=4, lmax=2, num_basis=6, radial_MLP=(8,))
+
+
+def test_scalar_residual_readout_keeps_atoms_independent():
+    # Exercise the fused last layer with different layouts on the shared
+    # projection and species-specific skip. Compare to separate per-atom dots.
+    rng = np.random.default_rng(31)
+    x, y, shared, skip, hidden = (
+        rng.normal(0., .2, shape).astype(np.float32)
+        for shape in ((4, 32, 1), (4, 32, 1), (32, 32), (4, 32, 32), (32, 16))
+    )
+
+    def readout(x, y, shared, skip, hidden):
+        scalar = (_mix(x, shared) + _mix(y, skip))[:, :, 0]
+        return jax.nn.silu(scalar @ hidden)[1].sum()
+
+    with jax.default_matmul_precision("highest"):
+        value, grad = jax.jit(jax.value_and_grad(readout, argnums=1))(x, y, shared, skip, hidden)
+    h = (x[1, :, 0] @ shared + y[1, :, 0] @ skip[1]) @ hidden
+    sigmoid = 1. / (1. + np.exp(-h))
+    expected = np.zeros_like(y)
+    expected[1, :, 0] = skip[1] @ hidden @ (sigmoid * (1. + h * (1. - sigmoid)))
+    np.testing.assert_allclose(value, (h * sigmoid).sum(), atol=1.e-6)
+    np.testing.assert_allclose(grad, expected, atol=1.e-6)
 
 
 def test_hydra_mace_default_shapes_and_parameter_groups():
