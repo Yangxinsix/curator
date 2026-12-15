@@ -41,6 +41,14 @@ def product_paths(inputs, lmax, parity, remaining):
 
 def tensor_product(left, right, degree, ell, out):
     """Channelwise Clebsch-Gordan coupling with component normalization."""
+    # For a scalar input the normalized coupling is the identity. For a
+    # scalar output it is a scaled inner product of equal-degree irreps.
+    # Keep these paths in edge order. Fusing the dense identity contractions
+    # on GPU can transpose the edge and component axes in the angular VJP.
+    if degree == 0 or ell == 0:
+        return left * right
+    if out == 0:
+        return jnp.sum(left * right, axis=-1, keepdims=True) / math.sqrt(2 * ell + 1)
     cg = e3nn.clebsch_gordan(degree, ell, out) * math.sqrt(2 * out + 1)
     return jnp.einsum("eci,ecj,ijk->eck", left, right, jnp.asarray(cg, left.dtype))
 
