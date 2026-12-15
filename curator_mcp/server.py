@@ -252,7 +252,7 @@ def deploy_model(
     cfg_path: Optional[str] = None,
     timeout_sec: int = 1800,
     device: str = "cpu",
-    backend: Literal["auto", "mliap", "torchscript", "native_cuda"] = "auto",
+    backend: Literal["auto", "mliap", "torchscript", "native_cuda", "jax"] = "auto",
     head: Optional[int] = None,
     reference_fallback: bool = True,
 ) -> Dict[str, Any]:
@@ -261,6 +261,7 @@ def deploy_model(
     With format="lammps", model_path in the result points to model.json.
     Keep its payloads alongside it. The default backend uses ML-IAP. Use head
     for a numeric domain ID and element_types in LAMMPS atom type order.
+    Use backend="jax" for a single JAX training directory or NPZ checkpoint.
     Only native_cuda can omit the ML-IAP reference via reference_fallback=False.
     """
     from curator_mcp.runners.deploy import deploy_model as runner

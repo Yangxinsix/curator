@@ -176,7 +176,7 @@ curator-train cfg=jax.yaml model/representation=esen run_path=../../runs/jax-ese
 | `mtp` | Linear moment tensor potential with rank up to 2 and correlation up to 3. The fitted coefficients belong to the readout. |
 | `nep` | Radial and angular descriptors, shared or typewise readout. Set `data.cutoff` to cover both `cutoff` and `angular_cutoff`. |
 | `allegro` | Native strictly local edge model. Neighbors contribute to their center's environment. |
-| `esen` | Native eSEN-style smooth edge-axis convolutions with `lmax=1` or `2`. Set a graph neighbor limit with `data.max_neighbors`. |
+| `esen` | Native eSEN-style smooth edge-axis convolutions with `lmax=1` or `2`. For LAMMPS, keep `data.max_neighbors=null`. |
 
 [Automatic graph bucketing](auto-bucketing.md) works with either engine.
 Select Torch for ACE, CACE, DPA4C, direct forces, the optional PaiNN
@@ -352,24 +352,41 @@ The default remains the JAX setting of the launching environment.
 - `checkpoints/last.npz` stores raw and EMA weights, optimizer moments, plateau and early-stop state, and partial epoch totals. Resume with the same data, split, model, optimization and batching settings. Increase the epoch or step limit. Keep `best.npz` alongside it to carry forward the previous best model. A mid-epoch step limit saves progress without advancing validation callbacks.
 - Evaluation writes `metrics.json` and `evaluation.json`. With `--save-data`, `results.npz` keeps predictions in input order. `energy_mask` indexes graphs and `forces_mask` indexes atoms. Use `forces_component_mask` when individual Cartesian labels are missing. Force norm metrics use complete vectors only. Interpret zero-filled targets only where their masks are true.
 
-## Run a JAX-trained PaiNN in LAMMPS
+## Run a JAX model in LAMMPS
 
-With both backends installed, start in `example/train` after the CPU example.
-Export the whole run directory to select the default EMA checkpoint.
+Use `--backend jax` for PaiNN, MACE, NequIP, MTP, NEP, Allegro or eSEN.
+Train a single domain with a full directed neighbor list
+(`data.max_neighbors=null`). The executor supports one process and
+conservative forces. It excludes QEq, direct force heads, ensembles and
+uncertainty outputs.
+
+First [install the current Curator patches and rebuild LAMMPS](../interface/README.md#build-lammps)
+with ML-IAP and Python support, including the Cython bindings. After the
+[CPU training example](#first-run-on-cpu), run these commands from
+`example/train` to export the model and run three NVE steps.
 
 ```bash
-curator-deploy ../../runs/jax-painn --target lammps \
-    --element-types Li O P Fe --target-path ../../runs/lammps-painn
-(cd ../simulate/lammps && curator-simulate cfg=simulate.yaml)
+export CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu
+curator-deploy ../../runs/jax-painn --target lammps --backend jax \
+  --element-types Li O P Fe --target-path ../../runs/lammps-jax
+(
+  cd ../simulate/lammps
+  curator-simulate cfg=simulate.yaml model_path=../../../runs/lammps-jax \
+    run_path=../../../runs/lammps-jax-smoke
+)
+grep -F 'Curator selected backend: jax' ../../runs/lammps-jax-smoke/lammps.log
 ```
 
-Use a [Curator-enabled LAMMPS build](../interface/README.md#build-lammps).
-The export converts standard single-domain PaiNN once on CPU, merges
-LoRA adapters and preserves the global scale, shift and element references.
-The default ML-IAP payload and optional `--backend torchscript` payload
-both use Torch at runtime. The LAMMPS package excludes other JAX model
-families, QEq and capped training graphs. The [interface guide](../interface/README.md)
-covers CUDA settings, output checks and the standalone input script.
+A run directory selects the best checkpoint by default. To choose a
+specific checkpoint, pass its `.npz` path instead. Export folds LoRA
+updates into the EMA weights and keeps the energy scale, shift and
+element references. Keep `model.json` and its weights-only NPZ together.
+See the [LAMMPS guide](../interface/README.md#jax-on-cpu-or-one-gpu) for
+element order, standalone input and single-GPU execution.
+
+For standard single-domain PaiNN, omitting `--backend` or using
+`--backend auto` converts the model to Torch once on CPU and packages it
+for ML-IAP. Use `--backend torchscript` for a scripted Torch model.
 
 ## Exchange standard PaiNN weights with Torch
 

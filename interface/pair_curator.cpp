@@ -25,6 +25,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -97,6 +98,8 @@ void PairCurator::coeff(int narg, char **arg)
   else if (executor_) failure = "Curator model coefficients may only be set once";
   else if (std::strcmp(update->unit_style, "metal"))
     failure = "Curator requires units metal";
+  else if (legacy && curator::has_npz_suffix(path))
+    failure = "Curator JAX requires a model.json package instead of a raw .npz payload";
   else if (legacy && force->newton_pair)
     failure = "Raw Curator TorchScript requires newton pair off and numeric atomic numbers";
   else if (!legacy && !force->newton_pair)
@@ -107,6 +110,8 @@ void PairCurator::coeff(int narg, char **arg)
   try {
     const std::vector<std::string> elements(arg+3, arg+narg);
     if (legacy) {
+      if (curator::has_npz_suffix(std::filesystem::weakly_canonical(path).string()))
+        throw std::runtime_error("Curator JAX requires a model.json package");
       model.backend = "torchscript";
       model.payload = path;
       model.species = elements;
@@ -197,7 +202,7 @@ std::unique_ptr<Pair> PairCurator::create_executor(const curator::Deployment &mo
     coefficients.push_back(model.payload);
     for (const auto &s : model.species)
       coefficients.push_back(legacy ? s : std::to_string(curator::atomic_number(s)));
-  } else if (model.backend == "mliap") {
+  } else if (model.backend == "mliap" || model.backend == "jax") {
 #ifdef CURATOR_HAS_MLIAP
 #ifdef CURATOR_HAS_KOKKOS
     if (use_kokkos_) executor = std::make_unique<PairMLIAPKokkos<LMPDeviceType>>(lmp);

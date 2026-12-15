@@ -16,9 +16,18 @@ Start at the root of a source checkout after training the LiFePO4 example.
    curator-deploy runs/train/model_path --target lammps \
      --element-types Li O P Fe --target-path runs/lammps-painn
 
-For standard single-domain JAX PaiNN, substitute ``runs/jax-painn`` for
-``runs/train/model_path``. Export converts the EMA parameters and physical
-calibration on CPU. Inference uses the selected Torch executor.
+Alternatively, after the :doc:`JAX training example </tutorials/jax>`,
+run this command from the checkout root to keep inference in JAX.
+Supply a run directory or a specific ``.npz`` checkpoint. The export
+merges LoRA updates into the EMA weights and preserves calibration.
+
+.. code-block:: bash
+
+   curator-deploy runs/jax-painn --target lammps --backend jax \
+     --element-types Li O P Fe --target-path runs/lammps-jax
+
+For this package, use ``runs/lammps-jax/model.json`` in ``pair_coeff``
+below or pass ``model_path=../../../runs/lammps-jax`` to ``curator-simulate``.
 
 Use a Curator-enabled LAMMPS and a data file with types Li, O, P, Fe in
 that order. Run the following input from the checkout root.
@@ -58,7 +67,11 @@ Select a backend
 ----------------
 
 * ``--backend auto`` selects :doc:`ML-IAP <lammps_mliap>`. It supports
-  Python models, selected domain heads and uncertainty.
+  Python models, selected domain heads and uncertainty. For standard
+  single-domain JAX PaiNN it converts the weights to Torch on CPU.
+* ``--backend jax`` runs single-domain PaiNN, MACE, NequIP, MTP, NEP,
+  Allegro or eSEN on one CPU process or one GPU. Use conservative
+  forces without uncertainty, ensembles or multiple MPI ranks.
 * ``--backend torchscript`` runs a single scriptable potential on one
   rank with LibTorch. It requires the CURATOR package and atom IDs.
 * ``--backend native_cuda`` selects the native FP32 executor for supported
@@ -80,6 +93,32 @@ Pressure in bar times volume in cubic angstroms divided by 1,602,176.5
 gives the corresponding pair virial in eV. Packages with
 ``atomic_virial`` support ``stress/atom NULL pair`` with equal sharing
 between edge endpoints. No backend provides centroid stress.
+
+JAX execution
+-------------
+
+Reapply the current Curator installer and rebuild LAMMPS with ML-IAP,
+Python and the updated Cython bindings. The embedded Python interpreter
+must import ``curator`` and ``jax``. JAX inference runs without importing
+Torch. The CMake build still links LibTorch.
+
+On CPU, use ``pair_style curator`` and run
+``CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu lmp -in in.lammps``.
+For a single free GPU, use GPU-enabled JAX and CuPy 13.6 or newer
+matching the CUDA version of Kokkos. The following command selects
+``pair_style curator/kk`` for the same input.
+
+.. code-block:: bash
+
+   CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda JAX_DEFAULT_MATMUL_PRECISION=highest \
+     XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_CLIENT_MEM_FRACTION=0.3 \
+     lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in in.lammps
+
+Keep additional GPU memory available for CuPy and Kokkos. Curator
+requests a full directed neighbor list. Atom and edge buffers grow
+automatically, which can trigger recompilation when a capacity is exceeded.
+CuPy assembles the graph on the device and shares arrays with JAX via
+DLPack. LAMMPS reads the global energy scalar on the host when requested.
 
 Optional native pressure
 ------------------------

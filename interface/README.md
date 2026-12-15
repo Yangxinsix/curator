@@ -2,16 +2,16 @@
 
 Use `curator-deploy --target lammps` to export a directory. Give LAMMPS
 `model.json` and give `curator-simulate` either that file or its directory.
-The same input works with ML-IAP, TorchScript and the native CUDA
-executor. Keep the manifest and its payloads together.
+The same input works with ML-IAP, TorchScript, JAX and native CUDA.
+Keep the manifest and its payloads together.
 
 ## First run with a trained model
 
 Use a [Curator-enabled build](#build-lammps) and activate the environment
 that provides Curator and the LAMMPS Python package. Start in the Curator
 checkout. The [Torch quick start](../README.md#quick-start)
-writes to `runs/train`. For the [JAX example](../docs/jax.md), replace
-`runs/train/model_path` below with `runs/jax-painn`.
+writes to `runs/train`. The [JAX quick start](../docs/jax.md#run-a-jax-model-in-lammps)
+uses the same simulation with `--backend jax`.
 
 ```bash
 curator-deploy runs/train/model_path --target lammps \
@@ -63,6 +63,7 @@ pair style and coefficients again. Keep the same package and element order.
 | `--backend` | Payload and requirements | Supported execution |
 | --- | --- | --- |
 | `auto` or `mliap` | Python model, PyTorch, ML-IAP with Python and the Curator bridge | CPU or Kokkos CUDA. The default for ensembles, uncertainty and selected domain heads. |
+| [`jax`](#jax-on-cpu-or-one-gpu) | Weights-only NPZ, JAX and Curator's patched ML-IAP Python bridge | One process on CPU or one Kokkos CUDA GPU. Single-domain short-range models. |
 | `torchscript` | Scripted potential with LibTorch | Single rank. A conservative, scriptable model with one head. Host neighbor construction. The Torch module may run on CPU or CUDA. |
 | `native_cuda` | FP32 CDESC parameters, LibTorch and Kokkos CUDA | Supported MTP, NEP, ACE, CACE and DPA4C Nano configurations. One GPU or experimental [single-node MPI](#native-mtp-and-nep-on-multiple-gpus). |
 
@@ -71,10 +72,9 @@ pair style and coefficients again. Keep the same package and element order.
   the native executor or without Kokkos uses that packaged reference if
   available. A missing library, a malformed package or a failed kernel is an
   error. Look for `(packaged reference fallback)` in the log.
-- A standard single-domain JAX PaiNN run is converted once on CPU with the
-  EMA weights, merged LoRA updates and energy calibration. The deployed
-  calculation uses the selected Torch executor. An arbitrary JAX graph
-  cannot be embedded through this route.
+- For standard single-domain JAX PaiNN, `auto` converts the calibrated
+  EMA weights to Torch on CPU and selects ML-IAP. Pass `--backend jax`
+  explicitly to use JAX for inference.
 - A Torch multi-domain model needs `--head ID` and ML-IAP. Pass all ensemble
   checkpoints explicitly. Use the original checkpoints to preserve training
   metadata. When supplying an in-memory potential, make sure it was trained
@@ -88,6 +88,65 @@ pair style and coefficients again. Keep the same package and element order.
   contract. Do not exclude neighbors, limit the neighbor group or use
   training-time `max_neighbors`. A system with explicit bonds must retain
   all neighbors via `special_bonds lj/coul 1 1 1`.
+
+### JAX on CPU or one GPU
+
+[Reinstall the Curator patches and rebuild LAMMPS](#build-lammps) with
+ML-IAP and Python enabled. The embedded interpreter in `lmp` must be able
+to import `curator` and `jax`. For CUDA it must also import `cupy`. Match
+GPU-enabled JAX and [CuPy 13.6 or newer](https://docs.cupy.dev/en/v13.6.0/reference/generated/cupy.from_dlpack.html)
+to the CUDA version used by Kokkos.
+JAX inference in Python requires no Torch import. The current CMake
+build still links LibTorch.
+
+Supply a JAX run directory or a training checkpoint ending in `.npz`.
+List every trained element once, in LAMMPS type order. For a two-element
+model with type 1 H and type 2 O, replace the input and output paths below.
+
+```bash
+curator-deploy JAX_RUN_OR_NPZ --target lammps --backend jax \
+  --element-types H O --target-path DIR
+```
+
+Use the [standalone input](#first-run-with-a-trained-model) with the
+corresponding `system.data`, unique atom IDs and the following pair lines.
+Keep `units metal` and `newton on`. Pass the package manifest to LAMMPS.
+
+```lammps
+pair_style curator
+pair_coeff * * DIR/model.json H O
+```
+
+Run one process. Multi-rank MPI is unsupported. On CPU run
+`CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu lmp -in in.lammps`.
+On a free GPU, `-sf kk` selects `pair_style curator/kk` for the same input.
+The global Kokkos settings allow Newton pair communication. Curator
+requests its own full directed neighbor list.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda JAX_DEFAULT_MATMUL_PRECISION=highest \
+  XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_CLIENT_MEM_FRACTION=0.3 \
+  lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in in.lammps
+```
+
+The example requests full FP32 matrix product precision for comparison
+with CPU predictions. Keep the precision setting consistent with training.
+Use only one XLA memory fraction setting. Older jaxlib builds use
+`XLA_PYTHON_CLIENT_MEM_FRACTION=0.3` in place of `XLA_CLIENT_MEM_FRACTION`.
+Leave space for CuPy, Kokkos and the desktop. Monitor total GPU memory
+usage during the run.
+
+Check for `Curator selected backend: jax` in the LAMMPS log. JAX compiles
+for fixed atom and edge capacities. Smaller lists reuse the same buffers
+with masked padding. Larger lists grow the buffers and can trigger a new
+compilation without dropping neighbors. On CUDA, CuPy assembles the
+graph on device and shares arrays with [JAX through DLPack](https://docs.jax.dev/en/latest/_autosummary/jax.dlpack.from_dlpack.html).
+A requested global energy still returns to the host as a scalar.
+
+See [training and checkpoint requirements](../docs/jax.md#run-a-jax-model-in-lammps)
+for the seven supported families and the LiFePO₄ walkthrough.
+
+### Native CUDA and Torch executors
 
 For native CUDA, export a trained FP32 model with one energy head and
 conservative derivatives. The exporter checks each representation before
@@ -186,19 +245,20 @@ descriptor. Curator rejects missing assignments and neighbor exclusions.
 
 ## Physical outputs and package checks
 
-The export checks a small graph against the calibrated eager model and
-records the ordered species, cutoffs, dtype, calibration version, available
-outputs, runtime requirements and payload SHA-256 values. A changed file
-or a mismatched element order fails at load time. Checksums detect an
-inconsistent package. Only load trusted manifests and models, especially
-pickled ML-IAP payloads.
+Torch exports check a small graph against the calibrated eager model.
+JAX exports verify the restored model, calibration and parameter checksum.
+Each package records ordered species, cutoffs, dtype, calibration version,
+available outputs, runtime requirements and payload SHA-256 values. A
+changed file or a mismatched element order fails at load time.
+Checksums detect an inconsistent package. Only load trusted manifests and
+models, especially pickled ML-IAP payloads.
 
 - Energies are in eV and forces in eV/Å. Curator's global virial uses
   `xx yy zz yz xz xy`. LAMMPS pressure uses `xx yy zz xy xz yz`.
   Compare the pair contribution using `compute pressure NULL pair`.
   Multiply pressure in bar by the cell volume in Å³ and divide by
   1,602,176.5 to compare with the pair virial in eV in LAMMPS order.
-- Use `compute e all pe/atom pair` for atomic energies. ML-IAP and native
+- Use `compute e all pe/atom pair` for atomic energies. ML-IAP, JAX and native
   packages declaring `atomic_virial` support `compute s all stress/atom NULL pair`.
   Each directed edge contributes half to each endpoint. Sum the six columns
   with a minus sign to compare with pressure times volume. This partition
@@ -210,7 +270,7 @@ pickled ML-IAP payloads.
 
 ### Native CUDA pressure
 
-The standard LAMMPS pressure compute works with all three executors.
+The standard LAMMPS pressure compute works with every executor.
 For a three-dimensional atomic system using only the native CUDA Curator
 pair, `curator/pressure/kk` can defer the virial transfer until the first
 pressure request. The following example uses the same temperature compute
@@ -320,9 +380,12 @@ lmp -h
 
 For TorchScript alone use `PKG_CURATOR=ON`, `Torch_DIR` and the common
 build flags. ML-IAP, Python, ML-SNAP, MPI and Kokkos may all be disabled.
-For a CUDA build use a CUDA-enabled PyTorch, matching CUDA toolkit and a
-Kokkos architecture for your GPU. The example below targets Blackwell SM120.
-Use the same Python and Torch options as above in a fresh build directory.
+For a Kokkos CUDA build select the architecture for your GPU. The example
+below targets Blackwell SM120 and enables the native descriptor executors,
+which require CUDA-enabled PyTorch and a matching CUDA toolkit. For **JAX
+on GPU** you can use CPU LibTorch and set `-D CURATOR_NATIVE_CUDA=OFF`.
+Keep Kokkos CUDA, ML-IAP, Python, GPU-enabled JAX and CuPy available.
+Use a fresh build directory.
 
 ```bash
 cmake -S "$LAMMPS_SRC/cmake" -B build/lmp-gpu \
@@ -349,6 +412,25 @@ export CURATOR_LAMMPS_EXECUTABLE="$PWD/build/lmp-cpu/lmp"
 export CURATOR_LAMMPS_PYTHONPATH="$PWD:$LAMMPS_SRC/python:$PYTHONPATH"
 export CURATOR_LAMMPS_MPIEXEC="mpirun"
 python -m pytest -q test/mliap test/simulation/test_lammps_engine.py
+```
+
+With Curator's JAX extra installed, verify a complete export and simulation
+for every supported JAX family. Use the Python path above for the embedded
+interpreter. The tests compare to an independent CPU JAX calculation.
+
+```bash
+CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu CURATOR_TEST_LAMMPS_JAX=cpu \
+  python -m pytest -q test/mliap/test_lammps_jax.py
+```
+
+For the GPU check, select one idle device and run the tests serially.
+The pytest process stays on CPU. Each LAMMPS child selects CUDA.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cpu CURATOR_TEST_LAMMPS_JAX=gpu \
+  CURATOR_LAMMPS_EXECUTABLE="$PWD/build/lmp-gpu/lmp" \
+  XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_CLIENT_MEM_FRACTION=0.3 \
+  python -m pytest -q test/mliap/test_lammps_jax.py
 ```
 
 ## Legacy files

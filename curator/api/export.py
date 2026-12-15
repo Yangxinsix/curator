@@ -173,11 +173,15 @@ def deploy(
     uncertainty specification. Mahalanobis fitting requires a reference dataset.
     For a complete LAMMPS package use format="lammps" with a directory or a
     manifest filename. artifacts.model points to the published manifest.
+    With format="lammps", backend="jax" exports a JAX run or NPZ directly.
+    The default auto backend converts single-domain JAX PaiNN to Torch.
     Use format="cdesc" for the raw tensor file in model species order.
     """
     from ..commands.deploy import (
-        _check_cdesc_request, _resolve_target_path, deploy as export_model, resolve_uncertainty_spec,
+        _check_cdesc_request, _check_jax_source, _resolve_target_path, deploy as export_model,
+        resolve_uncertainty_spec,
     )
+    from ..simulate.lammps_package.manifest import BACKENDS
 
     paths = as_list(model)
     if not paths or not all(isinstance(path, (str, Path)) and str(path).strip() for path in paths):
@@ -189,7 +193,7 @@ def deploy(
     package = format == "lammps"
     if not package and (backend != "auto" or head is not None or not reference_fallback):
         raise ValueError("backend, head and reference_fallback require format='lammps'.")
-    if backend not in {"auto", "mliap", "torchscript", "native_cuda"}:
+    if backend not in BACKENDS:
         raise ValueError(f"Unknown LAMMPS backend {backend!r}.")
     if not reference_fallback and backend != "native_cuda":
         raise ValueError("Only native_cuda supports disabling reference fallback.")
@@ -199,7 +203,7 @@ def deploy(
     mliap = format == "mliap"
     python_object = format == "python-object"
     if isinstance(element_types, str) or (mliap and not element_types):
-        raise ValueError("Supply --element-types as a list of symbols in LAMMPS type order for --mliap.")
+        raise ValueError("Supply --element-types as a list of symbols in LAMMPS type order.")
     target = Path(_resolve_target_path(
         str(out) if out is not None else "compiled_model.pt",
         lammps_mliap=mliap, python_object=python_object, lammps_desc=cdesc,
@@ -224,7 +228,9 @@ def deploy(
     )
     if cdesc:
         _check_cdesc_request(sources, spec, element_types)
-    if backend in {"torchscript", "native_cuda"} and (
+    if backend == "jax":
+        _check_jax_source(sources, load_weights_only)
+    if backend in {"torchscript", "native_cuda", "jax"} and (
         len(sources) > 1 or (spec or {}).get("method", "none") != "none"
     ):
         raise ValueError("Ensembles and uncertainty require the ML-IAP backend.")
@@ -242,6 +248,9 @@ def deploy(
         else:
             with _output_file(target) as staged:
                 export_model(target_path=str(staged), **options)
+    if backend == "jax":
+        # JAX packages contain only the NPZ. There is no reference executor.
+        package_options["reference_fallback"] = False
     return to_jsonable({
         "ok": True, "status": "preview" if dry_run else "completed", "command": "deploy",
         "format": format, "device": str(device), "sources": sources, "element_types": element_types,

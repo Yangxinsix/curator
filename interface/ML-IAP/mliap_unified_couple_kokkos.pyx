@@ -1,17 +1,13 @@
 # cython: language_level=3
 # distutils: language = c++
 
-import pickle
+import os
 import numpy as np
 import lammps.mliap
 try:
     import cupy
 except ImportError:
     cupy = None
-try:
-    import torch
-except ImportError:
-    pass
 from libc.stdint cimport uintptr_t, uint64_t
 
 cimport cython
@@ -156,6 +152,7 @@ cdef create_array(owner, void *pointer, shape, bint is_int):
         size *= n
     if size == 0:
         if owner.is_cuda and cupy is None:
+            import torch
             return torch.empty(shape, dtype=torch.int32 if is_int else torch.float64, device="cuda")
         return (cupy if owner.is_cuda else np).empty(shape, dtype=dtype)
     if pointer == NULL:
@@ -163,6 +160,7 @@ cdef create_array(owner, void *pointer, shape, bint is_int):
     if owner.is_cuda:
         address = int(<uintptr_t>pointer)
         if cupy is None:
+            import torch
             # Let Torch infer the allocation's device. An implicit transfer
             # would silently redirect writes away from the native storage.
             result = torch.as_tensor(_CudaPointerView(owner, address, shape, is_int))
@@ -220,6 +218,7 @@ cdef class MLIAPDataPy:
         if tuple(values.shape) != shape:
             raise ValueError(f"Expected ML-IAP CUDA buffer shape {shape}")
         if hasattr(values, "data_ptr"):
+            import torch
             dtype = torch.float32 if fp32 else torch.float64
             if not values.is_cuda or values.dtype != dtype or not values.is_contiguous():
                 raise ValueError(f"Expected contiguous {dtype} CUDA tensor")
@@ -343,6 +342,7 @@ cdef class MLIAPDataPy:
         # Even an empty rank must participate. Give the native callback valid
         # pointers without taking the address of a zero-length allocation.
         if hasattr(src, "data_ptr"):
+            import torch
             if src.is_cuda != self.is_cuda or src.device != dst.device:
                 raise ValueError("ML-IAP and communication tensors need the same backend")
             if src.dtype not in (torch.float32, torch.float64):
@@ -620,14 +620,21 @@ cdef public void compute_forces_python_kokkos(unified_int, MLIAPDataKokkosDevice
 cdef public object mliap_unified_connect_kokkos(char *fname, MLIAPDummyModel * model,
                                                 MLIAPDummyDescriptor * descriptor) with gil:
     str_fname = fname.decode('utf-8')
+    is_jax = str_fname.endswith(".npz")
     if str_fname == 'EXISTS':
         if LOADED_MODEL is None:
             raise ValueError("No unified model loaded")
         unified = LOADED_MODEL
+    elif str_fname.lower().endswith(".npz") or os.path.realpath(str_fname).lower().endswith(".npz"):
+        if not (is_jax and os.path.realpath(str_fname).endswith(".npz")):
+            raise ValueError("Curator JAX payloads require the lowercase .npz suffix")
+        from curator.backends.jax.lammps import load_unified
+        unified = load_unified(str_fname)
     elif str_fname.endswith(".pt") or str_fname.endswith('.pth'):
         import torch
         unified = torch.load(str_fname,weights_only=False)
     else:
+        import pickle
         with open(str_fname, 'rb') as pfile:
             unified = pickle.load(pfile)
 
@@ -635,7 +642,10 @@ cdef public object mliap_unified_connect_kokkos(char *fname, MLIAPDummyModel * m
     unified_int.model = model
     unified_int.descriptor = descriptor
 
-    unified.interface = unified_int
+    # Keep the legacy callback API. JAX has no use for a cycle that
+    # would retain parameters and outstanding device buffers until GC.
+    if not is_jax:
+        unified.interface = unified_int
 
     if unified.ndescriptors is None:
         raise ValueError("no descriptors set")

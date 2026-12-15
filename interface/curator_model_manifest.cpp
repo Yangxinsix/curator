@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,14 @@
 namespace curator {
 using LAMMPS_NS::json;
 namespace fs = std::filesystem;
+
+bool has_npz_suffix(const std::string &path)
+{
+  if (path.size() < 4) return false;
+  auto suffix = path.substr(path.size() - 4);
+  for (char &c : suffix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return suffix == ".npz";
+}
 
 int atomic_number(const std::string &symbol)
 {
@@ -86,6 +95,7 @@ Entry read_entry(const json &entry, const fs::path &root)
   const auto &format = payload.at("format");
   require((backend == "torchscript" && format == "torchscript") ||
           (backend == "mliap" && format == "python") ||
+          (backend == "jax" && format == "npz") ||
           (backend == "native_cuda" && format == "cdesc"), "Invalid Curator backend or payload format");
   require(runtime.value("newton", "on") == "on", "Curator packages require newton on");
   const auto name = payload.at("path").get<std::string>();
@@ -98,11 +108,20 @@ Entry read_entry(const json &entry, const fs::path &root)
   const auto under_root = path.lexically_relative(root);
   require(!under_root.empty() && *under_root.begin() != ".." && fs::is_regular_file(path),
           "Curator payload resolves outside the package or is not a file");
+  // Unified dispatches by filename. A symlink must not change the loader.
+  if (backend == "jax")
+    require(relative.extension() == ".npz" && path.extension() == ".npz",
+            "Curator JAX payloads require the lowercase .npz suffix");
+  else
+    require(!has_npz_suffix(name) && !has_npz_suffix(path.string()),
+            "Curator .npz payloads require the jax backend");
   const auto expected = payload.at("sha256").get<std::string>();
   validate_digest(expected);
   require(sha256(path) == expected, "Curator payload checksum mismatch: " + name);
-  (void) runtime.value("uncertainty_bridge_required", false);
+  const bool uncertainty_bridge = runtime.value("uncertainty_bridge_required", false);
+  require(backend != "jax" || !uncertainty_bridge, "Curator JAX does not support uncertainty");
   const bool mpi = runtime.at("mpi").get<bool>();
+  require(backend != "jax" || !mpi, "Curator JAX supports one MPI rank");
   const bool single_node = runtime.value("mpi_single_node", false);
   require(single_node == (mpi && backend == "native_cuda"),
           "Only single-node MPI is supported for native Curator CUDA models");
@@ -169,6 +188,17 @@ Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda)
     require(!key.empty() && key.find('\0') == std::string::npos, "Invalid Curator output name");
   model.scalar_uncertainty = caps.value("scalar_uncertainty", std::set<std::string>{});
   model.per_atom_uncertainty = caps.value("per_atom_uncertainty", std::set<std::string>{});
+  if (doc.at("backend") == "jax") {
+    const auto size = doc.value("ensemble_size", json(1));
+    require(size.is_number_integer() && size == 1 && (!doc.contains("head") || doc.at("head").is_null()),
+            "Curator JAX requires a single model without a selected head");
+    const auto uncertainty = caps.value("uncertainty", json(nullptr));
+    require((uncertainty.is_null() || uncertainty == "none") && model.scalar_uncertainty.empty() &&
+            model.per_atom_uncertainty.empty(), "Curator JAX does not support uncertainty");
+    const std::set<std::string> supported = {"energy", "atomic_energy", "forces", "virial", "atomic_virial"};
+    for (const auto &key : model.outputs)
+      require(supported.count(key), "Unsupported Curator JAX output: " + key);
+  }
   for (const auto &keys : {model.scalar_uncertainty, model.per_atom_uncertainty})
     for (const auto &key : keys)
       require(model.outputs.count(key), "Undeclared Curator uncertainty output: " + key);

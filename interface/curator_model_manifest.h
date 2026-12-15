@@ -25,6 +25,7 @@ struct Deployment {
   bool fallback = false;
 };
 
+bool has_npz_suffix(const std::string &path);
 int atomic_number(const std::string &symbol);
 Deployment read_manifest(const std::string &path, bool kokkos, bool native_cuda);
 

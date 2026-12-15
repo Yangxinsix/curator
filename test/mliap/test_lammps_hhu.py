@@ -51,7 +51,9 @@ def _run(site, script, *args, check=True):
 
 def test_container_preserves_mask_bootstrap_and_runtime_settings(site):
     site.update(CURATOR_CUDA_MEMORY_FRACTION="0.4", CURATOR_DESC_NEIGHBORS="exact", CURATOR_PAINN_FUSED="1",
-                CURATOR_PRESSURE_TIMING="1")
+                CURATOR_PRESSURE_TIMING="1", JAX_PLATFORMS="cuda", XLA_CLIENT_MEM_FRACTION="0.3",
+                XLA_PYTHON_CLIENT_PREALLOCATE="false", XLA_PYTHON_CLIENT_ALLOCATOR="bfc",
+                CUPY_GPU_MEMORY_LIMIT="512000000")
     out = _run(site, "lammps_hhu.sh", "-in", "input with spaces").stdout
     flags = [line[4:] for line in out.splitlines() if line.startswith("arg=")]
     assert "--cleanenv" in flags and "--nv" in flags
@@ -61,7 +63,9 @@ def test_container_preserves_mask_bootstrap_and_runtime_settings(site):
         "-k", "on", "g", "1", "-sf", "kk", "-pk", "kokkos", "newton", "on", "neigh", "half", "gpu/aware", "off",
     ]
     for key in ("CUDA_VISIBLE_DEVICES", "PMIX_RANK", "SLURM_CPUS_PER_TASK", "CURATOR_CUDA_MEMORY_FRACTION",
-                "CURATOR_DESC_NEIGHBORS", "CURATOR_PAINN_FUSED", "CURATOR_PRESSURE_TIMING"):
+                "CURATOR_DESC_NEIGHBORS", "CURATOR_PAINN_FUSED", "CURATOR_PRESSURE_TIMING",
+                "JAX_PLATFORMS", "XLA_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_PREALLOCATE",
+                "XLA_PYTHON_CLIENT_ALLOCATOR", "CUPY_GPU_MEMORY_LIMIT"):
         assert f"SINGULARITYENV_{key}={site[key]}\n" in out
     site.update(CAP="8.0", CURATOR_CONTAINER_RUNTIME="apptainer")
     out = _run(site, "lammps_hhu.sh", "-k", "on", "g", "2", "-sf", "kk").stdout

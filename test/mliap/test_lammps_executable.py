@@ -179,3 +179,48 @@ def test_cpp_package_contract_is_checked_before_evaluation(model, tmp_path):
         _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on", fail=error)
     manifest.write_text('{"version": 1, "version": 2}')
     _invoke(tmp_path, atoms, package=manifest, mapping="Si", newton="on", fail="Duplicate key")
+
+
+@pytest.mark.parametrize("backend,fmt,name,target,overrides,error", [
+    ("jax", "python", "model.npz", None, {}, "payload format"),
+    ("jax", "npz", "model.NPZ", None, {}, "lowercase .npz"),
+    ("jax", "npz", "model.npz", "model.pt", {}, "lowercase .npz"),
+    ("jax", "npz", "model.pt", "model.npz", {}, "lowercase .npz"),
+    ("jax", "npz", "model.npz", None, {"runtime": {"mpi": True}}, "one MPI rank"),
+    ("jax", "npz", "model.npz", None, {"head": 0}, "selected head"),
+    ("jax", "npz", "model.npz", None, {"ensemble_size": 2}, "single model"),
+    ("jax", "npz", "model.npz", None,
+     {"runtime": {"mpi": False, "uncertainty_bridge_required": True}}, "uncertainty"),
+    ("jax", "npz", "model.npz", None,
+     {"capabilities": {"outputs": ["energy", "forces", "charges"]}}, "Unsupported Curator JAX output"),
+    ("mliap", "python", "model.npz", None, {}, "jax backend"),
+    ("mliap", "python", "model.pkl", "model.npz", {}, "jax backend"),
+    ("torchscript", "torchscript", "model.npz", None, {}, "jax backend"),
+])
+def test_cpp_rejects_inconsistent_npz_dispatch(tmp_path, backend, fmt, name, target, overrides, error):
+    import hashlib
+    import json
+
+    # No JAX, Torch or pickle loader should be invoked for a malformed package.
+    data = b"invalid payload"
+    (tmp_path / (target or name)).write_bytes(data)
+    if target:
+        (tmp_path / name).symlink_to(target)
+    manifest = {
+        "schema": "curator.lammps.model", "version": 1, "backend": backend,
+        "units": "metal", "cutoff": 3., "species": ["Si"], "runtime": {"mpi": False},
+        "capabilities": {"outputs": ["energy", "forces"]},
+        "payload": {"format": fmt, "path": name, "sha256": hashlib.sha256(data).hexdigest()},
+        **overrides,
+    }
+    (tmp_path / "model.json").write_text(json.dumps(manifest))
+    atoms = Atoms("Si", positions=[[1., 1., 1.]], cell=[12] * 3, pbc=True)
+    _invoke(tmp_path, atoms, package="model.json", mapping="Si", newton="on", fail=error)
+
+
+def test_cpp_rejects_raw_npz_before_torchscript(tmp_path):
+    (tmp_path / "model.npz").write_bytes(b"invalid payload")
+    atoms = Atoms("Si", positions=[[1., 1., 1.]], cell=[12] * 3, pbc=True)
+    _invoke(tmp_path, atoms, package="model.npz", fail="requires a model.json package")
+    (tmp_path / "alias.pt").symlink_to("model.npz")
+    _invoke(tmp_path, atoms, package="alias.pt", fail="requires a model.json package")

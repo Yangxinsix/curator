@@ -117,6 +117,8 @@ def resolve_uncertainty_spec(
 
 
 def _parse_args(argv: Optional[List[str]] = None):
+    from ..simulate.lammps_package.manifest import BACKENDS
+
     parser = ArgumentParser(
         description=(
             "Export Curator checkpoints as a LAMMPS model package, "
@@ -124,8 +126,9 @@ def _parse_args(argv: Optional[List[str]] = None):
         ),
         epilog=(
             "Examples:\n"
-            "  LAMMPS model package (Torch or single-domain JAX PaiNN)\n"
+            "  LAMMPS model package (Torch or single-domain JAX)\n"
             "    curator-deploy model.ckpt --target lammps --element-types Li O P Fe --target-path potential\n"
+            "    curator-deploy jax-run --target lammps --backend jax --element-types H O --target-path potential\n"
             "    curator-deploy best.npz --target lammps --backend torchscript --element-types Li O P Fe\n"
             "\n"
             "  standalone pair_style curator\n"
@@ -175,8 +178,9 @@ def _parse_args(argv: Optional[List[str]] = None):
     parser.add_argument("--uncertainty", type=str, choices=["none", "ensemble", "mahalanobis"], default=None, help="Convenience uncertainty preset; keep detailed tuning in cfg_path")
     parser.add_argument("--dataset", type=str, default=None, help="Reference dataset for Mahalanobis fitting; not needed for ensemble")
     parser.add_argument("--target", choices=["lammps"], help="Create a model.json deployment package")
-    parser.add_argument("--backend", choices=["auto", "mliap", "torchscript", "native_cuda"],
-                        help="LAMMPS executor. The default auto uses ML-IAP")
+    parser.add_argument("--backend", choices=BACKENDS,
+                        help="LAMMPS executor. auto uses ML-IAP (converting JAX PaiNN to Torch). "
+                             "Use jax to keep a JAX checkpoint in NPZ format.")
     parser.add_argument("--head", type=int, help="Domain ID for a multi-domain ML-IAP package")
     parser.add_argument("--no-reference-fallback", action="store_true",
                         help="Omit the ML-IAP reference payload for a native CUDA package")
@@ -364,6 +368,16 @@ def _jax_input(source) -> bool:
     return path.suffix == ".npz" or (path.is_dir() and any((path / "checkpoints").glob("*.npz")))
 
 
+def _check_jax_source(sources, load_weights_only):
+    if len(sources) != 1 or load_weights_only:
+        raise ValueError("JAX deployment expects one JAX checkpoint or run, without --load_weights_only.")
+    source = sources[0]
+    if not isinstance(source, (str, Path)) or not (
+        Path(source).suffix == ".npz" or Path(source).expanduser().is_dir()
+    ):
+        raise ValueError("JAX deployment requires a JAX run directory or .npz checkpoint.")
+
+
 def _load_jax_potential(source):
     """Use the same EMA and calibration as curator-jax-convert on the CPU."""
     import jax
@@ -395,15 +409,6 @@ def deploy(
     lammps_desc: bool = False,
 ):
     ensure_resolvers()
-    ensure_torch_safe_globals()
-    import torch
-
-    from ..config_utils import command_config, read_user_config
-    from ..layer.utils import find_layer_by_name_recursive
-    from ..model import EnsembleModel
-    from ..simulate.uncertainty._deploy import prepare_deploy_uncertainty
-    from ..utils import load_models
-
     package = target == "lammps"
     if target is not None and not package:
         raise ValueError(f"Unknown deploy target {target!r}")
@@ -425,8 +430,12 @@ def deploy(
     cfg = None
     cfg_uncertainty_spec = None
     if cfg_path is not None:
-        cfg = (command_config(cfg_path, "train") if isinstance(cfg_path, DictConfig)
-               else read_user_config(cfg_path, config_name="train"))
+        from ..config_utils import command_config, read_user_config
+
+        if isinstance(cfg_path, DictConfig):
+            cfg = cfg_path if backend == "jax" else command_config(cfg_path, "train")
+        else:
+            cfg = read_user_config(cfg_path, config_name="train", prune_targets=backend != "jax")
         cfg_uncertainty_spec = OmegaConf.select(cfg, "deploy.uncertainty", default=None)
 
     uncertainty_spec = resolve_uncertainty_spec(
@@ -439,24 +448,27 @@ def deploy(
     sources = model_path if isinstance(model_path, (list, tuple)) else [model_path]
     if lammps_desc:
         _check_cdesc_request(sources, uncertainty_spec, element_types)
-    if package and any(_jax_input(source) for source in sources):
-        if len(sources) != 1 or load_weights_only:
-            raise ValueError("JAX deployment expects one JAX checkpoint or run, without --load_weights_only.")
-        models = [_load_jax_potential(sources[0])]
+    uncertainty_method = str((uncertainty_spec or {}).get("method", "none")).strip().lower()
+    if backend == "jax" or (package and any(_jax_input(source) for source in sources)):
+        _check_jax_source(sources, load_weights_only)
+        model = sources[0] if backend == "jax" else _load_jax_potential(sources[0])
     else:
+        ensure_torch_safe_globals()
+        from ..model import EnsembleModel
+        from ..utils import load_models
+
         models = load_models(
             model_path, device="cpu" if (package or lammps_desc) and device is None else device,
             load_compiled=False, load_weights_only=load_weights_only, cfg=cfg,
             require_full_neighbors=package or lammps_desc,
         )
-    uncertainty_method = str((uncertainty_spec or {}).get("method", "none")).strip().lower()
-    if len(models) > 1:
-        model = EnsembleModel(
-            models,
-            per_atom_uncertainty=bool(package or lammps_mliap or uncertainty_method == "ensemble"),
-        )
-    else:
-        model = models[0]
+        if len(models) > 1:
+            model = EnsembleModel(
+                models,
+                per_atom_uncertainty=bool(package or lammps_mliap or uncertainty_method == "ensemble"),
+            )
+        else:
+            model = models[0]
 
     if lammps_desc:
         from ..model.descriptor.cdesc import export_cdesc, read_cdesc
@@ -475,6 +487,10 @@ def deploy(
             uncertainty_spec=uncertainty_spec, reference_fallback=reference_fallback,
             replace_manifest=replace_manifest,
         )
+
+    import torch
+    from ..layer.utils import find_layer_by_name_recursive
+    from ..simulate.uncertainty._deploy import prepare_deploy_uncertainty
 
     disabled_neighborlist_modules = _disable_internal_neighborlists(model)
 
