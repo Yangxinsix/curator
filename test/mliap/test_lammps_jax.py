@@ -3,9 +3,10 @@
 Set CURATOR_LAMMPS_EXECUTABLE and CURATOR_TEST_LAMMPS_JAX=cpu or gpu.
 For GPU, expose one GPU and run serially with JAX_PLATFORMS=cpu in pytest.
 Only the LAMMPS child uses CUDA. CURATOR_LAMMPS_PYTHONPATH can supply its
-embedded Python dependencies. To replay trained H/O runs instead of the seeded
-weights, point CURATOR_TEST_LAMMPS_JAX_CHECKPOINTS at their parent directory
-containing <family>/checkpoints/best.npz, with a 5 Angstrom cutoff.
+embedded Python dependencies. To replay trained H/O runs for the FP32 cases,
+point CURATOR_TEST_LAMMPS_JAX_CHECKPOINTS at their parent directory containing
+<family>/checkpoints/best.npz, with a 5 Angstrom cutoff. All FP64 cases use
+seeded double-precision weights.
 """
 from dataclasses import asdict
 import os
@@ -188,10 +189,8 @@ def _reference(source, positions):
                 forces=result["forces"][:n].reshape(-1, 3, 3), atomic_virial=local.reshape(-1, 3, 6))
 
 
-@pytest.mark.parametrize("family,dtype", [
-    *((family, "float32") for family in OPTIONS),
-    ("painn", "float64"),
-])
+@pytest.mark.parametrize("family", OPTIONS)
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_jax_package_observables(tmp_path, monkeypatch, family, dtype):
     assert TARGET in ("cpu", "gpu"), "Set CURATOR_TEST_LAMMPS_JAX to cpu or gpu"
     env = dict(os.environ, OMP_NUM_THREADS="1", XLA_PYTHON_CLIENT_PREALLOCATE="false")
