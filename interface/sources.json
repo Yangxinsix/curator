@@ -2,7 +2,8 @@
   "version": 1,
   "patches": [
     "interface/patches/lammps-kokkos.patch",
-    "interface/patches/lammps-kokkos-edge-forces.patch"
+    "interface/patches/lammps-kokkos-edge-forces.patch",
+    "interface/patches/lammps-mliap-lifetime.patch"
   ],
   "optional_patches": {"kokkos_lightweight": "interface/patches/lammps-kokkos-lightweight.patch"},
   "files": [

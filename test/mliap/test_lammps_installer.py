@@ -43,9 +43,17 @@ def trees(tmp_path, monkeypatch):
     _write(target / name, "upstream\n")
     _write(root / MANIFEST["optional_patches"]["kokkos_lightweight"],
            f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-upstream\n+hinted\n")
-    name = "src/KOKKOS/mliap_unified_kokkos.cpp"
-    _write(target / name, "upstream\n")
-    _write(root / MANIFEST["patches"][1], f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-upstream\n+fp32\n")
+    # Lifetime and force patches touch separate hunks of the same Kokkos
+    # translation unit. Upgrade, reinstall and Spack generation must all work.
+    host = "src/ML-IAP/mliap_unified.cpp"
+    kokkos = "src/KOKKOS/mliap_unified_kokkos.cpp"
+    _write(target / host, "borrowed\n")
+    _write(target / kokkos, "borrowed\nupstream\n")
+    _write(root / MANIFEST["patches"][1],
+           f"--- a/{kokkos}\n+++ b/{kokkos}\n@@ -2 +2 @@\n-upstream\n+fp32\n")
+    _write(root / MANIFEST["patches"][2], "".join(
+        f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-borrowed\n+owned\n" for name in (host, kokkos)
+    ))
     return root, target
 
 
@@ -79,7 +87,8 @@ def test_install_is_repeatable_and_supports_symlinks(trees):
             assert dest.is_symlink() == bool(options)
             assert dest.read_bytes() == (root / item["source"]).read_bytes()
         assert (target / "src/comm_brick.cpp").read_text() == "modified\n"
-        assert (target / "src/KOKKOS/mliap_unified_kokkos.cpp").read_text() == "fp32\n"
+        assert (target / "src/ML-IAP/mliap_unified.cpp").read_text() == "owned\n"
+        assert (target / "src/KOKKOS/mliap_unified_kokkos.cpp").read_text() == "owned\nfp32\n"
         cmake = (target / "cmake/CMakeLists.txt").read_text()
         assert cmake.count("  CURATOR\n") == cmake.count("include(Packages/Curator)") == 1
         assert cmake.index("include(Packages/Curator)") < cmake.index("GenerateStyleHeaders")
@@ -103,23 +112,73 @@ def test_incremental_install_refreshes_only_changed_files(trees):
     assert installed.stat().st_mtime == 20
 
 
+def test_upgrade_refreshes_both_unified_loaders(trees):
+    root, target = trees
+    _install(root, target)
+    # CMake invokes Cython on these exact paths. A stale loader would pass a
+    # JAX archive to pickle even after the C++ manifest accepted it.
+    locations = {
+        "mliap_unified_couple.pyx": "ML-IAP",
+        "mliap_unified_couple_kokkos.pyx": "KOKKOS",
+    }
+    for name in locations:
+        shutil.copyfile(INTERFACE / "ML-IAP" / name, root / "interface/ML-IAP" / name)
+    _install(root, target)
+    for name, package in locations.items():
+        installed = target / "src" / package / name
+        assert installed.read_bytes() == (INTERFACE / "ML-IAP" / name).read_bytes()
+        assert "from curator.backends.jax.lammps import load_unified" in installed.read_text()
+
+
 def test_upgrade_installs_only_new_kokkos_bridge(trees):
     root, target = trees
     _install(root, target)
     bridge = target / "src/KOKKOS/mliap_unified_kokkos.cpp"
-    _write(bridge, "upstream\n")
+    _write(bridge, "owned\nupstream\n")
     _install(root, target)
-    assert bridge.read_text() == "fp32\n"
+    assert bridge.read_text() == "owned\nfp32\n"
 
 
-@pytest.mark.parametrize("conflict", ["partial", "version", "missing", "legacy", "bridge"])
+def test_lifetime_upgrade_preserves_existing_fp32_patch(trees):
+    root, target = trees
+    host = target / "src/ML-IAP/mliap_unified.cpp"
+    kokkos = target / "src/KOKKOS/mliap_unified_kokkos.cpp"
+    _write(kokkos, "borrowed\nfp32\n")
+    for _ in range(2):
+        _install(root, target)
+        assert host.read_text() == "owned\n"
+        assert kokkos.read_text() == "owned\nfp32\n"
+
+
+@pytest.mark.parametrize("conflict", ["removed", "moved", "already_installed"])
+def test_conflicting_hunks_do_not_modify_the_target(trees, conflict):
+    root, target = trees
+    name = "src/KOKKOS/mliap_unified_kokkos.cpp"
+    # Both dry runs pass. When the first patch moves the line (as the real
+    # FP32 patch moves update_pair_forces), even --fuzz=0 accepts an offset.
+    # Only a reverse check on the result detects damage to the first patch.
+    if conflict != "removed":
+        _write(root / MANIFEST["patches"][1],
+               f"--- a/{name}\n+++ b/{name}\n@@ -2 +2,2 @@\n-upstream\n+fp32\n+upstream\n")
+        if conflict == "already_installed":
+            _write(target / name, "borrowed\nfp32\nupstream\n")
+    _write(root / MANIFEST["patches"][2],
+           f"--- a/{name}\n+++ b/{name}\n@@ -2 +2 @@\n-upstream\n+collision\n")
+    before = {p: p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    assert _install(root, target, check=False).returncode
+    assert {p: p.read_bytes() for p in target.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("conflict", ["partial", "version", "missing", "legacy", "bridge", "lifetime"])
 def test_preflight_rejects_inconsistent_tree_before_writes(trees, conflict):
     root, target = trees
     cmake = target / "cmake/CMakeLists.txt"
     if conflict == "partial":
         _write(target / "src/comm_brick.cpp", "modified\n")
     elif conflict == "bridge":
-        _write(target / "src/KOKKOS/mliap_unified_kokkos.cpp", "incompatible\n")
+        _write(target / "src/KOKKOS/mliap_unified_kokkos.cpp", "borrowed\nincompatible\n")
+    elif conflict == "lifetime":
+        _write(target / "src/ML-IAP/mliap_unified.cpp", "owned\n")
     elif conflict == "version":
         _write(target / "src/version.h", "#define LAMMPS_VERSION 0\n")
     elif conflict == "missing":

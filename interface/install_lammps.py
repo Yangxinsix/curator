@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 
 def _configure(text: str) -> str:
@@ -33,7 +34,9 @@ def _prepare_patch(patch: Path, target: Path) -> tuple[list[str], list[str]]:
     text = patch.read_text()
     old = re.findall(r"^--- a/(src/[^\s]+)", text, re.MULTILINE)
     paths = re.findall(r"^\+\+\+ b/(src/[^\s]+)", text, re.MULTILINE)
-    if not paths or old != paths or any(not (target / p).resolve().is_relative_to(target) for p in paths):
+    if not paths or old != paths or any(
+        ".." in Path(p).parts or not (target / p).resolve().is_relative_to(target) for p in paths
+    ):
         raise ValueError(f"Invalid source paths in {patch}")
     cmd = ["patch", "-p1", "--force", "--fuzz=0", "--no-backup-if-mismatch", "-i", str(patch)]
     # Check the reverse first. An insert-only hunk can still match a second time.
@@ -72,16 +75,29 @@ def install(root: Path, target: Path, symlink: bool = False, *, kokkos_lightweig
             raise ValueError(f"Destination outside the LAMMPS tree: {dest}")
 
     installed = ["cmake/CMakeLists.txt"]
-    # Keep patches disjoint so an existing installation can pick up new
-    # bridges independently. Validate every patch before changing any file.
+    # Several independent bridges touch different parts of the same source.
+    # Apply them together in a scratch tree first so overlapping hunks or a
+    # partially patched checkout cannot leave a half-installed LAMMPS tree.
     prepared = [_prepare_patch(root / patch, target) for patch in patches]
-    for paths, _ in prepared:
-        if set(paths).intersection(installed):
-            raise ValueError("Curator patches must modify disjoint source files.")
-        installed.extend(paths)
-    for _, command in prepared:
-        if command:
-            subprocess.run(command, cwd=target, check=True)
+    paths = dict.fromkeys(name for names, _ in prepared for name in names)
+    if any(command for _, command in prepared):
+        with TemporaryDirectory(prefix="curator-patch-") as tmp:
+            staged = Path(tmp)
+            for name in paths:
+                (staged / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(target / name, staged / name)
+            for _, command in prepared:
+                if command:
+                    subprocess.run(command, cwd=staged, check=True)
+            # Even a clean forward application can invalidate an earlier
+            # hunk through patch's line-offset matching.
+            for patch in patches:
+                if _prepare_patch(root / patch, staged)[1]:
+                    raise ValueError(f"Overlapping Curator patches invalidate {patch}")
+            for name in paths:
+                if (target / name).read_bytes() != (staged / name).read_bytes():
+                    shutil.copyfile(staged / name, target / name)
+    installed.extend(paths)
     for entry in files:
         source, dest = root / entry["source"], target / entry["destination"]
         dest.parent.mkdir(parents=True, exist_ok=True)
