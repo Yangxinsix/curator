@@ -3,6 +3,8 @@
 import jax
 import jax.numpy as jnp
 
+from ..ops.reductions import segment_sum
+
 
 def node_mask(batch):
     return batch["node_mask"] & batch["graph_mask"][batch["_image_index"]]
@@ -147,7 +149,7 @@ def _calibrate(values, batch, calibration, inverse):
             ref = table[z] if table.ndim == 1 else table[batch["_domain"][image], z]
             ref = jnp.where(nodes, ref, 0)
             atomic_shift = atomic_shift + ref
-            energy_shift = energy_shift + jax.ops.segment_sum(ref, image, num_segments=len(graphs))
+            energy_shift = energy_shift + segment_sum(ref, image, num_segments=len(graphs))
     result = {}
     for key, value in values.items():
         offset = 0
