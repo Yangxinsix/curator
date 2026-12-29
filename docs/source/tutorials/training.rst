@@ -263,3 +263,14 @@ wrapper backend in your training configuration.
 
 This setting controls layer implementations independently of
 ``training_backend``.
+
+For Torch MACE on CUDA, compatible cuEq ``uniform_1d`` products gather
+node inputs and sum messages by index. Larger channelwise products can
+split the final radial projection into blocks to reduce temporary memory.
+This preserves the parameter layout, including the order of filter weights.
+The e3nn, scripted and empty-edge paths keep their usual tensor operations.
+
+With ``nvcc`` available, a single call can also reuse projections for
+bitwise-identical radial rows. Each edge keeps an independent derivative.
+If the table fills up, the layer computes every edge separately. Force
+training recomputes per-edge projections to support higher derivatives.

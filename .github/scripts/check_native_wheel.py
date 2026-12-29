@@ -17,7 +17,7 @@ from curator.native import NeighborRequest, neighbor_list, neighbor_pairs
 # discoverable without importing a training framework or plugin runtime.
 for package in (
     "curator.api", "curator.core", "curator.backends.jax", "curator.backends.jax.lammps",
-    "curator.simulate.lammps_package",
+    "curator.native.mace", "curator.simulate.lammps_package",
     "curator_mcp", "curator_mcp.direct",
 ):
     importlib.import_module(package)
@@ -29,6 +29,7 @@ for resource in (
     "native/_cuda_build.py", "native/neighbors/cpu_search.h", "native/neighbors/csr.h",
     "native/neighbors/csr_cuda.cu", "native/neighbors/neighbor_cuda.h",
     "native/neighbors/neighbors_cuda.cu", "native/neighbors/ffi.cpp",
+    "native/mace/tiles.py", "native/mace/compact.cu", "native/mace/compact.h", "native/mace/ffi.cpp",
     "native/mtp/mtp_cuda.h", "native/nep/nep_cuda.h",
     "native/dual.h", "native/mtp/mtp_math.h", "native/mtp/mtp_cuda.cu", "native/mtp/mtp.cpp",
     "native/nep/nep_math.h", "native/nep/nep_cuda.cu", "native/nep/nep.cpp",

@@ -14,7 +14,7 @@ resolved configuration before importing the numerical runtime.
 |---|---|---|
 | Commands and defaults | [commands](../curator/commands), [configs](../curator/configs) | Add a CLI option or a Hydra preset. Keep reusable numerical work out of command handlers. |
 | Shared data rules | [core](../curator/core) | Split IDs, job partitions, batch capacities, index and topology caches, statistics, artifact serialization. Keep these importable without Torch, Lightning or JAX. |
-| Native kernels | [native](../curator/native) | CPU neighbor search, CUDA kernels for local descriptors, optional PaiNN message fusion. |
+| Native kernels | [native](../curator/native) | [CPU and CUDA neighbor search](batched_neighbors.md#multiple-cutoffs-in-one-traversal), CUDA kernels for local descriptors, PaiNN messages and MACE radial projection reuse. |
 | Torch input pipeline | [data](../curator/data) | Database access, readers, graph transforms, collation, sampling, padding and data modules. |
 | Torch model layers | [layer](../curator/layer) | Geometry and readouts at package level, message passing in `interaction/`, electrostatics and repulsion in `physics/`, features in `feature/` and backend-specific layers in `wrappers/`. |
 | Distributed messages | [graph](../curator/graph) declares Torch layer inputs and scopes exchange to one evaluation. [JAX](../curator/backends/jax/distributed.py) packs and restores node feature trees. |
