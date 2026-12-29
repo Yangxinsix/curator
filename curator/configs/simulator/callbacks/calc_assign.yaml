@@ -4,3 +4,4 @@ warmup: true                                                 # run single-step w
 require_forces: false                                        # ensure forces exist if True
 apply_to_neb_images: false                                   # also attach calculator to NEB images
 device: ${device}                                            # device for calculator execution
+neighbor_backend: auto

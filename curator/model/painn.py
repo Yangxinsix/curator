@@ -1,6 +1,7 @@
 """PaiNN with shared geometry and optional scalar/vector calibration."""
 
 import copy
+import os
 from collections import OrderedDict
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
@@ -136,6 +137,27 @@ class Painn(Representation):
             in_features=self.num_features,
         )
 
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_lammps_blocks", None)
+        return state
+
+    @torch.jit.unused
+    def compile_lammps_blocks(self, backend="inductor") -> None:
+        """Compile just the tensor operations for the folded single-rank ML-IAP path."""
+        if self.training:
+            raise RuntimeError("PaiNN LAMMPS compilation requires eval mode.")
+        if not callable(getattr(torch, "compile", None)):
+            raise RuntimeError("CURATOR_PAINN_COMPILE requires torch.compile. Disable it to run eager inference.")
+        options = {}
+        if backend == "inductor":
+            options["options"] = {"compile_threads": int(os.getenv("TORCHINDUCTOR_COMPILE_THREADS", "1"))}
+        self._lammps_blocks = [
+            tuple(torch.compile(layer, backend=backend, fullgraph=True, dynamic=True, **options)
+                  for layer in pair)
+            for pair in zip(self.message_layers, self.update_layers)
+        ]
+
     def __setstate__(self, state):
         super().__setstate__(state)
         self.num_elements = state.get("num_elements", 119)
@@ -215,11 +237,18 @@ class Painn(Representation):
         node_feat = torch.cat([node_scalar, node_vector], dim=-1)
         data[properties.node_embedding] = node_scalar
 
-        for message, update, residual, layer_scale in zip(
+        for index, (message, update, residual, layer_scale) in enumerate(zip(
             self.message_layers, self.update_layers, self.message_residuals, self.layer_scales,
-        ):
+        )):
             if self._reuse_geometry and geometry is None:
                 geometry = message.geometry(data[properties.edge_dist], data[properties.edge_diff], mask)
+            resnet = message.resnet
+            if not torch.jit.is_scripting():
+                # Keep the original modules for training and halo or feature hooks.
+                blocks = None if self.training else getattr(self, "_lammps_blocks", None)
+                if (blocks is not None and not message._forward_pre_hooks and not message._forward_hooks
+                        and not update._forward_pre_hooks and not update._forward_hooks):
+                    message, update = blocks[index]
             result = message(
                 node_feat,
                 data[properties.edge_idx],
@@ -228,7 +257,7 @@ class Painn(Representation):
                 geometry=geometry,
                 edge_mask=mask,
             )
-            if not message.resnet:
+            if not resnet:
                 # The message is a delta. Only scalar residuals are scaled.
                 scalar = residual(node_feat[:, :self.num_features], result[:, :self.num_features])
                 vector = node_feat[:, self.num_features:] + result[:, self.num_features:]

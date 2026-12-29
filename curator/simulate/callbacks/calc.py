@@ -42,6 +42,7 @@ class CalculatorAssign(Callback):
         apply_to_neb_images: bool = False,
         logger: Optional[logging.Logger] = None,
         device: Optional[str] = None,
+        neighbor_backend: str = "auto",
     ):
         self._calculator = calculator
         self.warmup = warmup
@@ -49,6 +50,7 @@ class CalculatorAssign(Callback):
         self.apply_to_neb_images = apply_to_neb_images
         self.log = logger or logging.getLogger(__name__)
         self.device = device
+        self.neighbor_backend = neighbor_backend
 
     def _make_calc(self, atoms: Optional[Atoms] = None) -> Calculator:
         # Already a calculator
@@ -56,7 +58,7 @@ class CalculatorAssign(Callback):
             return self._calculator
 
         # Factory returning a calculator
-        if callable(self._calculator) and not isinstance(self._calculator, (str, bytes)):
+        if callable(self._calculator) and not isinstance(self._calculator, (str, bytes, nn.Module)):
             try:
                 return self._calculator()
             except Exception as e:
@@ -66,7 +68,7 @@ class CalculatorAssign(Callback):
         # Model-like: path(s) or module(s)
         model_like: Any = self._calculator
         model_list = load_models(model_like, device=self.device)
-        self._calculator = MLCalculator(model=model_list, device=self.device)
+        self._calculator = MLCalculator(model=model_list, device=self.device, neighbor_backend=self.neighbor_backend)
         return self._calculator
 
     def _assign_and_warmup(self, atoms) -> None:

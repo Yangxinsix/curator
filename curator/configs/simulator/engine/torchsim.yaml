@@ -8,6 +8,7 @@ model:
   compute_neighbor_list: true     # build neighbor lists inside adapter
   transforms: null                # optional preprocessing transforms
   device: ${device}               # device to place the model on
+  neighbor_backend: auto
   load_compiled: false            # treat checkpoint as training ckpt (not compiled)
   load_weights_only: false        # load only weights if True
   return_cell_displacements: false # return PBC displacements if True

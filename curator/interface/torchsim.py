@@ -7,15 +7,15 @@ import torch
 
 from curator.data import (
     AseDataReader,
-    NeighborListTransform,
-    TorchNeighborList,
-    BatchNeighborList,
     Transform,
     properties,
 )
 from curator.layer import find_layer_by_name_recursive
 from curator.model import EnsembleModel
 from curator.utils import load_models
+from curator.data.torch_neighbors import prepared_graph
+from curator.simulate._neighbors import torch_graphs, torch_inputs
+
 try:
     from torch_sim.models.interface import ModelInterface
     from torch_sim.state import SimState
@@ -40,7 +40,7 @@ class CuratorTorchSimAdapter(ModelInterface):
 
     - Accepts either an `ase.Atoms` instance or a tensor dictionary with
       keys from `curator.data.properties` (positions, atomic_numbers, cell...).
-    - Builds neighbor lists (TorchNeighborList) when requested.
+    - Builds native neighbor lists on the compute device by default.
     - Returns a plain tensor dictionary that can be consumed by torchsim nodes
       such as LambdaNode/PyTorchNode.
     """
@@ -51,6 +51,7 @@ class CuratorTorchSimAdapter(ModelInterface):
         *,
         cutoff: Optional[float] = None,
         compute_neighbor_list: bool = True,
+        neighbor_backend: str = "auto",
         transforms: Optional[Sequence[Transform]] = None,
         device: Optional[torch.device] = None,
         load_compiled: bool = True,
@@ -76,8 +77,11 @@ class CuratorTorchSimAdapter(ModelInterface):
         )
         self.model = EnsembleModel(models) if len(models) > 1 else models[0]
         self.model.eval()
-        self._device = next(self.model.parameters()).device
-        self._dtype = self._resolve_dtype(dtype) or next(self.model.parameters()).dtype or torch.get_default_dtype()
+        parameter = next(self.model.parameters(), None)
+        self._device = parameter.device if parameter is not None else resolved_device
+        model_dtype = (parameter.dtype if parameter is not None and parameter.is_floating_point()
+                       else torch.get_default_dtype())
+        self._dtype = self._resolve_dtype(dtype) or model_dtype
         if dtype is not None:
             self.model.to(dtype=self._dtype)
         self._compute_stress = outputs is None or properties.stress in (outputs or []) or properties.virial in (outputs or [])
@@ -101,24 +105,15 @@ class CuratorTorchSimAdapter(ModelInterface):
             for t in self.transforms:
                 if hasattr(t, "requires_grad") and self._compute_forces:
                     t.requires_grad = True
-            if not any(isinstance(t, (NeighborListTransform, BatchNeighborList)) for t in self.transforms):
-                # BatchNeighborList handles both single and multi-system inputs
-                self.transforms.append(
-                    BatchNeighborList(
-                        cutoff=self.cutoff,
-                        requires_grad=self._compute_forces,
-                        return_distance=False,
-                        neighbor_list=TorchNeighborList(
-                            cutoff=self.cutoff,
-                            requires_grad=self._compute_forces,
-                            return_cell_displacements=return_cell_displacements,
-                        ),
-                    )
-                )
+        self._neighbors, self._device_neighbors = torch_graphs(
+            self.model, self._device, self.cutoff, neighbor_backend,
+            compute=self.compute_neighbor_list, transforms=self.transforms,
+            return_cell_displacements=return_cell_displacements,
+        )
 
         self._ase_reader = AseDataReader(
             cutoff=self.cutoff,
-            compute_neighbor_list=False,  # self.transforms already includes the chosen neighbor list
+            compute_neighbor_list=False,  # build the shared graph after reading the frame
             transforms=list(self.transforms),
             return_cell_displacements=return_cell_displacements,
             default_dtype=self._dtype,
@@ -134,14 +129,17 @@ class CuratorTorchSimAdapter(ModelInterface):
         to_cpu: bool = False,
     ) -> Dict[str, torch.Tensor]:
         batch = self._prepare_inputs(inputs)
-        batch = self._to_device(batch, self.device)
-        try:
-            outputs = self.model(batch)
-        except RuntimeError as exc:
-            if "does not require grad" in str(exc):
-                outputs = self._forward_with_manual_forces(batch)
-            else:
-                raise
+        if self._compute_forces:
+            batch[properties.positions].requires_grad_()
+        batch = torch_inputs(batch, self.device, self._neighbors, self._device_neighbors)
+        with prepared_graph(batch if self.compute_neighbor_list else {}):
+            try:
+                outputs = self.model(batch)
+            except RuntimeError as exc:
+                if "does not require grad" in str(exc):
+                    outputs = self._forward_with_manual_forces(batch)
+                else:
+                    raise
         return self._postprocess(outputs, batch, detach=detach, to_cpu=to_cpu)
 
     def _forward_with_manual_forces(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -224,12 +222,17 @@ class CuratorTorchSimAdapter(ModelInterface):
                 data[properties.cell], dtype=self._dtype, device=pos.device
             )
 
-        if properties.n_atoms not in data:
-            data[properties.n_atoms] = torch.tensor([pos.shape[0]], dtype=torch.long, device=pos.device)
-        if properties.image_idx not in data:
-            data[properties.image_idx] = torch.zeros(
-                (data[properties.n_atoms].item(),), dtype=torch.long, device=pos.device
-            )
+        counts = torch.as_tensor(data.get(properties.n_atoms, [len(pos)]), device=pos.device).reshape(-1)
+        if counts.dtype not in (torch.int32, torch.int64):
+            raise ValueError("n_atoms must contain integers")
+        data[properties.n_atoms] = counts
+        if properties.image_idx in data:
+            data[properties.image_idx] = torch.as_tensor(data[properties.image_idx], dtype=torch.long, device=pos.device)
+        else:
+            if (counts < 0).any() or int(counts.sum()) != len(pos):
+                raise ValueError("n_atoms must partition the positions")
+            data[properties.image_idx] = torch.arange(len(counts), device=pos.device).repeat_interleave(
+                counts, output_size=len(pos))
 
         for transform in self.transforms:
             data = transform(data)
@@ -320,10 +323,6 @@ class CuratorTorchSimAdapter(ModelInterface):
             result[properties.stress] = s
 
         return result
-
-    @staticmethod
-    def _to_device(data: Dict[str, Any], device: torch.device) -> Dict[str, Any]:
-        return {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in data.items()}
 
     # --- TorchSim interface helpers ---
     @property

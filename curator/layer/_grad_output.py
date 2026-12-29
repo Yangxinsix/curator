@@ -35,6 +35,11 @@ class GradientOutput(ForceOutput):
         if self.compute_edge_forces_only and properties.forces in self.model_outputs:
             self.model_outputs.remove(properties.forces)
 
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_lammps_release_graph", None)
+        return state
+
     @property
     def produces_forces(self) -> bool:
         return properties.forces in self.model_outputs and not self.compute_edge_forces_only
@@ -90,9 +95,11 @@ class GradientOutput(ForceOutput):
             diff = data[properties.edge_diff]
             gradient = data.get("_precomputed_edge_energy_gradient")
             if gradient is None:
+                # The compiled ML-IAP force path consumes backward buffers once.
+                retain = training or not getattr(self, "_lammps_release_graph", False)
                 gradient = torch.autograd.grad(
                     [energy], [diff], grad_outputs=grad_outputs,
-                    retain_graph=True, create_graph=training, allow_unused=True,
+                    retain_graph=retain, create_graph=training, allow_unused=True,
                 )[0]
                 if gradient is None:
                     gradient = torch.zeros_like(diff)

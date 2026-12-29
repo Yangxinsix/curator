@@ -41,7 +41,7 @@ def plan(frames, batch_size, buckets, *, seed=None, epoch=0, bucket_width=None,
     return batches
 
 
-def _periodic_geometry(frame):
+def _periodic_positions(frame):
     """Choose small FP64 coordinates after neighbor selection, before the FP32 cast.
 
     Match native's completion of partial cells, including wires and slabs.
@@ -64,17 +64,22 @@ def _periodic_geometry(frame):
     if compact.any():
         origin = positions[0] if compact.all() else (scaled[0] * compact) @ frame.cell
         positions = positions - origin
-    if not offsets.any():
-        return positions, frame.shifts
     if not np.all(np.abs(offsets) < 2**53):
         raise OverflowError("Periodic translations exceed exact FP64 integer precision")
     offsets = offsets.astype(np.int64)
+    return positions - offsets @ frame.cell, offsets
+
+
+def _periodic_geometry(frame):
+    positions, offsets = _periodic_positions(frame)
+    if not offsets.any():
+        return positions, frame.shifts
     i, j = frame.edges.T
     # r_j - r_i + S C is invariant for r' = r - W C and S' = S + W_j - W_i.
     shifts = frame.shifts + offsets[j] - offsets[i]
     if np.max(np.abs(shifts), initial=0) > np.iinfo(np.int32).max:
         raise OverflowError("Wrapped JAX integer cell shifts must fit int32")
-    return positions - offsets @ frame.cell, shifts
+    return positions, shifts
 
 
 def _check_fp32_edges(frame, positions, cell, shifts):
