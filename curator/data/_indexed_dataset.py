@@ -75,7 +75,7 @@ def _edge_count(atoms, transform, writer):
 
 def _attach_edges(atoms, half, transform):
     """Rebuild geometry from the current inputs without caching Cartesian data."""
-    edges, shifts = expand_half_edges(half[:, 0], half[:, 1], half[:, 2:])
+    edges, shifts = expand_half_edges(half[:, 0], half[:, 1], half[:, 2:], atoms[p.positions])
     edges, shifts = torch.from_numpy(edges), torch.from_numpy(shifts)
     pos = atoms[p.positions]
     cell = atoms.get(p.cell)

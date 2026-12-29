@@ -1,60 +1,14 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cmath>
-#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
-#include <stdexcept>
 #include <string>
-#include <thread>
-#include <tuple>
-#include <unordered_map>
-#include <utility>
-#include <vector>
+
+#include "cpu_search.h"
 
 namespace {
-
-struct Vec3 {
-    double x;
-    double y;
-    double z;
-};
-
-struct Mat3 {
-    double m[3][3];
-};
-
-struct BinKey {
-    int x;
-    int y;
-    int z;
-
-    bool operator==(const BinKey& other) const noexcept {
-        return x == other.x && y == other.y && z == other.z;
-    }
-};
-
-struct BinKeyHash {
-    std::size_t operator()(const BinKey& key) const noexcept {
-        std::size_t h = static_cast<std::size_t>(key.x) * 73856093u;
-        h ^= static_cast<std::size_t>(key.y) * 19349663u;
-        h ^= static_cast<std::size_t>(key.z) * 83492791u;
-        return h;
-    }
-};
-
-struct PairRecord {
-    int32_t i;
-    int32_t j;
-    int64_t sx;
-    int64_t sy;
-    int64_t sz;
-    double distance;
-};
 
 class BufferView {
 public:
@@ -83,18 +37,32 @@ public:
     }
 
     void require_itemsize(Py_ssize_t itemsize, const char* dtype_name) const {
-        if (view_.itemsize != itemsize) {
+        const char* fmt = view_.format ? view_.format : "";
+        if (*fmt == '@' || *fmt == '=' || *fmt == (PY_LITTLE_ENDIAN ? '<' : '>')) ++fmt;
+        const bool valid = std::strcmp(dtype_name, "float64") == 0
+            ? *fmt == 'd' : (*fmt == 'i' || *fmt == 'l' || *fmt == 'q' || *fmt == 'n');
+        if (view_.itemsize != itemsize || !valid || fmt[1]) {
             throw std::runtime_error(std::string(name_) + " must have dtype " + dtype_name);
         }
     }
 
     template <typename T>
     const T* data() const {
+        // NumPy can expose C-contiguous data starting at any byte offset.
+        // Preserve the zero-copy path unless typed loads would be unaligned.
+        if (view_.len && reinterpret_cast<std::uintptr_t>(view_.buf) % alignof(T)) {
+            if (!aligned_) {
+                aligned_.reset(new unsigned char[view_.len]);
+                std::memcpy(aligned_.get(), view_.buf, view_.len);
+            }
+            return reinterpret_cast<const T*>(aligned_.get());
+        }
         return static_cast<const T*>(view_.buf);
     }
 
 private:
     Py_buffer view_{};
+    mutable std::unique_ptr<unsigned char[]> aligned_;
     const char* name_;
     bool active_ = false;
 };
@@ -112,177 +80,6 @@ public:
 private:
     PyThreadState* state_;
 };
-
-bool pair_record_less(const PairRecord& left, const PairRecord& right) {
-    if (left.i != right.i) {
-        return left.i < right.i;
-    }
-    if (left.j != right.j) {
-        return left.j < right.j;
-    }
-    if (left.sx != right.sx) {
-        return left.sx < right.sx;
-    }
-    if (left.sy != right.sy) {
-        return left.sy < right.sy;
-    }
-    if (left.sz != right.sz) {
-        return left.sz < right.sz;
-    }
-    return left.distance < right.distance;
-}
-
-int resolve_thread_count(int requested, std::size_t work_items, std::size_t chunk_size) {
-    if (requested < 0) {
-        throw std::runtime_error("num_threads must be non-negative");
-    }
-    if (work_items == 0) {
-        return 1;
-    }
-
-    const std::size_t chunk_count = (work_items + chunk_size - 1) / chunk_size;
-    if (requested > 0) {
-        return static_cast<int>(std::min<std::size_t>(
-            static_cast<std::size_t>(requested),
-            chunk_count
-        ));
-    }
-
-    // Spawning threads for small neighbor searches costs more than it saves.
-    // Keep auto mode conservative and bounded so that multiple data-loader
-    // workers cannot each fan out across every logical CPU.
-    constexpr std::size_t min_parallel_work_items = 20000;
-    constexpr std::size_t target_work_items_per_thread = 8192;
-    constexpr std::size_t max_auto_threads = 8;
-    if (work_items < min_parallel_work_items) {
-        return 1;
-    }
-
-    unsigned int hardware = std::thread::hardware_concurrency();
-    if (hardware == 0) {
-        hardware = 1;
-    }
-    const std::size_t useful_threads =
-        (work_items + target_work_items_per_thread - 1) / target_work_items_per_thread;
-    const std::size_t threads = std::min({
-        static_cast<std::size_t>(hardware),
-        max_auto_threads,
-        useful_threads,
-        chunk_count,
-    });
-    return static_cast<int>(std::max<std::size_t>(1, threads));
-}
-
-double dot(const Vec3& a, const Vec3& b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-Vec3 cross(const Vec3& a, const Vec3& b) {
-    return Vec3{
-        a.y * b.z - a.z * b.y,
-        a.z * b.x - a.x * b.z,
-        a.x * b.y - a.y * b.x,
-    };
-}
-
-double norm(const Vec3& a) {
-    return std::sqrt(dot(a, a));
-}
-
-Vec3 row(const Mat3& cell, int index) {
-    return Vec3{cell.m[index][0], cell.m[index][1], cell.m[index][2]};
-}
-
-Vec3 add(const Vec3& a, const Vec3& b) {
-    return Vec3{a.x + b.x, a.y + b.y, a.z + b.z};
-}
-
-Vec3 sub(const Vec3& a, const Vec3& b) {
-    return Vec3{a.x - b.x, a.y - b.y, a.z - b.z};
-}
-
-Vec3 scale(const Vec3& a, double value) {
-    return Vec3{a.x * value, a.y * value, a.z * value};
-}
-
-Vec3 matmul_row(const Vec3& v, const Mat3& matrix) {
-    return Vec3{
-        v.x * matrix.m[0][0] + v.y * matrix.m[1][0] + v.z * matrix.m[2][0],
-        v.x * matrix.m[0][1] + v.y * matrix.m[1][1] + v.z * matrix.m[2][1],
-        v.x * matrix.m[0][2] + v.y * matrix.m[1][2] + v.z * matrix.m[2][2],
-    };
-}
-
-double determinant(const Mat3& matrix) {
-    const double a = matrix.m[0][0];
-    const double b = matrix.m[0][1];
-    const double c = matrix.m[0][2];
-    const double d = matrix.m[1][0];
-    const double e = matrix.m[1][1];
-    const double f = matrix.m[1][2];
-    const double g = matrix.m[2][0];
-    const double h = matrix.m[2][1];
-    const double i = matrix.m[2][2];
-    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-}
-
-Mat3 inverse(const Mat3& matrix) {
-    const double det = determinant(matrix);
-    if (std::abs(det) <= 1.0e-14) {
-        throw std::runtime_error("cell matrix is singular");
-    }
-    Mat3 out{};
-    out.m[0][0] = (matrix.m[1][1] * matrix.m[2][2] - matrix.m[1][2] * matrix.m[2][1]) / det;
-    out.m[0][1] = (matrix.m[0][2] * matrix.m[2][1] - matrix.m[0][1] * matrix.m[2][2]) / det;
-    out.m[0][2] = (matrix.m[0][1] * matrix.m[1][2] - matrix.m[0][2] * matrix.m[1][1]) / det;
-    out.m[1][0] = (matrix.m[1][2] * matrix.m[2][0] - matrix.m[1][0] * matrix.m[2][2]) / det;
-    out.m[1][1] = (matrix.m[0][0] * matrix.m[2][2] - matrix.m[0][2] * matrix.m[2][0]) / det;
-    out.m[1][2] = (matrix.m[0][2] * matrix.m[1][0] - matrix.m[0][0] * matrix.m[1][2]) / det;
-    out.m[2][0] = (matrix.m[1][0] * matrix.m[2][1] - matrix.m[1][1] * matrix.m[2][0]) / det;
-    out.m[2][1] = (matrix.m[0][1] * matrix.m[2][0] - matrix.m[0][0] * matrix.m[2][1]) / det;
-    out.m[2][2] = (matrix.m[0][0] * matrix.m[1][1] - matrix.m[0][1] * matrix.m[1][0]) / det;
-    return out;
-}
-
-Mat3 identity_matrix() {
-    Mat3 out{};
-    out.m[0][0] = 1.0;
-    out.m[1][1] = 1.0;
-    out.m[2][2] = 1.0;
-    return out;
-}
-
-double cell_height(const Mat3& cell, int axis) {
-    const Vec3 a = row(cell, 0);
-    const Vec3 b = row(cell, 1);
-    const Vec3 c = row(cell, 2);
-    const double volume = std::abs(dot(a, cross(b, c)));
-    Vec3 face{};
-    if (axis == 0) {
-        face = cross(b, c);
-    } else if (axis == 1) {
-        face = cross(c, a);
-    } else {
-        face = cross(a, b);
-    }
-    const double area = norm(face);
-    if (area <= 1.0e-14) {
-        return 0.0;
-    }
-    return volume / area;
-}
-
-bool offset_is_zero(int sx, int sy, int sz) {
-    return sx == 0 && sy == 0 && sz == 0;
-}
-
-bool offset_is_positive(int sx, int sy, int sz) {
-    return sx > 0 || (sx == 0 && sy > 0) || (sx == 0 && sy == 0 && sz > 0);
-}
-
-int bin_coord(double value, double origin, double bin_size) {
-    return static_cast<int>(std::floor((value - origin) / bin_size));
-}
 
 void require_2d_shape(const BufferView& buffer, Py_ssize_t cols, const char* name) {
     if (buffer.ndim() != 2 || buffer.dim(1) != cols) {
@@ -303,398 +100,397 @@ bool read_bool_sequence(PyObject* obj, int index) {
     return truth != 0;
 }
 
-PyObject* make_bytearray_int32(const std::vector<PairRecord>& records, int field) {
-    PyObject* obj = PyByteArray_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(records.size() * sizeof(int32_t)));
-    if (obj == nullptr) {
-        return nullptr;
-    }
-    auto* data = reinterpret_cast<int32_t*>(PyByteArray_AS_STRING(obj));
-    for (std::size_t index = 0; index < records.size(); ++index) {
-        data[index] = field == 0 ? records[index].i : records[index].j;
-    }
-    return obj;
+struct ObjectDeleter {
+    void operator()(PyObject* obj) const { Py_XDECREF(obj); }
+};
+using Handle = std::unique_ptr<PyObject, ObjectDeleter>;
+
+Handle checked(PyObject* value) {
+    if (!value) throw std::runtime_error("could not allocate native neighbor buffers");
+    return Handle(value);
 }
 
-PyObject* make_offset_bytearray(const std::vector<PairRecord>& records, int field) {
-    PyObject* obj = PyByteArray_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(records.size() * sizeof(int64_t)));
-    if (obj == nullptr) {
+template<typename T>
+T* allocate(PyObject* tuple, Py_ssize_t index, std::size_t count, bool enabled = true) {
+    if (!enabled) {
+        Py_INCREF(Py_None);
+        PyTuple_SET_ITEM(tuple, index, Py_None);
         return nullptr;
     }
-    auto* data = reinterpret_cast<int64_t*>(PyByteArray_AS_STRING(obj));
-    for (std::size_t index = 0; index < records.size(); ++index) {
-        data[index] = field == 0 ? records[index].sx : (field == 1 ? records[index].sy : records[index].sz);
-    }
-    return obj;
+    if (count > PY_SSIZE_T_MAX / sizeof(T)) throw std::overflow_error("neighbor output too large");
+    auto data = checked(PyByteArray_FromStringAndSize(nullptr, Py_ssize_t(count * sizeof(T))));
+    auto* ptr = reinterpret_cast<T*>(PyByteArray_AS_STRING(data.get()));
+    PyTuple_SET_ITEM(tuple, index, data.release());
+    return ptr;
 }
 
-PyObject* make_bytearray_float64(const std::vector<PairRecord>& records) {
-    PyObject* obj = PyByteArray_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(records.size() * sizeof(double)));
-    if (obj == nullptr) {
-        return nullptr;
+Request parse_request(PyObject* obj) {
+    Request req{};
+    int direct, group, csr, distances, fp32, coincident = 0, strict = 0;
+    if (!PyTuple_Check(obj) ||
+        !PyArg_ParseTuple(obj, "dpppipp|pip", &req.cutoff, &direct, &group, &csr, &req.cap,
+                          &distances, &fp32, &coincident, &req.capacity, &strict)) {
+        throw std::runtime_error("invalid neighbor request tuple");
     }
-    auto* data = reinterpret_cast<double*>(PyByteArray_AS_STRING(obj));
-    for (std::size_t index = 0; index < records.size(); ++index) {
-        data[index] = records[index].distance;
+    req.directed = direct;
+    req.group_images = group;
+    req.csr = csr;
+    req.distances = distances;
+    req.float_ranking = fp32;
+    req.coincident = coincident;
+    req.strict_cutoff = strict;
+    if (!std::isfinite(req.cutoff) || req.cutoff <= 0. || !std::isfinite(req.cutoff * req.cutoff)) {
+        throw std::runtime_error("cutoff must be a positive finite number");
     }
-    return obj;
+    if (req.capacity < 0 || req.cap < 0 || (req.cap && !direct) || (direct && group)) {
+        throw std::runtime_error("incompatible neighbor request options");
+    }
+    return req;
 }
 
-int add_dict_item(PyObject* dict, const char* key, PyObject* value) {
-    if (value == nullptr) {
-        return -1;
+Mat3 parse_cell(PyObject* obj) {
+    if (obj == Py_None) return identity_matrix();
+    BufferView buffer(obj, "cell");
+    buffer.require_itemsize(sizeof(double), "float64");
+    require_2d_shape(buffer, 3, "cell");
+    if (buffer.dim(0) != 3) throw std::runtime_error("cell must have shape (3, 3)");
+    Mat3 matrix{};
+    std::memcpy(matrix.m, buffer.data<double>(), sizeof(matrix.m));
+    for (const auto& row : matrix.m) {
+        for (double x : row) {
+            if (!std::isfinite(x)) throw std::runtime_error("non-finite cell");
+        }
     }
-    const int result = PyDict_SetItemString(dict, key, value);
-    Py_DECREF(value);
+    return matrix;
+}
+
+int parse_positions(const BufferView& xyz) {
+    xyz.require_itemsize(sizeof(double), "float64");
+    require_2d_shape(xyz, 3, "positions");
+    if (xyz.dim(0) > INT32_MAX) {
+        throw std::runtime_error("positions has too many rows for int32 neighbor indices");
+    }
+    return static_cast<int>(xyz.dim(0));
+}
+
+template<class ShiftWord>
+Handle build_graph(const Source& src, const Request& req, bool replay, bool return_order) {
+    Rows rows = [&]() {
+        GilRelease release;
+        return Rows(src, req);
+    }();
+    if (rows.size > INT32_MAX) throw std::overflow_error("more than INT32_MAX neighbor edges");
+    const bool groups = req.group_images && (!src.geometry || src.geometry->can_repeat(req.cutoff));
+    const auto capacity = std::max(rows.size, std::size_t(req.capacity));
+    auto tuple = checked(PyTuple_New(7));
+    auto* values = tuple.get();
+    Output<ShiftWord> out;
+    out.edges = allocate<int32_t>(values, 0, 2 * capacity);
+    out.shifts = allocate<ShiftWord>(values, 1, 3 * capacity);
+    out.pair_ids = allocate<int32_t>(values, 2, capacity, groups);
+    out.unique = allocate<int32_t>(values, 3, 2 * rows.size, groups);
+    out.row_ptr = allocate<int64_t>(values, 4, src.n + 1, req.csr);
+    out.distances = allocate<double>(values, 5, capacity, req.distances);
+    if (replay) {
+        out.order = allocate<int64_t>(values, 6, rows.size, return_order && !rows.ptr.empty());
+    } else {
+        PyTuple_SET_ITEM(values, 6, checked(PyLong_FromSize_t(rows.size)).release());
+    }
+    std::size_t count = 0;
+    {
+        GilRelease release;
+        out.write(src, req, rows);
+        if (groups) count = group_pairs(out.edges, src.n, rows.size, out.pair_ids, out.unique, true);
+        // Write directly into the caller's static shape. Only touch the tail
+        // here; all valid edges have already been placed by their workers.
+        if (capacity > rows.size) {
+            std::fill(out.edges + 2 * rows.size, out.edges + 2 * capacity, int32_t(src.n));
+            std::fill(out.shifts + 3 * rows.size, out.shifts + 3 * capacity, ShiftWord{0});
+            if (groups) std::fill(out.pair_ids + rows.size, out.pair_ids + capacity, 0);
+            if (out.distances) std::fill(out.distances + rows.size, out.distances + capacity, 0.);
+        }
+    }
+    if (groups && count < rows.size &&
+        PyByteArray_Resize(PyTuple_GET_ITEM(values, 3), Py_ssize_t(2 * count * sizeof(int32_t))) < 0) {
+        throw std::runtime_error("cannot resize image groups");
+    }
+    return tuple;
+}
+
+Handle graph_buffers(const Source& src, const Request& req, bool replay = false,
+                     bool return_order = false) {
+    const bool compact = src.geometry ? src.geometry->compact : src.compact;
+    if (compact) return build_graph<int32_t>(src, req, replay, return_order);
+    return build_graph<int64_t>(src, req, replay, return_order);
+}
+
+Handle legacy_pairs(const Source& src) {
+    // The legacy API promises (i, j, shift) order, including equal-distance
+    // ties. Partition by center in linear time and sort only within a row.
+    // The multi-request API bypasses this compatibility layout entirely.
+    auto values = checked(PyTuple_New(6));
+    auto* i = allocate<int32_t>(values.get(), 0, src.size);
+    auto* j = allocate<int32_t>(values.get(), 1, src.size);
+    auto* x = allocate<int64_t>(values.get(), 2, src.size);
+    auto* y = allocate<int64_t>(values.get(), 3, src.size);
+    auto* z = allocate<int64_t>(values.get(), 4, src.size);
+    auto* d = allocate<double>(values.get(), 5, src.size);
+    {
+        GilRelease release;
+        struct Entry {
+            int neighbor;
+            Shift shift;
+            double distance;
+        };
+        std::vector<std::size_t> ends(src.n);
+        src.each([&](std::size_t, int a, int, const Shift&, double) { ++ends[a]; });
+        std::size_t count = 0;
+        for (auto& value : ends) {
+            const auto size = value;
+            value = count;
+            count += size;
+        }
+        std::vector<Entry> records(count);
+        src.each([&](std::size_t, int a, int b, const Shift& t, double dist) {
+            records[ends[a]++] = {b, t, dist};
+        });
+        auto less = [](const Entry& a, const Entry& b) {
+            return std::tie(a.neighbor, a.shift) < std::tie(b.neighbor, b.shift);
+        };
+        std::size_t k = 0;
+        for (std::size_t a = 0; a < ends.size(); ++a) {
+            std::sort(records.begin() + k, records.begin() + ends[a], less);
+            for (; k < ends[a]; ++k) {
+                const auto& pair = records[k];
+                i[k] = int(a);
+                j[k] = pair.neighbor;
+                x[k] = pair.shift[0];
+                y[k] = pair.shift[1];
+                z[k] = pair.shift[2];
+                d[k] = pair.distance;
+            }
+        }
+    }
+    auto result = checked(PyDict_New());
+    const char* fields[] = {"i", "j", "sx", "sy", "sz", "distance"};
+    for (int k = 0; k < 6; ++k) {
+        if (PyDict_SetItemString(result.get(), fields[k], PyTuple_GET_ITEM(values.get(), k)) < 0) {
+            throw std::runtime_error("cannot create neighbor output");
+        }
+    }
     return result;
 }
 
+PyObject* build(PyObject* xyz_obj, PyObject* cell_obj, PyObject* pbc_obj, int threads,
+                const std::vector<Request>& requests,
+                PyObject* numbers_obj = nullptr, PyObject* cutoffs_obj = nullptr) {
+    BufferView xyz(xyz_obj, "positions");
+    const int n = parse_positions(xyz);
+    const Mat3 cell = parse_cell(cell_obj);
+    bool pbc[3]{};
+    if (pbc_obj != Py_None) {
+        if (!PySequence_Check(pbc_obj) || PySequence_Size(pbc_obj) != 3) {
+            throw std::runtime_error("pbc must be a length-3 sequence");
+        }
+        for (int k = 0; k < 3; ++k) pbc[k] = read_bool_sequence(pbc_obj, k);
+    }
+    if (cell_obj == Py_None && (pbc[0] || pbc[1] || pbc[2])) {
+        throw std::runtime_error("periodic search requires a cell");
+    }
+    const bool legacy = numbers_obj != nullptr;
+    PairCutoffs species;
+    std::unique_ptr<BufferView> numbers, cutoffs;
+    if (legacy && numbers_obj != Py_None) {
+        numbers = std::make_unique<BufferView>(numbers_obj, "atomic_numbers");
+        numbers->require_itemsize(sizeof(int32_t), "int32");
+        if (numbers->ndim() != 1 || numbers->dim(0) != n) {
+            throw std::runtime_error("atomic_numbers must have shape (N,)");
+        }
+        species.numbers = numbers->data<int32_t>();
+    }
+    if (legacy && cutoffs_obj != Py_None) {
+        if (!numbers) throw std::runtime_error("pair_cutoffs requires atomic_numbers");
+        cutoffs = std::make_unique<BufferView>(cutoffs_obj, "pair_cutoffs");
+        cutoffs->require_itemsize(sizeof(double), "float64");
+        if (cutoffs->ndim() != 2) throw std::runtime_error("pair_cutoffs must have shape (Z, Z)");
+        species.cutoffs = cutoffs->data<double>();
+        species.rows = cutoffs->dim(0);
+        species.cols = cutoffs->dim(1);
+    }
+    double cutoff = 0.;
+    for (const auto& r : requests) cutoff = std::max(cutoff, r.cutoff);
+    auto geometry = [&]() {
+        GilRelease release;
+        return Geometry(xyz.data<double>(), n, cell, pbc, cutoff);
+    }();
+    auto result = [&]() {
+        GilRelease release;
+        return Search(geometry, requests, cutoff, species, threads);
+    }();
+    Source src{std::size_t(n), xyz.data<double>(), cell, result.sizes.front(), &geometry, &result};
+    if (legacy) return legacy_pairs(src).release();
+    auto list = checked(PyList_New(Py_ssize_t(requests.size())));
+    for (std::size_t k = 0; k < requests.size(); ++k) {
+        src.request = k;
+        src.size = result.sizes[k];
+        PyList_SET_ITEM(list.get(), Py_ssize_t(k), graph_buffers(src, requests[k]).release());
+    }
+    return list.release();
+}
+
+PyObject* translate_error(const std::exception& e) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+}
+
 PyObject* py_neighbor_pairs(PyObject*, PyObject* args, PyObject* kwargs) {
-    PyObject* positions_obj = nullptr;
-    PyObject* cell_obj = Py_None;
-    PyObject* pbc_obj = Py_None;
-    PyObject* atomic_numbers_obj = Py_None;
-    PyObject* pair_cutoffs_obj = Py_None;
-    double cutoff = 0.0;
-    int num_threads_requested = 0;
-
-    static char const* keywords[] = {
-        "positions",
-        "cutoff",
-        "cell",
-        "pbc",
-        "atomic_numbers",
-        "pair_cutoffs",
-        "num_threads",
-        nullptr,
-    };
-
-    if (!PyArg_ParseTupleAndKeywords(
-            args,
-            kwargs,
-            "Od|OOOOi",
-            const_cast<char**>(keywords),
-            &positions_obj,
-            &cutoff,
-            &cell_obj,
-            &pbc_obj,
-            &atomic_numbers_obj,
-            &pair_cutoffs_obj,
-            &num_threads_requested)) {
+    PyObject *xyz, *cell = Py_None, *pbc = Py_None, *numbers = Py_None, *table = Py_None;
+    Request req{};
+    req.distances = true;
+    int threads = 0;
+    static const char* keywords[] = {"positions", "cutoff", "cell", "pbc", "atomic_numbers",
+                                     "pair_cutoffs", "num_threads", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Od|OOOOi", const_cast<char**>(keywords),
+                                     &xyz, &req.cutoff, &cell, &pbc, &numbers, &table, &threads)) {
         return nullptr;
     }
-
-    if (!std::isfinite(cutoff) || cutoff <= 0.0) {
+    if (!std::isfinite(req.cutoff * req.cutoff) || req.cutoff <= 0.) {
         PyErr_SetString(PyExc_ValueError, "cutoff must be a positive finite number");
         return nullptr;
     }
-
     try {
-        BufferView positions_buffer(positions_obj, "positions");
-        positions_buffer.require_itemsize(static_cast<Py_ssize_t>(sizeof(double)), "float64");
-        require_2d_shape(positions_buffer, 3, "positions");
-        const Py_ssize_t count = positions_buffer.dim(0);
-        if (count > static_cast<Py_ssize_t>(INT32_MAX)) {
-            throw std::runtime_error("positions has too many rows for int32 neighbor indices");
-        }
-        const double* pos_data = positions_buffer.data<double>();
-
-        Mat3 cell = identity_matrix();
-        std::unique_ptr<BufferView> cell_buffer;
-        if (cell_obj != Py_None) {
-            cell_buffer = std::make_unique<BufferView>(cell_obj, "cell");
-            cell_buffer->require_itemsize(static_cast<Py_ssize_t>(sizeof(double)), "float64");
-            if (cell_buffer->ndim() != 2 || cell_buffer->dim(0) != 3 || cell_buffer->dim(1) != 3) {
-                throw std::runtime_error("cell must have shape (3, 3)");
-            }
-            const double* cell_data = cell_buffer->data<double>();
-            for (int r = 0; r < 3; ++r) {
-                for (int c = 0; c < 3; ++c) {
-                    cell.m[r][c] = cell_data[r * 3 + c];
-                }
-            }
-        }
-
-        bool pbc[3] = {false, false, false};
-        if (pbc_obj != Py_None) {
-            if (!PySequence_Check(pbc_obj) || PySequence_Size(pbc_obj) != 3) {
-                throw std::runtime_error("pbc must be a length-3 sequence");
-            }
-            pbc[0] = read_bool_sequence(pbc_obj, 0);
-            pbc[1] = read_bool_sequence(pbc_obj, 1);
-            pbc[2] = read_bool_sequence(pbc_obj, 2);
-        }
-
-        const bool any_pbc = pbc[0] || pbc[1] || pbc[2];
-        Mat3 inv_cell = identity_matrix();
-        if (any_pbc) {
-            inv_cell = inverse(cell);
-        }
-
-        const int32_t* atomic_numbers = nullptr;
-        std::unique_ptr<BufferView> atomic_numbers_buffer;
-        if (atomic_numbers_obj != Py_None) {
-            atomic_numbers_buffer = std::make_unique<BufferView>(atomic_numbers_obj, "atomic_numbers");
-            atomic_numbers_buffer->require_itemsize(static_cast<Py_ssize_t>(sizeof(int32_t)), "int32");
-            if (atomic_numbers_buffer->ndim() != 1 || atomic_numbers_buffer->dim(0) != count) {
-                throw std::runtime_error("atomic_numbers must have shape (N,)");
-            }
-            atomic_numbers = atomic_numbers_buffer->data<int32_t>();
-        }
-
-        const double* pair_cutoffs = nullptr;
-        Py_ssize_t pair_cutoff_rows = 0;
-        Py_ssize_t pair_cutoff_cols = 0;
-        std::unique_ptr<BufferView> pair_cutoffs_buffer;
-        if (pair_cutoffs_obj != Py_None) {
-            if (atomic_numbers == nullptr) {
-                throw std::runtime_error("pair_cutoffs requires atomic_numbers");
-            }
-            pair_cutoffs_buffer = std::make_unique<BufferView>(pair_cutoffs_obj, "pair_cutoffs");
-            pair_cutoffs_buffer->require_itemsize(static_cast<Py_ssize_t>(sizeof(double)), "float64");
-            if (pair_cutoffs_buffer->ndim() != 2) {
-                throw std::runtime_error("pair_cutoffs must have shape (Z, Z)");
-            }
-            pair_cutoff_rows = pair_cutoffs_buffer->dim(0);
-            pair_cutoff_cols = pair_cutoffs_buffer->dim(1);
-            pair_cutoffs = pair_cutoffs_buffer->data<double>();
-        }
-
-        std::vector<Vec3> positions(static_cast<std::size_t>(count));
-        std::vector<std::array<int64_t, 3>> images(static_cast<std::size_t>(count));
-        Vec3 bounds_min{0.0, 0.0, 0.0};
-        Vec3 bounds_max{0.0, 0.0, 0.0};
-        for (Py_ssize_t index = 0; index < count; ++index) {
-            Vec3 p{pos_data[index * 3], pos_data[index * 3 + 1], pos_data[index * 3 + 2]};
-            if (any_pbc) {
-                const Vec3 frac = matmul_row(p, inv_cell);
-                const Vec3 image{
-                    pbc[0] ? std::floor(frac.x) : 0.0,
-                    pbc[1] ? std::floor(frac.y) : 0.0,
-                    pbc[2] ? std::floor(frac.z) : 0.0,
-                };
-                constexpr double max_image = 4503599627370496.0;
-                if (!(std::abs(image.x) <= max_image && std::abs(image.y) <= max_image &&
-                        std::abs(image.z) <= max_image)) {
-                    throw std::runtime_error("periodic image index is outside the exact floating-point range");
-                }
-                images[static_cast<std::size_t>(index)] = {
-                    static_cast<int64_t>(image.x),
-                    static_cast<int64_t>(image.y),
-                    static_cast<int64_t>(image.z),
-                };
-                p = sub(p, matmul_row(image, cell));
-            }
-            positions[static_cast<std::size_t>(index)] = p;
-            if (index == 0) {
-                bounds_min = p;
-                bounds_max = p;
-            } else {
-                bounds_min.x = std::min(bounds_min.x, p.x);
-                bounds_min.y = std::min(bounds_min.y, p.y);
-                bounds_min.z = std::min(bounds_min.z, p.z);
-                bounds_max.x = std::max(bounds_max.x, p.x);
-                bounds_max.y = std::max(bounds_max.y, p.y);
-                bounds_max.z = std::max(bounds_max.z, p.z);
-            }
-        }
-
-        const double bin_size = cutoff;
-        const Vec3 origin{bounds_min.x - cutoff, bounds_min.y - cutoff, bounds_min.z - cutoff};
-        std::unordered_map<BinKey, std::vector<int32_t>, BinKeyHash> bins;
-        bins.reserve(static_cast<std::size_t>(count) * 2 + 1);
-        for (Py_ssize_t index = 0; index < count; ++index) {
-            const Vec3 p = positions[static_cast<std::size_t>(index)];
-            bins[BinKey{bin_coord(p.x, origin.x, bin_size), bin_coord(p.y, origin.y, bin_size), bin_coord(p.z, origin.z, bin_size)}]
-                .push_back(static_cast<int32_t>(index));
-        }
-
-        int max_offsets[3] = {0, 0, 0};
-        for (int axis = 0; axis < 3; ++axis) {
-            if (!pbc[axis]) {
-                continue;
-            }
-            const double height = cell_height(cell, axis);
-            if (height <= 1.0e-14) {
-                throw std::runtime_error("periodic cell axis is singular");
-            }
-            const double search_images = std::ceil(cutoff / height);
-            if (search_images > 127) {
-                throw std::runtime_error("periodic search exceeds 127 images along one axis");
-            }
-            max_offsets[axis] = std::max(1, static_cast<int>(search_images));
-        }
-
-        std::vector<std::tuple<int, int, int>> offsets;
-        for (int sx = -max_offsets[0]; sx <= max_offsets[0]; ++sx) {
-            for (int sy = -max_offsets[1]; sy <= max_offsets[1]; ++sy) {
-                for (int sz = -max_offsets[2]; sz <= max_offsets[2]; ++sz) {
-                    if (offset_is_zero(sx, sy, sz) || offset_is_positive(sx, sy, sz)) {
-                        offsets.emplace_back(sx, sy, sz);
-                    }
-                }
-            }
-        }
-
-        const Vec3 avec = row(cell, 0);
-        const Vec3 bvec = row(cell, 1);
-        const Vec3 cvec = row(cell, 2);
-
-        const std::size_t total_work = offsets.size() * static_cast<std::size_t>(count);
-        const std::size_t chunk_size = std::max<std::size_t>(
-            1024,
-            static_cast<std::size_t>(count) / 4
-        );
-        const int thread_count = resolve_thread_count(
-            num_threads_requested,
-            total_work,
-            chunk_size
-        );
-        std::vector<std::vector<PairRecord>> local_records(static_cast<std::size_t>(thread_count));
-
-        auto scan_range = [&](std::size_t begin, std::size_t end, int thread_index) {
-            auto& records = local_records[static_cast<std::size_t>(thread_index)];
-            records.reserve(std::max<std::size_t>(1024, (end - begin) / 2));
-            for (std::size_t work_index = begin; work_index < end; ++work_index) {
-                const std::size_t offset_index = work_index / static_cast<std::size_t>(count);
-                const Py_ssize_t j_index = static_cast<Py_ssize_t>(work_index % static_cast<std::size_t>(count));
-                const auto& offset = offsets[offset_index];
-                const int sx = std::get<0>(offset);
-                const int sy = std::get<1>(offset);
-                const int sz = std::get<2>(offset);
-                const bool zero_offset = offset_is_zero(sx, sy, sz);
-                const Vec3 shift = add(add(scale(avec, sx), scale(bvec, sy)), scale(cvec, sz));
-                const Vec3 shifted = add(positions[static_cast<std::size_t>(j_index)], shift);
-                if (
-                    shifted.x < bounds_min.x - cutoff ||
-                    shifted.x > bounds_max.x + cutoff ||
-                    shifted.y < bounds_min.y - cutoff ||
-                    shifted.y > bounds_max.y + cutoff ||
-                    shifted.z < bounds_min.z - cutoff ||
-                    shifted.z > bounds_max.z + cutoff) {
-                    continue;
-                }
-                const int x0 = bin_coord(shifted.x - cutoff, origin.x, bin_size);
-                const int x1 = bin_coord(shifted.x + cutoff, origin.x, bin_size);
-                const int y0 = bin_coord(shifted.y - cutoff, origin.y, bin_size);
-                const int y1 = bin_coord(shifted.y + cutoff, origin.y, bin_size);
-                const int z0 = bin_coord(shifted.z - cutoff, origin.z, bin_size);
-                const int z1 = bin_coord(shifted.z + cutoff, origin.z, bin_size);
-                for (int bx = x0; bx <= x1; ++bx) {
-                    for (int by = y0; by <= y1; ++by) {
-                        for (int bz = z0; bz <= z1; ++bz) {
-                            auto found = bins.find(BinKey{bx, by, bz});
-                            if (found == bins.end()) {
-                                continue;
-                            }
-                            for (int32_t i_index : found->second) {
-                                if (zero_offset) {
-                                    if (i_index >= j_index) {
-                                        continue;
-                                    }
-                                }
-
-                                double local_cutoff = cutoff;
-                                if (pair_cutoffs != nullptr) {
-                                    const int32_t zi = atomic_numbers[i_index];
-                                    const int32_t zj = atomic_numbers[j_index];
-                                    if (zi < 0 || zj < 0 || zi >= pair_cutoff_rows || zj >= pair_cutoff_cols) {
-                                        continue;
-                                    }
-                                    local_cutoff = pair_cutoffs[static_cast<Py_ssize_t>(zi) * pair_cutoff_cols + static_cast<Py_ssize_t>(zj)];
-                                    if (!std::isfinite(local_cutoff) || local_cutoff <= 0.0) {
-                                        continue;
-                                    }
-                                    local_cutoff = std::min(local_cutoff, cutoff);
-                                }
-
-                                const Vec3 delta = sub(shifted, positions[static_cast<std::size_t>(i_index)]);
-                                const double d2 = dot(delta, delta);
-                                const double local_cutoff2 = local_cutoff * local_cutoff;
-                                if (d2 <= local_cutoff2 + 1.0e-12 && d2 > 1.0e-24) {
-                                    // Convert the search shift back to the caller's coordinates.
-                                    const auto& i_image = images[static_cast<std::size_t>(i_index)];
-                                    const auto& j_image = images[static_cast<std::size_t>(j_index)];
-                                    records.push_back(PairRecord{
-                                        i_index,
-                                        static_cast<int32_t>(j_index),
-                                        sx + i_image[0] - j_image[0],
-                                        sy + i_image[1] - j_image[1],
-                                        sz + i_image[2] - j_image[2],
-                                        std::sqrt(d2),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        {
-            GilRelease release;
-            if (thread_count == 1) {
-                scan_range(0, total_work, 0);
-            } else {
-                std::atomic<std::size_t> next_work{0};
-                std::vector<std::thread> threads;
-                threads.reserve(static_cast<std::size_t>(thread_count));
-                for (int thread_index = 0; thread_index < thread_count; ++thread_index) {
-                    threads.emplace_back([&, thread_index]() {
-                        while (true) {
-                            const std::size_t begin = next_work.fetch_add(chunk_size);
-                            if (begin >= total_work) {
-                                break;
-                            }
-                            const std::size_t end = std::min(total_work, begin + chunk_size);
-                            scan_range(begin, end, thread_index);
-                        }
-                    });
-                }
-                for (auto& thread : threads) {
-                    thread.join();
-                }
-            }
-        }
-
-        std::size_t record_count = 0;
-        for (const auto& chunk : local_records) {
-            record_count += chunk.size();
-        }
-        std::vector<PairRecord> records;
-        records.reserve(record_count);
-        for (auto& chunk : local_records) {
-            records.insert(records.end(), chunk.begin(), chunk.end());
-        }
-        std::sort(records.begin(), records.end(), pair_record_less);
-
-        PyObject* out = PyDict_New();
-        if (out == nullptr) {
-            return nullptr;
-        }
-        if (
-            add_dict_item(out, "i", make_bytearray_int32(records, 0)) < 0 ||
-            add_dict_item(out, "j", make_bytearray_int32(records, 1)) < 0 ||
-            add_dict_item(out, "sx", make_offset_bytearray(records, 0)) < 0 ||
-            add_dict_item(out, "sy", make_offset_bytearray(records, 1)) < 0 ||
-            add_dict_item(out, "sz", make_offset_bytearray(records, 2)) < 0 ||
-            add_dict_item(out, "distance", make_bytearray_float64(records)) < 0) {
-            Py_DECREF(out);
-            return nullptr;
-        }
-        return out;
-    } catch (const std::exception& exc) {
-        PyErr_SetString(PyExc_ValueError, exc.what());
-        return nullptr;
+        return build(xyz, cell, pbc, threads, {req}, numbers, table);
+    } catch (const std::exception& e) {
+        return translate_error(e);
     }
 }
 
+PyObject* py_neighbor_graphs(PyObject*, PyObject* args) {
+    PyObject *xyz, *items, *cell, *pbc;
+    int threads;
+    if (!PyArg_ParseTuple(args, "OOOOi:neighbor_graphs", &xyz, &items, &cell, &pbc, &threads)) {
+        return nullptr;
+    }
+    try {
+        auto seq = checked(PySequence_Fast(items, "requests must be a sequence"));
+        const auto count = PySequence_Fast_GET_SIZE(seq.get());
+        if (count < 1) throw std::runtime_error("at least one neighbor request is required");
+        std::vector<Request> requests;
+        requests.reserve(count);
+        for (Py_ssize_t k = 0; k < count; ++k) {
+            requests.emplace_back(parse_request(PySequence_Fast_GET_ITEM(seq.get(), k)));
+        }
+        return build(xyz, cell, pbc, threads, requests);
+    } catch (const std::exception& e) {
+        return translate_error(e);
+    }
+}
+
+PyObject* py_expand_graph(PyObject*, PyObject* args) {
+    PyObject *i_obj, *j_obj, *offsets, *xyz, *cell, *item;
+    int return_order = 0;
+    if (!PyArg_ParseTuple(args, "OOOOOO|p:expand_graph",
+                          &i_obj, &j_obj, &offsets, &xyz, &cell, &item, &return_order)) return nullptr;
+    try {
+        Request req{};
+        int csr, fp32;
+        if (!PyTuple_Check(item) || !PyArg_ParseTuple(item, "pip", &csr, &req.cap, &fp32)
+            || req.cap < 0) {
+            throw std::runtime_error("expected cached edge options (csr, cap, float32_ranking)");
+        }
+        req.directed = true;
+        req.csr = csr;
+        req.float_ranking = fp32;
+        const auto lattice = parse_cell(cell);
+        std::unique_ptr<BufferView> positions;
+        int64_t n;
+        if (PyLong_Check(xyz)) {
+            n = PyLong_AsLongLong(xyz);
+            if (n < 0 || n > INT32_MAX || req.cap) {
+                throw std::runtime_error("valid positions required for neighbor selection");
+            }
+        } else {
+            positions = std::make_unique<BufferView>(xyz, "positions");
+            n = parse_positions(*positions);
+        }
+        BufferView i(i_obj, "i"), j(j_obj, "j"), t(offsets, "offsets");
+        i.require_itemsize(sizeof(int32_t), "int32");
+        j.require_itemsize(sizeof(int32_t), "int32");
+        t.require_itemsize(sizeof(int64_t), "int64");
+        require_2d_shape(t, 3, "offsets");
+        if (i.ndim() != 1 || j.ndim() != 1 || i.dim(0) != j.dim(0) || i.dim(0) != t.dim(0)) {
+            throw std::runtime_error("inconsistent cached half-pair arrays");
+        }
+        Source src{std::size_t(n), positions ? positions->data<double>() : nullptr,
+                   lattice, std::size_t(i.dim(0))};
+        src.i = i.data<int32_t>();
+        src.j = j.data<int32_t>();
+        src.shifts = t.data<int64_t>();
+        {
+            GilRelease release;
+            for (std::size_t k = 0; k < src.size; ++k) {
+                if (src.i[k] < 0 || src.i[k] >= n || src.j[k] < 0 || src.j[k] >= n) {
+                    throw std::runtime_error("cached pair references a missing atom");
+                }
+                for (int axis = 0; axis < 3; ++axis) {
+                    const auto shift = src.shifts[3 * k + axis];
+                    src.compact &= shift >= -INT32_MAX && shift <= INT32_MAX;
+                    if (shift == INT64_MIN) {
+                        throw std::overflow_error("cannot reverse cached lattice shift");
+                    }
+                }
+            }
+        }
+        return graph_buffers(src, req, true, return_order).release();
+    } catch (const std::exception& e) {
+        return translate_error(e);
+    }
+}
+
+PyObject* py_group_pairs(PyObject*, PyObject* args) {
+    PyObject* edges;
+    int n;
+    if (!PyArg_ParseTuple(args, "Oi:group_pairs", &edges, &n)) return nullptr;
+    try {
+        BufferView view(edges, "edges");
+        view.require_itemsize(sizeof(int32_t), "int32");
+        require_2d_shape(view, 2, "edges");
+        const auto count = std::size_t(view.dim(0));
+        if (n < 0 || count > INT32_MAX) throw std::runtime_error("invalid pair or atom count");
+        auto tuple = checked(PyTuple_New(2));
+        auto* ids = allocate<int32_t>(tuple.get(), 0, count);
+        auto* unique = allocate<int32_t>(tuple.get(), 1, 2 * count);
+        std::size_t size;
+        {
+            GilRelease release;
+            const auto* input = view.data<int32_t>();
+            for (std::size_t k = 0; k < 2 * count; ++k) {
+                if (input[k] < 0 || input[k] >= n) throw std::runtime_error("pair index out of range");
+            }
+            size = group_pairs(input, n, count, ids, unique, false);
+        }
+        if (size < count && PyByteArray_Resize(PyTuple_GET_ITEM(tuple.get(), 1),
+                                              Py_ssize_t(2 * size * sizeof(int32_t))) < 0) {
+            return nullptr;
+        }
+        return tuple.release();
+    } catch (const std::exception& e) {
+        return translate_error(e);
+    }
+}
+
+#include "csr.h"
+
 PyMethodDef methods[] = {
-    {
-        "neighbor_pairs",
-        reinterpret_cast<PyCFunction>(py_neighbor_pairs),
-        METH_VARARGS | METH_KEYWORDS,
-        "Find neighbor pairs with integer offsets relative to the input positions.",
-    },
+    {"neighbor_pairs", reinterpret_cast<PyCFunction>(py_neighbor_pairs), METH_VARARGS | METH_KEYWORDS,
+     "Find half pairs with integer offsets relative to the input positions."},
+    {"neighbor_graphs", py_neighbor_graphs, METH_VARARGS,
+     "Emit multiple requested neighbor layouts in one candidate traversal."},
+    {"expand_graph", py_expand_graph, METH_VARARGS,
+     "Apply a graph layout to cached raw half pairs."},
+    {"group_pairs", py_group_pairs, METH_VARARGS, "Group arbitrary oriented pairs in linear time."},
+    {"csr_layout", py_csr_layout, METH_VARARGS, "Index arbitrary edge centers in linear time."},
+    {"reverse_masks", py_reverse_masks, METH_VARARGS, "Find duplicate edges and missing reverse images."},
     {nullptr, nullptr, 0, nullptr},
 };
 
