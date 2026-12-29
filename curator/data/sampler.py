@@ -1,4 +1,4 @@
-"""Size- and boundary-aware sampling, adapted from curator-velm@021f44e."""
+"""Size- and boundary-aware sampling."""
 
 from collections import defaultdict
 from dataclasses import replace
