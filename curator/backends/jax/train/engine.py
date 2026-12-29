@@ -24,6 +24,7 @@ from ..models import finetune
 from ..tasks import objectives, torchmetrics
 from ..tasks.metrics import evaluator, measure_batches, reported_loss
 from . import callbacks, loggers, optim, pipeline
+from .precision import LossScale
 from .updates import make_update
 
 
@@ -162,6 +163,10 @@ def _train(cfg, devices):
             train_totals={}, bucket_usage={},
         )
     del initial
+    scale = None
+    if settings["step"].get("compute_dtype") == "float16":
+        scale = LossScale.restore(progress) if resume else LossScale.create()
+        progress.setdefault("overflow_windows", 0)
     _record_precision(progress, domains, dtype, resuming=bool(resume), streams=streams)
     info = dict(
         **identity, pretrained_model=(saved.get("pretrained_model", False) if saved else
@@ -209,13 +214,26 @@ def _train(cfg, devices):
                     progress["batches"] += stop - progress["batch"]
                 progress["batch"] = stop
                 rate = progress["lr"] * min(1., (progress["step"] + 1) / max(1, settings["warmup_steps"]))
+                scale_args = {} if scale is None else {"scale": scale}
                 params, ema, state, loss, parts, used = update(
-                    params, ema, state, batches, rate, progress["step"]
+                    params, ema, state, batches, rate, progress["step"], **scale_args
                 )
                 # Count even fully masked windows. They still use compiled shapes.
                 for batch in batches:
                     _count_usage(progress["bucket_usage"], batch)
                 used, loss, parts = jax.device_get((used, loss, parts))
+                overflow = parts.pop("overflow", False)
+                if parts.pop("nonfinite", False) and not overflow:
+                    raise FloatingPointError("Non-finite JAX mixed precision loss or gradient")
+                if scale is not None:
+                    scale = parts.pop("loss_scale")
+                    progress["loss_scale"] = dict(value=float(scale.value), good_steps=int(scale.good_steps))
+                    if overflow:
+                        progress["overflow_windows"] += 1
+                        # The forward loss is valid even when the scaled
+                        # gradients overflow for every window of a short epoch.
+                        _accumulate(totals, parts)
+                        continue
                 if not used:
                     continue
                 if not math.isfinite(loss):
@@ -244,6 +262,8 @@ def _train(cfg, devices):
                        train_total_loss=reported_loss(totals, weights),
                        val_total_loss=metrics["total_loss"],
                        **{k: int(np.sum(v)) for k, v in totals.items() if k.endswith("_count")})
+            if scale is not None:
+                row.update(loss_scale=float(scale.value), overflow_windows=progress["overflow_windows"])
             scalars.update(epoch=row["epoch"], train_total_loss=row["train_total_loss"])
             scalars.update(loggers.loss_scalars("train", totals, weights))
             if logger:

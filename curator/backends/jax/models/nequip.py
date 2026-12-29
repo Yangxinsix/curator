@@ -7,6 +7,7 @@ in e3nn-torch. The cutoff multiplies the radial MLP output (including biases).
 """
 
 from dataclasses import dataclass
+from operator import matmul
 
 import jax
 import jax.numpy as jnp
@@ -91,12 +92,13 @@ class NequIP(EquivariantPotential):
     def atomic_energy(self, params, batch, positions):
         center, neighbor, radial, envelope, harmonics = self.geometry(batch, positions)
         types, known = self.atom_types(batch)
+        project = batch.get("_projection", matmul)
         features = {SCALAR: params["embedding.weight"][types, :, None]}
         for i, inputs, paths, _, outputs in self._layers():
             if i:
                 features = exchange_nodes(batch, features)
             prefix = f"interactions.{i}"
-            filters = mlp(params, f"{prefix}.radial", radial, self.radial_mlp_depth) * envelope
+            filters = mlp(params, f"{prefix}.radial", radial, self.radial_mlp_depth, project=project) * envelope
             projected = {
                 key: mix_channels(x, params[f"{prefix}.in.{label(key)}.weight"])[neighbor]
                 for key, x in features.items()
@@ -135,7 +137,7 @@ class NequIP(EquivariantPotential):
 
         energy = mlp(
             params, "readout", features[SCALAR][:, :, 0],
-            self.readout_mlp_hidden_layers_depth, self.readout_mlp_nonlinearity,
+            self.readout_mlp_hidden_layers_depth, self.readout_mlp_nonlinearity, project=project,
         )
         return self.mask_energy(energy[:, 0], batch, known)
 

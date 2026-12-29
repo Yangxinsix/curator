@@ -29,7 +29,7 @@ _MODELS = {
 }
 
 
-def _batches(cutoff):
+def _batches(cutoff, dtype="float64"):
     # A periodic triplet with an image shift, one missing component and an
     # isolated atom with no force label. QEq also sees a nonzero total charge.
     molecule = Frame.from_atoms(
@@ -42,8 +42,8 @@ def _batches(cutoff):
     isolated = Frame.from_atoms(Atoms("O"), cutoff)
     isolated.targets["energy"] = .4
     frames = [molecule, isolated]
-    compact = collate(frames, [Bucket(3, 5, len(molecule.edges))], "float64")
-    padded = collate(frames, [Bucket(5, 9, 14)], "float64")
+    compact = collate(frames, [Bucket(3, 5, len(molecule.edges))], dtype)
+    padded = collate(frames, [Bucket(5, 9, 14)], dtype)
     # Keep dummy self-edges and also duplicate one real edge under a false
     # mask. An implementation ignoring edge_mask would count it twice.
     padded["_edge_index"][-1] = padded["_edge_index"][0]
@@ -109,3 +109,22 @@ def test_bucket_model_parity(name, isolated):
             assert np.isfinite(compact[key]).all(), key
             np.testing.assert_allclose(padded[key], compact[key], rtol=1e-10, atol=1e-11,
                                        equal_nan=False, err_msg=key)
+
+
+@pytest.mark.parametrize("name,options", [
+    *_MODELS.items(), ("dpa4c", dict(channels=8, l_max=2, radial_modes=0, readout_hidden_features=[8])),
+])
+def test_mixed_projection(name, options):
+    """Each family should actually lower a learned projection in BF16."""
+    if name in {"mace", "nequip", "nep", "allegro", "dpa4c"}:
+        pytest.importorskip("e3nn_jax")
+    from curator.backends.jax.train.precision import Projection
+
+    with enable_x64(False), jax.default_device(jax.devices("cpu")[0]):
+        model = model_from_spec(dict(name=name, representation=dict(cutoff=1.8, **options),
+                                     domains=["default"], species=[1, 8], avg_num_neighbors=1.5))
+        params = model.initialize(3407, np.float32)
+        compact, _ = _batches(model.cutoff, dtype="float32")
+        graph = dict(compact, _projection=Projection("bfloat16"))
+        ir = jax.jit(model.predict).lower(params, graph).as_text()
+        assert any("dot_general" in line and "xbf16>" in line and "xf32>" in line for line in ir.splitlines())

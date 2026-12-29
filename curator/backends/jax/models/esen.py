@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite, sqrt
-from operator import index
+from operator import index, matmul
 
 import jax
 import jax.numpy as jnp
@@ -143,14 +143,14 @@ class ESEN:
             params[key] = jnp.asarray(rng.normal(0., scale, shape), dtype=dtype)
         return params
 
-    def _convolve(self, params, i, state, geometry, axes):
+    def _convolve(self, params, i, state, geometry, axes, project=matmul):
         """SO(2) convolution in the edge frame followed by inverse projection."""
         s, v, q = state
         dst, src, axis, basis, envelope = geometry
         prefix = f"interactions.{i}"
 
         def linear(part, x):
-            return x @ params[f"{prefix}.{part}.weight"]
+            return project(x, params[f"{prefix}.{part}.weight"])
 
         radial = linear("radial_out", jax.nn.silu(linear("radial_in", basis))) * envelope
         end = (self.lmax + 1) * self.feature_dim
@@ -193,13 +193,14 @@ class ESEN:
         geometry = _edge_geometry(batch, positions, self.cutoff, self.num_basis)
         axes = _quadrupole_axes(geometry[2]) if self.lmax == 2 else None
         embedding = params["embeddings.weight"]
+        project = batch.get("_projection", matmul)
         state = (matches.astype(embedding.dtype) @ embedding, None, None)
         for i in range(self.num_interactions):
             if i:
                 state = exchange_nodes(batch, state)
-            state = self._convolve(params, i, state, geometry, axes)
-        scalar = jax.nn.silu(state[0] @ params["readout.hidden.weight"])
-        atomic = (scalar @ params["readout.energy.weight"])[:, 0]
+            state = self._convolve(params, i, state, geometry, axes, project)
+        scalar = jax.nn.silu(project(state[0], params["readout.hidden.weight"]))
+        atomic = project(scalar, params["readout.energy.weight"])[:, 0]
         atomic = jnp.where(matches.any(axis=1) | ~batch["node_mask"], atomic, jnp.nan)
         return jnp.where(batch["node_mask"], atomic, 0.)
 

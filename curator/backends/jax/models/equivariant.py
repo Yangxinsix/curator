@@ -5,6 +5,7 @@ An irrep is a (degree, parity) pair. Its features have shape
 """
 
 import math
+from operator import matmul
 
 import e3nn_jax as e3nn
 import jax
@@ -69,13 +70,13 @@ def mlp_shapes(prefix, widths):
     return shapes
 
 
-def mlp(params, prefix, x, depth, activation="silu"):
+def mlp(params, prefix, x, depth, activation="silu", *, project=matmul):
     for i in range(depth + 1):
         if i and activation == "silu":
             x = jax.nn.silu(x)
         elif i and activation == "tanh":
             x = jnp.tanh(x)
-        x = x @ params[f"{prefix}.{i}.weight"] + params[f"{prefix}.{i}.bias"]
+        x = project(x, params[f"{prefix}.{i}.weight"]) + params[f"{prefix}.{i}.bias"]
     return x
 
 

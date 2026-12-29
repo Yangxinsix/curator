@@ -125,17 +125,23 @@ def optimizer(*, betas=(0.9, 0.999), eps=1.0e-8, weight_decay=0.0, amsgrad=False
     return _Grouped(tx.init, tx.update, mask)
 
 
-def advance(tx, params, ema, state, grads, lr, step, active, *, clip, decay, use_num_updates):
+def trainable_gradients(tx, grads):
+    if isinstance(tx, _Grouped):
+        return jax.tree.map(lambda g, enabled: g if enabled else jnp.zeros_like(g), grads, tx.trainable)
+    return grads
+
+
+def gradient_norm(grads):
+    return jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree.leaves(grads)))
+
+
+def advance(tx, params, ema, state, grads, lr, step, active, *, clip, decay, use_num_updates, norm=None):
     """Apply the globally reduced gradient exactly once or preserve all state."""
     def commit():
-        gradients = grads
-        if isinstance(tx, _Grouped):
-            gradients = jax.tree.map(
-                lambda g, enabled: g if enabled else jnp.zeros_like(g), gradients, tx.trainable
-            )
+        gradients = trainable_gradients(tx, grads)
         if clip:
-            norm = jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree.leaves(gradients)))
-            ratio = jnp.minimum(1., clip / (norm + 1.e-6))
+            magnitude = gradient_norm(gradients) if norm is None else norm
+            ratio = jnp.minimum(1., clip / (magnitude + 1.e-6))
             gradients = jax.tree.map(lambda g: ratio * g, gradients)
         updates, new_state = tx.update(gradients, state, params)
         new_params = jax.tree.map(lambda p, u: p - lr * u, params, updates)

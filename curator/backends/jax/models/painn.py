@@ -1,6 +1,7 @@
 """PaiNN matching curator.model.Painn and the single energy AtomwiseNN head."""
 
 from dataclasses import dataclass
+from operator import matmul
 
 import jax
 import jax.numpy as jnp
@@ -92,8 +93,10 @@ class PaiNN:
             0.0,
         )
 
+        project = batch.get("_projection", matmul)
+
         def linear(name, x):
-            return x @ params[name + ".weight"] + params.get(name + ".bias", 0.0)
+            return project(x, params[name + ".weight"]) + params.get(name + ".bias", 0.0)
 
         def mlp(name, x):
             return linear(name + ".2", jax.nn.silu(linear(name + ".0", x)))
@@ -131,9 +134,11 @@ class PaiNN:
     def atomic_energy(self, params, batch, positions):
         s = self.node_features(params, batch, positions)
 
+        project = batch.get("_projection", matmul)
+
         def linear(index, x):
             name = f"readout.readout_mlp.{index}.linear"
-            return x @ params[name + ".weight"] + params[name + ".bias"]
+            return project(x, params[name + ".weight"]) + params[name + ".bias"]
 
         atomic = linear(1, jax.nn.silu(linear(0, s)))[:, 0]
         return jnp.where(batch["node_mask"], atomic, 0.0)

@@ -164,9 +164,15 @@ class NEP(Descriptor):
         types = self.types(batch)
         descriptor = self._descriptor(params, batch, positions, types)
         weight, bias = params["readout.hidden_weight"], params["readout.hidden_bias"]
+        project = batch.get("_projection")
         if self.typewise_network:
-            hidden = jnp.einsum("nhi,ni->nh", weight[types], descriptor) + bias[types]
+            if project is None:
+                hidden = jnp.einsum("nhi,ni->nh", weight[types], descriptor)
+            else:
+                hidden = project(weight[types], descriptor[:, :, None])[:, :, 0]
+            hidden = hidden + bias[types]
         else:
-            hidden = descriptor @ weight.T + bias + params["readout.type_hidden_bias"][types]
+            hidden = descriptor @ weight.T if project is None else project(descriptor, weight.T)
+            hidden = hidden + bias + params["readout.type_hidden_bias"][types]
         atomic = jnp.sum(jnp.tanh(hidden) * params["readout.output_weight"][types], axis=1)
         return jnp.where(batch["node_mask"], atomic + params["readout.atomic_bias"], 0.0)

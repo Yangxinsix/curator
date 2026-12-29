@@ -165,9 +165,13 @@ def _trainer(trainer, options):
              "trainer.gradient_clip_algorithm", "must be norm")
     _require(trainer.get("strategy") in (None, "auto"), "trainer.strategy",
              "must be auto. Set trainer.devices for local data parallelism")
-    _require(trainer.get("precision", 32) in (32, "32", "32-true") or (
-                 trainer.get("precision") in (64, "64", "64-true") and options["dtype"] == "float64"),
-             "trainer.precision", "use jax.dtype to select float32 or float64")
+    precision = trainer.get("precision", 32)
+    if callbacks.projection_dtype(precision):
+        _require(options["dtype"] == "float32", "trainer.precision", "mixed precision requires jax.dtype=float32")
+    else:
+        _require(precision in (32, "32", "32-true") or (
+                     precision in (64, "64", "64-true") and options["dtype"] == "float64"),
+                 "trainer.precision", "use jax.dtype for full precision or select bf16-mixed or 16-mixed")
     for key in ("fast_dev_run", "overfit_batches"):
         _require(not trainer.get(key), "trainer." + key, "use trainer.max_steps for small runs")
 
