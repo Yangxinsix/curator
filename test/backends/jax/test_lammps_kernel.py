@@ -19,6 +19,7 @@ _MODELS = {
     "painn": dict(num_features=4, num_basis=3, num_interactions=2),
     "mace": dict(num_features=3, num_basis=3, num_interactions=1, lmax=1, correlation=2, radial_MLP=[4]),
     "nequip": dict(num_features=3, num_basis=3, num_interactions=2, lmax=1, radial_mlp_width=4),
+    "dpa4c": dict(channels=8, n_radial=4, readout_hidden_features=[8]),
     "mtp": dict(n_max=2, max_rank=1, max_correlation=2),
     "nep": dict(n_max_radial=1, n_max_angular=1, basis_size_radial=2, basis_size_angular=2,
                 l_max=2, num_neurons=4),
@@ -30,7 +31,7 @@ _MODELS = {
 
 @pytest.mark.parametrize("name", _MODELS)
 def test_edge_derivatives_match_periodic_position_and_strain_gradients(name):
-    if name in {"mace", "nequip", "nep", "allegro"}:
+    if name in {"mace", "nequip", "nep", "allegro", "dpa4c"}:
         pytest.importorskip("e3nn_jax")
     # Two images of the same neighbor and both self images. Self images
     # contribute to the virial even though the net force on their owner is zero.

@@ -2,7 +2,7 @@
 
 Use `training_backend: jax` in the input YAML or `training_backend=jax` on the
 training command line. Torch remains the default. The optional extra installs JAX, Optax and e3nn-jax.
-The training loop handles seven model families, QEq, multiple domains,
+The training loop handles eight model families, QEq, multiple domains,
 local devices and teacher supervision. CURATOR retains its Torch dependency.
 JAX and Optax run training. The two backends share validation ranking, early
 stopping and a run manifest. See the [code map](code-layout.md#training-management)
@@ -173,13 +173,14 @@ curator-train cfg=jax.yaml model/representation=esen run_path=../../runs/jax-ese
 | `painn` | Scalar and vector messages with a summed atomic energy readout. The standard single-domain variant supports the conversion CLI below. |
 | `mace` | Symmetric products in the e3nn-jax basis. Supported `lmax` values are 0 through 3 and correlation orders are 1 through 3. See [jax_mace.yaml](../example/train/jax_mace.yaml). |
 | `nequip` | Equivariant node messages, Clebsch–Gordan paths and gated tensor features with native parameter layout. |
+| `dpa4c`, `dpa4c_small` | [Nano and Small](dpa4c.md#jax-training) use ordered pair amplitudes, normalized moments and a residual energy readout. |
 | `mtp` | Linear moment tensor potential with rank up to 2 and correlation up to 3. The fitted coefficients belong to the readout. |
 | `nep` | Radial and angular descriptors, shared or typewise readout. Set `data.cutoff` to cover both `cutoff` and `angular_cutoff`. |
 | `allegro` | Native strictly local edge model. Neighbors contribute to their center's environment. |
 | `esen` | Native eSEN-style smooth edge-axis convolutions with `lmax=1` or `2`. For LAMMPS, keep `data.max_neighbors=null`. |
 
 [Automatic graph bucketing](auto-bucketing.md) works with either engine.
-Select Torch for ACE, CACE, DPA4C, direct forces, the optional PaiNN
+Select Torch for ACE, CACE, direct forces, the optional PaiNN
 engineering variants and [node-feature or auxiliary force distillation](torch-distillation.md).
 For charge labels, JAX accepts `model=qeq task/outputs=energy_force_charge`.
 The [Torch stationarity preset](charge-supervision.md) uses a different residual definition.
@@ -357,7 +358,7 @@ The default remains the JAX setting of the launching environment.
 Choose `--backend jax` for ML-IAP on CPU with optional MPI, or on one
 Kokkos CUDA GPU. Choose [`--backend pjrt`](#standalone-cuda-with-pjrt)
 for standalone C++ execution with one CUDA GPU per rank. Both support
-PaiNN, MACE, NequIP, MTP, NEP, Allegro and eSEN. Train a single domain
+PaiNN, MACE, NequIP, DPA4C, MTP, NEP, Allegro and eSEN. Train a single domain
 with a full directed neighbor list (`data.max_neighbors=null`) and use
 conservative forces. QEq, direct force heads, ensembles and uncertainty
 outputs are unsupported.

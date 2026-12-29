@@ -41,7 +41,7 @@ Changing only the backend preserves the state dictionary.
 On a suitable CUDA host append `device=cuda trainer.accelerator=gpu model.representation.inference_backend=native`.
 The [loader](../curator/native/extension.py) needs a compatible CUDA compiler
 and Ninja. It caches builds and failures per process and ABI version.
-Of these families, [JAX](jax.md) currently implements MTP and NEP. Their JAX
+Of these families, [JAX](jax.md) implements DPA4C, MTP and NEP. Their JAX
 presets use pure JAX for `reference` and `auto` and reject `native`.
 
 ## Follow an edge through training

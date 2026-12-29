@@ -56,7 +56,7 @@ def _exchange(events):
 
 @pytest.mark.parametrize("name", _MODELS)
 def test_partitioned_messages_match_serial_energy_and_edge_derivatives(name):
-    if name in {"mace", "nequip", "nep", "allegro"}:
+    if name in {"mace", "nequip", "nep", "allegro", "dpa4c"}:
         pytest.importorskip("e3nn_jax")
     options = dict(_MODELS[name], cutoff=2.4)
     if "num_interactions" in options:

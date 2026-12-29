@@ -99,7 +99,7 @@ python -m pip install -e '.[jax]'
 ```
 
 The eight-step example writes NPZ checkpoints to `runs/jax-painn/checkpoints/`.
-Select PaiNN, MACE, NequIP, MTP, NEP, Allegro or eSEN with
+Select PaiNN, MACE, NequIP, DPA4C, MTP, NEP, Allegro or eSEN with
 `model/representation`. Use `model=qeq` for Gaussian charge equilibration.
 The [JAX guide](docs/jax.md) covers model differences, physical targets,
 fine-tuning, local devices, resume and evaluation. Start with the YAML for
@@ -202,7 +202,7 @@ curator-deploy runs/train/model_path --target lammps \
 ```
 
 The default ML-IAP export converts standard single-domain JAX PaiNN to
-Torch. To run any of the seven short-range JAX families directly, use
+Torch. To run any short-range JAX model directly, use
 [`--backend jax`](docs/jax.md#run-a-jax-model-in-lammps) with a JAX run
 directory or NPZ checkpoint. For standalone CUDA inference, use
 [`--backend pjrt`](interface/pjrt/README.md) with fixed atom and edge

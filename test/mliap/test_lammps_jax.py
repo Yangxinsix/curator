@@ -29,6 +29,7 @@ pjrt_only = pytest.mark.skipif(TARGET != "pjrt", reason="requires standalone cur
 BOX = 14.
 BAR_A3_PER_EV = 1.6021765e6  # LAMMPS metal units
 OPTIONS = {
+    "dpa4c": {"channels": 8, "l_max": 2, "n_radial": 4, "readout_hidden_features": [16] * 3},
     "painn": {"num_features": 8, "num_interactions": 2, "num_basis": 4},
     # Keep the full cubic, lmax=3 paths in the CPU vs CUDA comparison.
     "mace": {"num_features": 32, "num_interactions": 3, "num_basis": 8, "lmax": 3, "correlation": 3},
@@ -50,7 +51,10 @@ def _checkpoint(folder, family, dtype):
     from curator.backends.jax.tasks.calibration import Calibration
 
     if dtype == "float32" and (root := os.getenv("CURATOR_TEST_LAMMPS_JAX_CHECKPOINTS")):
-        return Path(root).resolve() / family / "checkpoints" / "best.npz"
+        path = Path(root).resolve() / family / "checkpoints" / "best.npz"
+        if family == "dpa4c" and not path.is_file():
+            pytest.skip(f"External checkpoint set has no DPA4C model at {path}")
+        return path
 
     # The input script lists H first. Exercise species remapping for models
     # that retain their training vocabulary in its original order.

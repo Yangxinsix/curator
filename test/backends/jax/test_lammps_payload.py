@@ -25,11 +25,12 @@ def cpu():
 
 
 def _spec(family):
-    if family in ("mace", "nep", "nequip", "allegro"):
+    if family in ("mace", "nep", "nequip", "allegro", "dpa4c"):
         pytest.importorskip("e3nn_jax")
     options = {
         "painn": dict(num_features=6, num_basis=3, num_interactions=1),
         "nep": dict(angular_cutoff=4., typewise_network=True),
+        "dpa4c": dict(channels=8, n_radial=4, readout_hidden_features=[8]),
         "mtp": dict(n_max=2, max_level=8),
         "mace": dict(num_features=3, num_interactions=1, lmax=1, correlation=2),
         "nequip": dict(num_features=4, num_interactions=2),
@@ -69,6 +70,8 @@ def test_deploy_ema_only_and_preserve_species_order(tmp_path, family):
     assert result["cutoffs"] == {"radial": 3., "angular": result["cutoff"]}
     restored, params, calibration, metadata = load_model(path)
     assert restored == model and calibration == cal and metadata["weights_only"]
+    if family == "mace":
+        assert "backend" not in metadata["model"]["representation"]
     assert not {"statistics", "splits", "progress", "last_model_path"}.intersection(metadata)
     assert "dataset-name" not in json.dumps(metadata)
     with np.load(path, allow_pickle=False) as archive:
