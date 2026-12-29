@@ -8,7 +8,7 @@ accumulates the returned energy derivatives into LAMMPS forces and virials.
 The standalone build runs without Python, LibTorch, Kokkos, CuPy or ML-IAP.
 The GPU still needs its driver, a compatible CUDA runtime and the plugin.
 
-Use a single-domain JAX PaiNN, MACE, NequIP, Allegro, eSEN, MTP or NEP
+Use a single-domain JAX PaiNN, MACE, NequIP, Allegro, eSEN, DPA4C, MTP or NEP
 checkpoint trained with a full neighbor list. FP32 and FP64 follow the
 weights. Direct force heads, QEq, uncertainty, ensembles and capped training
 lists are unsupported. For CPU inference or variable capacities, see the

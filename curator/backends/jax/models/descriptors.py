@@ -1,4 +1,4 @@
-"""Pure JAX operations shared by the local MTP and NEP representations."""
+"""Pure JAX operations shared by the local MTP, NEP and DPA4C representations."""
 
 from dataclasses import dataclass
 
@@ -23,7 +23,7 @@ def descriptor_options(rep, species, avg_num_neighbors):
     return options
 
 
-def geometry(batch, positions):
+def geometry(batch, positions, *, squared_epsilon=0.0):
     """Rebuild differentiable, directed PBC displacements on a static graph."""
     center, neighbor, vector = ops.edge_vectors(batch, positions)
     vector = jnp.where(batch["edge_mask"][:, None], vector, 0.0)
@@ -31,7 +31,7 @@ def geometry(batch, positions):
     active = squared > 0
     # Mask before sqrt and division. A zero multiplier after sqrt would
     # still give NaNs in the force loss mixed derivative at a dummy row.
-    distance = jnp.sqrt(jnp.where(active, squared, 1.0))
+    distance = jnp.sqrt(jnp.where(active, squared + squared_epsilon, 1.0))
     return center, neighbor, vector, distance, active
 
 

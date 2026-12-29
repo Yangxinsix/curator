@@ -1,4 +1,4 @@
-# DPA4C in Torch
+# DPA4C in Torch and JAX
 
 Curator provides two DPA4C presets. Both infer species from the training data,
 use 16 Bessel basis functions and share a 6 Å cutoff with the neighbor list.
@@ -9,7 +9,30 @@ Use `data.cutoff=5.0`, for example, to change the cutoff in both places.
 | [dpa4c](../curator/configs/model/representation/dpa4c.yaml) (Nano) | 8, 2, 0 | 3 × 96 | 70 | 4 | FP32 |
 | [dpa4c_small](../curator/configs/model/representation/dpa4c_small.yaml) (Small) | 32, 3, 4 | 3 × 128 | 155 | 8 | FP32 or FP64 |
 
-## Train and export
+## JAX training
+
+Use either preset with the [JAX backend](jax.md). Run these smoke tests
+from `example/train` with the JAX extra installed. Infer bucket capacities
+for the chosen cutoff.
+
+```sh
+curator-train cfg=jax.yaml model/representation=dpa4c jax.buckets=[] run_path=../../runs/jax-nano
+curator-train cfg=jax.yaml model/representation=dpa4c_small jax.buckets=[] run_path=../../runs/jax-small
+```
+
+The [JAX descriptor](../curator/backends/jax/models/dpa4c.py) computes
+the pair network once per ordered species pair and aggregates all moment
+degrees in a single reduction. Both `reference` and `auto` select JAX
+operations. The native CUDA column above applies to Torch.
+
+Use conservative energy gradients for forces and stress. Single-domain
+checkpoints trained with full directed neighbor lists support the [JAX and
+PJRT deployment paths](jax.md#run-a-jax-model-in-lammps). At the Python
+level, `DPA4C.from_torch` reads a matching Torch representation state
+dictionary and validates the species, calibration and angular tables.
+The command-line weight converter remains specific to PaiNN.
+
+## Torch training and export
 
 Run either example from `example/train` with Curator installed. The first
 uses energy gradients for forces. The second trains an equivariant direct

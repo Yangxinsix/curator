@@ -261,3 +261,20 @@ def test_lightning_csv_and_early_stopping(trajectory, tmp_path):
     assert float(last["train_total_loss"]) == pytest.approx(
         float(last["train_energy_loss"]) + float(last["train_forces_loss"])
     )
+
+
+def test_dpa4c_small_force_training_preserves_frozen_constants(trajectory, tmp_path):
+    pytest.importorskip("jax")
+    pytest.importorskip("optax")
+    pytest.importorskip("e3nn_jax")
+    from curator.backends.jax.models import load_model
+
+    cfg = config(trajectory, tmp_path / "small", "model/representation=dpa4c_small",
+                 "task.optimizer.weight_decay=0.1")
+    result = runner.train(cfg)
+    model, params, _, info = load_model(result["last_model_path"], raw=True)
+    assert info["model"]["name"] == "dpa4c"
+    assert model.descriptor_dim == 155
+    assert result["step"] == 2 and np.isfinite(result["metrics"]["total_loss"])
+    for name, value in model._frozen.items():
+        np.testing.assert_array_equal(params[name], value.astype(params[name].dtype))

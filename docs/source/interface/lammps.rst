@@ -69,10 +69,10 @@ Select a backend
 * ``--backend auto`` selects :doc:`ML-IAP <lammps_mliap>`. It supports
   Python models, selected domain heads and uncertainty. For standard
   single-domain JAX PaiNN it converts the weights to Torch on CPU.
-* ``--backend jax`` runs single-domain PaiNN, MACE, NequIP, MTP, NEP,
+* ``--backend jax`` runs single-domain PaiNN, MACE, NequIP, DPA4C, MTP, NEP,
   Allegro or eSEN on CPU with optional MPI or on one Kokkos CUDA GPU.
   Use conservative forces without uncertainty or ensembles.
-* ``--backend pjrt`` runs the same seven JAX families through
+* ``--backend pjrt`` runs the same JAX families through
   :ref:`a standalone C++ pair style <curator-pjrt>` with one GPU per rank.
   Supply fixed per-rank atom and directed edge capacities.
 * ``--backend torchscript`` runs a single scriptable potential on one

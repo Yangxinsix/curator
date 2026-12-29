@@ -49,6 +49,9 @@ class MultiDomain:
     def parameter_groups(self):
         return self._expand(finetune.parameter_groups(self.base))
 
+    def trainable_mask(self):
+        return self._expand(finetune.trainable_mask(self.base))
+
     def lora_targets(self):
         return self._expand(finetune.linear_targets(self.base))
 

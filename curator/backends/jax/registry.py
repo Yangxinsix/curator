@@ -4,6 +4,7 @@ TARGETS = {
     "curator.model.Painn": "painn",
     "curator.model.MACE": "mace",
     "curator.model.Nequip": "nequip",
+    "curator.model.dpa4c.DPA4C": "dpa4c",
     "curator.model.mtp.MTP": "mtp",
     "curator.model.nep.NEP": "nep",
     "curator.model.AllegroRepresentation": "allegro",

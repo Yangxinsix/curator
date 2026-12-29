@@ -1,19 +1,15 @@
 """Angular basis and bispectrum constants shared by DPA4C evaluators."""
 
-from itertools import combinations_with_replacement
-from math import ceil, factorial, sqrt
+from math import sqrt
 
 import numpy as np
 import torch
 
-
-def _degree_channels(channels: int, l_max: int) -> list[int]:
-    if channels not in {8, 16, 32, 64, 128}:
-        raise ValueError("DPA4C channels must be one of 8, 16, 32, 64, or 128")
-    if l_max not in {2, 3, 4}:
-        raise ValueError("DPA4C l_max must be 2, 3, or 4")
-    degree_one = max(4, 2 ** ceil(0.5 * np.log2(channels)))
-    return [channels, degree_one, max(4, degree_one // 2)] + [1] * (l_max - 2)
+from curator.core.dpa4c_basis import (
+    degree_channels as _degree_channels,
+    degree_triples as _degree_triples,
+    probe_entries,
+)
 
 
 def _angular_basis(direction: torch.Tensor, l_max: int) -> torch.Tensor:
@@ -92,45 +88,10 @@ def _packed_l2_to_stf(packed: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _degree_triples(l_max: int) -> list[tuple[int, int, int]]:
-    return [
-        (left, middle, right)
-        for left in range(1, l_max + 1)
-        for middle in range(left, l_max + 1)
-        for right in range(middle, l_max + 1)
-        if right <= left + middle and (left + middle + right) % 2 == 0
-    ]
-
-
 def _probe_entries(
     degrees: tuple[int, int, int], ranks: list[int], *, dtype: torch.dtype | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    widths = [ranks[degree - 1] for degree in degrees]
-    entries: list[tuple[int, int, int]] = []
-    scales: list[float] = []
-    if degrees[0] == degrees[2]:
-        for entry in combinations_with_replacement(range(widths[0]), 3):
-            multiplicity = factorial(3)
-            for value in set(entry):
-                multiplicity //= factorial(entry.count(value))
-            entries.append(entry)
-            scales.append(sqrt(float(multiplicity)))
-    elif degrees[0] == degrees[1]:
-        for first, second in combinations_with_replacement(range(widths[0]), 2):
-            for third in range(widths[2]):
-                entries.append((first, second, third))
-                scales.append(1.0 if first == second else sqrt(2.0))
-    elif degrees[1] == degrees[2]:
-        for first in range(widths[0]):
-            for second, third in combinations_with_replacement(range(widths[1]), 2):
-                entries.append((first, second, third))
-                scales.append(1.0 if second == third else sqrt(2.0))
-    else:
-        for first in range(widths[0]):
-            for second in range(widths[1]):
-                for third in range(widths[2]):
-                    entries.append((first, second, third))
-                    scales.append(1.0)
+    entries, scales = probe_entries(degrees, ranks)
     return torch.tensor(entries, dtype=torch.long), torch.tensor(scales, dtype=dtype)
 
 

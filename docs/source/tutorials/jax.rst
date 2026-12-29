@@ -171,9 +171,9 @@ the energy shift and the scale shared by energy and forces.
 Choose a representation
 -----------------------
 
-The same training command accepts seven native JAX representations. Set
+The same training command accepts eight native JAX representations. Set
 ``model/representation`` to ``painn``, ``mace``, ``nequip``, ``mtp``, ``nep``,
-``allegro`` or ``esen``. For example, the following commands train MACE
+``dpa4c``, ``dpa4c_small``, ``allegro`` or ``esen``. For example, the following commands train MACE
 and NequIP on the same 16 training structures.
 
 .. code-block:: bash

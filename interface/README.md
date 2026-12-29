@@ -201,7 +201,7 @@ graph on device and shares arrays with [JAX through DLPack](https://docs.jax.dev
 A requested global energy still returns to the host as a scalar.
 
 See [training and checkpoint requirements](../docs/jax.md#run-a-jax-model-in-lammps)
-for the seven supported families and the LiFePO₄ walkthrough.
+for the supported families and the LiFePO₄ walkthrough.
 
 ### Native CUDA and Torch executors
 
