@@ -11,6 +11,7 @@ from .._ops import (
     TensorProduct,
 )
 from .base import Interaction
+from .mace_cueq import indexed_messages
 from ..utils import (
     tp_out_irreps_with_instructions,
     linear_out_irreps,
@@ -62,8 +63,24 @@ class EquivariantProductBasisBlock(torch.nn.Module):
         return self.linear(node_feats)
 
 
+class _MACEInteraction(Interaction):
+    def _messages(self, nodes, edges, radial, harmonics):
+        # Scripted deployments and other equivariant backends retain the
+        # ordinary gather, product and scatter with the same parameter keys.
+        if not torch.jit.is_scripting():
+            if (nodes.is_cuda and not torch.jit.is_tracing()
+                    and getattr(self.conv_tp, "method", None) == "uniform_1d"):
+                messages = indexed_messages(self.conv_tp, self.conv_tp_weights, nodes, edges, radial, harmonics)
+                if messages is not None:
+                    return messages
+        weights = self.conv_tp_weights(radial)
+        messages = self.conv_tp(nodes[edges[:, 0]], harmonics, weights)
+        out = messages.new_zeros((nodes.shape[0], messages.shape[1]))
+        return scatter_add(messages, edges[:, 1], dim=0, out=out)
+
+
 @compile_mode("script")
-class RealAgnosticInteractionBlock(Interaction):
+class RealAgnosticInteractionBlock(_MACEInteraction):
     def __init__(
         self,
         irreps_in,
@@ -134,20 +151,7 @@ class RealAgnosticInteractionBlock(Interaction):
         edge_diff_embedding,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         node_feat = self.linear_up(node_feat)
-        
-        tp_weights = self.conv_tp_weights(edge_dist_embedding)
-        edge_feat = self.conv_tp(
-            node_feat[edge_idx[:, 0]],
-            edge_diff_embedding,
-            tp_weights,
-        ) # [n_edges, irreps]
-
-        out_feat = torch.zeros(
-            (node_feat.shape[0], edge_feat.shape[1]),
-            device=edge_feat.device,
-            dtype=edge_feat.dtype,
-        )
-        node_feat = scatter_add(edge_feat, edge_idx[:, 1], dim=0, out=out_feat) # [n_nodes, irreps]， message
+        node_feat = self._messages(node_feat, edge_idx, edge_dist_embedding, edge_diff_embedding)
 
         node_feat = self.linear(node_feat)
         node_feat = node_feat / self.avg_num_neighbors
@@ -170,7 +174,7 @@ class RealAgnosticInteractionBlock(Interaction):
 
 
 @compile_mode("script")
-class RealAgnosticResidualInteractionBlock(Interaction):
+class RealAgnosticResidualInteractionBlock(_MACEInteraction):
     def __init__(
         self,
         irreps_in, 
@@ -244,19 +248,7 @@ class RealAgnosticResidualInteractionBlock(Interaction):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:      
         sc = self.skip_tp(node_feat, node_attr)
         node_feat = self.linear_up(node_feat)
-        tp_weights = self.conv_tp_weights(edge_dist_embedding)
-
-        edge_feat = self.conv_tp(
-            node_feat[edge_idx[:, 0]],
-            edge_diff_embedding,
-            tp_weights,
-        )
-        out_feat = torch.zeros(
-            (node_feat.shape[0], edge_feat.shape[1]),
-            device=edge_feat.device,
-            dtype=edge_feat.dtype,
-        )
-        node_feat = scatter_add(edge_feat, edge_idx[:, 1], dim=0, out=out_feat)
+        node_feat = self._messages(node_feat, edge_idx, edge_dist_embedding, edge_diff_embedding)
         node_feat = self.linear(node_feat) / self.avg_num_neighbors
         
         return (self.reshape(node_feat), sc)
@@ -300,21 +292,8 @@ class RealAgnosticDensityInteractionBlock(RealAgnosticInteractionBlock):
         edge_diff_embedding,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         node_feat = self.linear_up(node_feat)
-
-        tp_weights = self.conv_tp_weights(edge_dist_embedding)
+        node_feat = self._messages(node_feat, edge_idx, edge_dist_embedding, edge_diff_embedding)
         edge_density = torch.tanh(self.density_fn(edge_dist_embedding) ** 2)
-        edge_feat = self.conv_tp(
-            node_feat[edge_idx[:, 0]],
-            edge_diff_embedding,
-            tp_weights,
-        )
-
-        out_feat = torch.zeros(
-            (node_feat.shape[0], edge_feat.shape[1]),
-            device=edge_feat.device,
-            dtype=edge_feat.dtype,
-        )
-        node_feat = scatter_add(edge_feat, edge_idx[:, 1], dim=0, out=out_feat)
         density = torch.zeros(
             (node_feat.shape[0], edge_density.shape[1]),
             device=edge_density.device,
@@ -363,20 +342,8 @@ class RealAgnosticDensityResidualInteractionBlock(RealAgnosticResidualInteractio
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         sc = self.skip_tp(node_feat, node_attr)
         node_feat = self.linear_up(node_feat)
-        tp_weights = self.conv_tp_weights(edge_dist_embedding)
+        node_feat = self._messages(node_feat, edge_idx, edge_dist_embedding, edge_diff_embedding)
         edge_density = torch.tanh(self.density_fn(edge_dist_embedding) ** 2)
-
-        edge_feat = self.conv_tp(
-            node_feat[edge_idx[:, 0]],
-            edge_diff_embedding,
-            tp_weights,
-        )
-        out_feat = torch.zeros(
-            (node_feat.shape[0], edge_feat.shape[1]),
-            device=edge_feat.device,
-            dtype=edge_feat.dtype,
-        )
-        node_feat = scatter_add(edge_feat, edge_idx[:, 1], dim=0, out=out_feat)
         density = torch.zeros(
             (node_feat.shape[0], edge_density.shape[1]),
             device=edge_density.device,
