@@ -122,9 +122,10 @@ def test_exchange_only_owned_rows_and_truncate_after_sum(initial_ghosts):
 
 @pytest.fixture
 def fused_cuda(cuda_guard, monkeypatch):
-    pytest.importorskip("triton")
+    if not painn._cuda_build.available():
+        pytest.importorskip("triton")
     if torch.cuda.get_device_capability()[0] < 8:
-        pytest.skip("Triton fusion requires compute capability 8.0 or newer")
+        pytest.skip("PaiNN fusion requires compute capability 8.0 or newer")
     monkeypatch.setenv("CURATOR_PAINN_FUSED", "1")
 
 

@@ -1,17 +1,25 @@
-"""Optional PaiNN message fusion for eager inference.
+"""Optional PaiNN message fusion for CUDA.
 
-With CURATOR_PAINN_FUSED=1, eligible FP32 CUDA inputs use Triton for the
+With CURATOR_PAINN_FUSED=1, eligible FP32 inputs use CUDA kernels for the
 message sum and first derivatives. A differentiable Torch pullback supports
-higher derivatives. Training and TorchScript bypass this module.
+higher derivatives. Torch keeps its Triton path on hosts without nvcc.
 """
 
-import os
 from functools import lru_cache
+import os
 
-import torch
+from .. import _cuda_build
+
+
+def _supported_shape(nodes, edges, width):
+    """The shared launcher packs three gates per feature and four output components."""
+    return (0 < width <= 3 * 256 and width % 3 == 0
+            and 0 < nodes * 4 * (width // 3) < 2**31 and 0 < edges * width < 2**31)
 
 
 def reference_painn_messages(scalar, vector, weight, unit, edges):
+    import torch
+
     features = scalar.shape[1] // 3
     center, neighbor = edges[:, 0], edges[:, 1]
     state_gate, edge_gate, scalar_message = (
@@ -29,6 +37,8 @@ def reference_painn_messages(scalar, vector, weight, unit, edges):
 
 
 def _reference_backward(scalar, vector, weight, unit, edges, gradient, needed):
+    import torch
+
     features = scalar.shape[1] // 3
     center, neighbor = edges[:, 0], edges[:, 1]
     scalar_gradient = gradient[center, :features]
@@ -63,6 +73,9 @@ def _reference_backward(scalar, vector, weight, unit, edges, gradient, needed):
 
 @lru_cache(maxsize=1)
 def _kernels():
+    if _cuda_build.available():
+        from . import _cuda
+        return _cuda
     try:
         from . import _triton
     except ImportError:
@@ -72,7 +85,9 @@ def _kernels():
 
 def can_fuse_painn_messages(scalar, vector, weight, unit, edges):
     """Only launch the optional kernels on supported eager CUDA inputs."""
-    if os.environ.get("CURATOR_PAINN_FUSED") != "1" or not scalar.is_cuda or torch.version.cuda is None:
+    import torch
+
+    if os.getenv("CURATOR_PAINN_FUSED") != "1" or not scalar.is_cuda or torch.version.cuda is None:
         return False
     if torch.jit.is_tracing() or torch.are_deterministic_algorithms_enabled() or torch.is_autocast_enabled():
         return False
@@ -82,7 +97,7 @@ def can_fuse_painn_messages(scalar, vector, weight, unit, edges):
         return False
     if getattr(getattr(torch.autograd, "forward_ad", None), "_current_level", -1) >= 0:
         return False
-    if not edges.shape[0] or not scalar.shape[0] or not 0 < scalar.shape[1] // 3 <= 256:
+    if not _supported_shape(scalar.shape[0], edges.shape[0], scalar.shape[1]):
         return False
     if edges.dtype not in (torch.int32, torch.int64) or edges.device != scalar.device or edges.layout != torch.strided:
         return False
@@ -96,24 +111,6 @@ def can_fuse_painn_messages(scalar, vector, weight, unit, edges):
             and not torch.cuda.is_current_stream_capturing()
             and _kernels() is not None
         )
-
-
-class _FusedMessages(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, scalar, vector, weight, unit, edges):
-        ctx.save_for_backward(scalar, vector, weight, unit, edges)
-        output = scalar.new_zeros((scalar.shape[0], 4 * (scalar.shape[1] // 3)))
-        with torch.cuda.device(scalar.device):
-            _kernels().forward(scalar, vector, weight, unit, edges, output)
-        return output
-
-    @staticmethod
-    def backward(ctx, gradient):
-        inputs = ctx.saved_tensors
-        if torch.is_grad_enabled():
-            return _reference_backward(*inputs, gradient, ctx.needs_input_grad)
-        with torch.cuda.device(gradient.device):
-            return _kernels().backward(*inputs, gradient, ctx.needs_input_grad)
 
 
 def fused_painn_messages(scalar, vector, weight, unit, edges, *, fallback=reference_painn_messages):
@@ -130,7 +127,24 @@ def fused_painn_messages(scalar, vector, weight, unit, edges, *, fallback=refere
         raise ValueError("PaiNN fusion expects node (N,3F), edge weights (E,3F), unit vectors (E,3), and indices (E,2).")
     if not can_fuse_painn_messages(scalar, vector, weight, unit, edges):
         return fallback(scalar, vector, weight, unit, edges)
+    from ._torch import _FusedMessages
+
     return _FusedMessages.apply(
         scalar.contiguous(), vector.contiguous(), weight.contiguous(),
         unit.contiguous(), edges.contiguous(),
     )
+
+
+def try_jax_messages(scalar, vector, weight, unit, center, neighbor):
+    """Return reduced scalar and vector increments or defer to native JAX."""
+    if os.getenv("CURATOR_PAINN_FUSED") != "1":
+        return None
+    import jax
+
+    # Keep the baseline JAX implementation available on older installations.
+    if not hasattr(jax, "ffi"):
+        return None
+    from . import _jax
+
+    inputs = scalar, vector, weight, unit, center, neighbor
+    return _jax.messages(*inputs) if _jax.supported(*inputs) else None
