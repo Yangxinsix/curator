@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from curator.native.painn import try_jax_messages
+
 from .. import ops
 from ..distributed import exchange_nodes
 
@@ -103,11 +105,17 @@ class PaiNN:
                 s, v = exchange_nodes(batch, (s, v))
             msg = f"message_layers.{i}"
             filters = linear(f"{msg}.filter_layer", basis) * envelope
-            message = mlp(f"{msg}.scalar_message_mlp", s)[neighbor] * filters
-            gv, ge, ds = jnp.split(message, 3, axis=-1)
-            dv = gv[:, None] * v[neighbor] + ge[:, None] * direction[:, :, None]
-            s = s.at[center].add(ds)
-            v = v.at[center].add(dv)
+            scalar = mlp(f"{msg}.scalar_message_mlp", s)
+            reduced = try_jax_messages(scalar, v, filters, direction, center, neighbor)
+            if reduced is None:
+                message = scalar[neighbor] * filters
+                gv, ge, ds = jnp.split(message, 3, axis=-1)
+                dv = gv[:, None] * v[neighbor] + ge[:, None] * direction[:, :, None]
+                s = s.at[center].add(ds)
+                v = v.at[center].add(dv)
+            else:
+                ds, dv = reduced
+                s, v = s + ds, v + dv
 
             update = f"update_layers.{i}"
             u = linear(f"{update}.update_U", v)

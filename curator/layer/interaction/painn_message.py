@@ -82,12 +82,8 @@ class PainnMessage(Interaction):
             return None
         if hasattr(getattr(torch, "compiler", None), "is_compiling") and torch.compiler.is_compiling():
             return None
-        try:
-            from curator.native.painn import fused_painn_messages
-        except ImportError as exc:
-            if exc.name == "curator.native._neighbors":
-                return None
-            raise
+        from curator.native.painn import fused_painn_messages
+
         return fused_painn_messages(
             node_scalar, node_vector, filter_weight, direction, edge_idx,
             fallback=self._sum_messages,
