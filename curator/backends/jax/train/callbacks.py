@@ -61,6 +61,12 @@ def resolve(trainer):
     return result
 
 
+def projection_dtype(precision):
+    """Keep validation and config inspection independent of JAX imports."""
+    return {"bf16-mixed": "bfloat16", "bf16": "bfloat16", "16-mixed": "float16",
+            "16": "float16"}.get(str(precision))
+
+
 def settings(cfg, callbacks):
     """Keep the v2 checkpoint identity for the original default policies."""
     task, trainer = cfg["task"], cfg["trainer"]
@@ -88,6 +94,11 @@ def settings(cfg, callbacks):
         "lr_threshold": scheduler.get("threshold", 1e-4),
         "min_lr": scheduler.get("min_lr", 0.),
     }
+    compute_dtype = projection_dtype(trainer.get("precision"))
+    if compute_dtype:
+        # Only mixed runs add to the checkpoint identity. Existing full
+        # precision checkpoints retain their original step settings.
+        options["step"]["compute_dtype"] = compute_dtype
     # Epoch and eligible validation coincide in the JAX loop. Keep the old
     # settings for these schedules so existing checkpoints can still resume.
     if task.get("scheduler_interval") == "step":

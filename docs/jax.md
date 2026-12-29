@@ -330,6 +330,12 @@ Each manual `jax.buckets` item gives the total graph, atom and directed-edge cap
 
 By default the per-atom energy shift and force RMS are computed on training labels only. The energy scale also scales conservative forces. The loss averages squared per-atom energy errors over valid structures and squared force errors over valid Cartesian components, in standardized units. The default objective weights are 1 and 100. Optional nonnegative `atoms.info["weight"]` multiplies sample contributions to the numerator. Missing targets, non-finite reference components and padding contribute neither error nor count. Batches without active labels leave AdamW and EMA untouched. Use `jax.dtype=float64` for precision checks.
 
+### Mixed precision during training
+
+Use `jax.dtype=float32` with `trainer.precision=bf16-mixed` or
+`trainer.precision=16-mixed` for [mixed-precision projections](jax-mixed-precision.md).
+Validation and export read the master weights at their saved precision.
+
 ### Periodic coordinates and GPU precision
 
 For FP32 runs the collator folds periodic coordinates in FP64 and adjusts

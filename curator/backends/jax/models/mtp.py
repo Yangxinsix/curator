@@ -174,5 +174,9 @@ class MTP(Descriptor):
         second = first[:, :, :, None] * vector[:, None, None, :]
         descriptor = _invariants(self._basis[0], scalar, moments(first), moments(second))
         weights = params["readout.linear_coefficients"][types]
-        atomic = jnp.sum(descriptor * weights, axis=1) + params["readout.atomic_bias"][types]
+        if "_projection" in batch:
+            values = batch["_projection"](descriptor[:, None, :], weights[:, :, None])[:, 0, 0]
+        else:
+            values = jnp.sum(descriptor * weights, axis=1)
+        atomic = values + params["readout.atomic_bias"][types]
         return jnp.where(batch["node_mask"], atomic, 0.0)

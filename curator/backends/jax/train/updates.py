@@ -8,9 +8,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..tasks.objectives import active, counts, objective, reduce_loss
-from .optim import advance
-from .step import make_step
+from ..tasks.objectives import active, counts, reduce_loss
+from .step import finish_update, loss_gradients, make_step
 
 
 def _local_devices(devices):
@@ -51,7 +50,7 @@ def _add(left, right):
 
 
 def make_update(model, calibration, weights, tx, *, targets=None, devices=1,
-                clip=10., decay=.995, use_num_updates=True):
+                clip=10., decay=.995, use_num_updates=True, compute_dtype=None):
     """Build a host callable taking one list of microbatches per optimizer step.
 
     Counts require only labels. Computing them for the whole window first makes
@@ -64,23 +63,21 @@ def make_update(model, calibration, weights, tx, *, targets=None, devices=1,
         if len(weights) != len(targets):
             raise ValueError("Expected one loss weight per target")
         weights = {target.name: weight for target, weight in zip(targets, weights)}
-    options = dict(clip=clip, decay=decay, use_num_updates=use_num_updates)
+    options = dict(clip=clip, decay=decay, use_num_updates=use_num_updates, compute_dtype=compute_dtype)
     single = make_step(model, calibration, weights, tx, targets=targets, return_active=True, **options)
 
     @jax.jit
     def inspect_labels(batch):
         return counts(batch, weights, targets), active(batch, weights, targets)
 
-    def loss(params, batch, denominators):
-        _, totals = objective(model, params, batch, calibration, weights, targets)
-        return reduce_loss({**totals, **denominators}, weights), totals
+    gradients_for = loss_gradients(model, calibration, weights, targets, compute_dtype)
 
-    def differentiate(params, batch, denominators):
-        (_, totals), grads = jax.value_and_grad(loss, has_aux=True)(params, batch, denominators)
+    def differentiate(params, batch, denominators, scale):
+        (_, totals), grads = gradients_for(params, batch, denominators, scale)
         return grads, totals
 
-    def replica(params, batch, denominators, enabled):
-        parts = differentiate(params, batch, denominators)
+    def replica(params, batch, denominators, enabled, scale):
+        parts = differentiate(params, batch, denominators, scale)
         masked = jax.tree.map(lambda x: jnp.where(enabled, x, 0), parts)
         return jax.lax.psum(masked, "replica")
 
@@ -88,18 +85,18 @@ def make_update(model, calibration, weights, tx, *, targets=None, devices=1,
         local = jax.jit(differentiate)
     else:
         parallel = jax.pmap(replica, axis_name="replica", devices=devices,
-                            in_axes=(None, 0, None, 0), out_axes=None)
+                            in_axes=(None, 0, None, 0, None), out_axes=None)
 
     @jax.jit
-    def finish(params, ema, state, grads, totals, lr, step, used):
-        result = advance(tx, params, ema, state, grads, lr, step, used, **options)
-        return *result, reduce_loss(totals, weights), totals, used
+    def finish(params, ema, state, grads, totals, lr, step, used, scale):
+        return finish_update(tx, params, ema, state, grads, lr, step, used,
+                             reduce_loss(totals, weights), totals, scale, **options)
 
-    def update(params, ema, state, batches, lr, step):
+    def update(params, ema, state, batches, lr, step, scale=None):
         if not batches:
             raise ValueError("A JAX update requires at least one microbatch")
         if len(devices) == 1 and len(batches) == 1:
-            return single(params, ema, state, batches[0], lr, step)
+            return single(params, ema, state, batches[0], lr, step, scale)
 
         denominators, used = inspect_labels(batches[0])
         for batch in batches[1:]:
@@ -110,13 +107,13 @@ def make_update(model, calibration, weights, tx, *, targets=None, devices=1,
         parts = None
         if len(devices) == 1:
             for batch in batches:
-                gradients = local(params, batch, denominators)
+                gradients = local(params, batch, denominators, scale)
                 parts = gradients if parts is None else _add(parts, gradients)
         else:
             for batch, enabled in _replica_batches(batches, len(devices)):
-                reduced = parallel(params, batch, denominators, enabled)
+                reduced = parallel(params, batch, denominators, enabled, scale)
                 gradients = jax.device_put(reduced, devices[0])
                 parts = gradients if parts is None else _add(parts, gradients)
-        return finish(params, ema, state, *parts, lr, step, used)
+        return finish(params, ema, state, *parts, lr, step, used, scale)
 
     return update

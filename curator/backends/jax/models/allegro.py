@@ -9,6 +9,7 @@ consume the external Allegro checkpoints, hooks or atomwise feature head.
 
 from dataclasses import dataclass
 import math
+from operator import matmul
 
 import jax
 import jax.numpy as jnp
@@ -77,9 +78,10 @@ class Allegro(EquivariantPotential):
     def atomic_energy(self, params, batch, positions):
         center, neighbor, radial, envelope, harmonics = self.geometry(batch, positions)
         types, known = self.atom_types(batch)
+        project = batch.get("_projection", matmul)
         embedding = params["embedding.weight"][types]
         pair = jnp.concatenate([embedding[center], embedding[neighbor], radial], axis=1)
-        latent = mlp(params, "pair", pair, self.radial_mlp_depth)
+        latent = mlp(params, "pair", pair, self.radial_mlp_depth, project=project)
         c = self.num_features
 
         def expand(weights, ell):
@@ -90,12 +92,12 @@ class Allegro(EquivariantPotential):
                 values, center, num_segments=types.shape[0]
             )
 
-        initial = latent @ params["initial.weight"]
+        initial = project(latent, params["initial.weight"])
         tensors = {key: expand(initial, key[0]) for key in self._harmonic_irreps}
         for prefix, paths, remaining in self._layers():
             # Both uses of an edge in a summation (density and pair energy)
             # receive the smooth cutoff, including when the MLP has a bias.
-            weights = (latent @ params[f"{prefix}.environment.weight"]) * envelope
+            weights = project(latent, params[f"{prefix}.environment.weight"]) * envelope
             environment = [
                 aggregate(expand(weights, ell))[center] for ell in range(self.lmax + 1)
             ]
@@ -106,7 +108,7 @@ class Allegro(EquivariantPotential):
                     for source, ell in terms
                 ], axis=1)
             invariants = jnp.concatenate([latent, products[SCALAR][:, :, 0]], axis=1)
-            delta = mlp(params, f"{prefix}.latent", invariants, depth=1)
+            delta = mlp(params, f"{prefix}.latent", invariants, depth=1, project=project)
             latent = (latent + delta) / math.sqrt(2)
             if remaining:
                 tensors = {
@@ -114,7 +116,7 @@ class Allegro(EquivariantPotential):
                     for key, x in products.items()
                 }
 
-        pair_energy = mlp(params, "readout.edge", latent, depth=1) * envelope
+        pair_energy = mlp(params, "readout.edge", latent, depth=1, project=project) * envelope
         energy = aggregate(pair_energy[:, 0]) + params["readout.atomic.bias"][types]
         return self.mask_energy(energy, batch, known)
 
