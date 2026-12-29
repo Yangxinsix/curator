@@ -1,4 +1,4 @@
-"""Isolated dummy graphs for flat batches, adapted from curator-velm@021f44e."""
+"""Isolated dummy graphs for flat batches."""
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass

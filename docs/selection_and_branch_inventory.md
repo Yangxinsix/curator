@@ -99,16 +99,13 @@ The ten remaining paths fall into four groups.
   attributes. Validate each provider against its actual package before
   relying on its internals for readout gradients.
 
-## Native models, LAMMPS and ACVR
+## Native models and LAMMPS
 
 | Source | Scope | Checks | Omission and fallback |
 | --- | --- | --- | --- |
 | LAMMPS `4d7e364` | MTP and NEP references, optional CUDA derivatives and CDESC | Current `test_mtp_backend.py`, `test_nep_backend.py`, `test_cdesc.py` and [descriptor benchmarks](../scripts/benchmarks/README.md) | Keep the Torch reference and validate CUDA on each target device. |
 | LAMMPS `4d7e364` | ACE, CACE, DPA4C Nano and Small, native training and inference | Current `test_cluster_backends.py`, `test_dpa4c_backend.py`, `test_descriptor_workflows.py` and `test_lammps_descriptor_cuda.py` | [DPA4C Small](dpa4c.md) supports ML-IAP and TorchScript packages. The native CDESC profile covers Nano. |
-| LAMMPS `4d7e364` | Model packages, pressure, host MPI and fused PaiNN | Current `test_lammps_package.py`, `test_lammps_executable.py`, `test_lammps_mpi.py`, `test_painn_fused.py` | [Supported executors](../interface/README.md) cover local models. Single-node CUDA MPI support is restricted to the documented executors. QEq, KSpace and ACVR deployments remain separate. |
-| ACVR v1 `99e1462` | Experimental conditioned datasets, joint losses, charge constraints, q-EFA, variational and phonon response | Source `test_acvr_condition_inputs.py`, `test_acvr_joint_loss.py`, `test_acvr_periodic_charge_oracle.py`, `test_efa_periodic.py`, `test_acvr_implicit_backward.py`, `test_acvr_phonon_response.py` | Keep training lifecycle, boundaries and calibration with v1. Dataset conventions and finite differences are candidates for independent reuse. |
-| Directional ACVR `e9feb28` | Deployment archive and four root charge, proposal and Ewald changes | Source `experiments/dpa4c_directional_20261117/src/experiments/dpa4c_directional/check_transport.py` | Preserve its manifest and input hashes. Reproduction also needs the original data, split, checkpoint and environment. |
-| Curator VELM ACVR v2 `a8de2bc` | Comparison for data, batching and native operators. Experimental Green functions, solver, response, resume and ML-IAP | Source `test_acvr_v2_data.py`, `test_acvr_v2_green.py`, `test_acvr_v2_solver.py`, `test_acvr_v2_response.py`, `test_acvr_v2_training_e2e.py`, `test_acvr_v2_mliap.py` | Keep the v2 solver, residual thresholds, boundary conditions and checkpoint format together. Avoid mixing v1 and v2 calibration. |
+| LAMMPS `4d7e364` | Model packages, pressure, host MPI and fused PaiNN | Current `test_lammps_package.py`, `test_lammps_executable.py`, `test_lammps_mpi.py`, `test_painn_fused.py` | [Supported executors](../interface/README.md) cover local models. Single-node CUDA MPI support is restricted to the documented executors. QEq and KSpace deployments remain separate. |
 
 The [descriptor presets](descriptor_training.md) use 6 Å for DPA4C and
 5 Å for the other families. Override `data.cutoff` explicitly when loading a
