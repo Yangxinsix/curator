@@ -29,12 +29,13 @@ class JaxCalculator(Calculator):
 
     implemented_properties = ["energy", "free_energy", "forces", "stress"]
 
-    def __init__(self, model, *, device=None, raw=False, domain=None, neighbor_backend="auto", **kwargs):
+    def __init__(self, model, *, device=None, raw=False, domain=None, neighbor_backend="auto",
+                 wrapper_backend=None, **kwargs):
         super().__init__(**kwargs)
         self.device = _device(device)
         self._cuda_neighbors = use_cuda_neighbors(neighbor_backend, cuda_device=self.device.platform == "gpu")
         with jax.default_device(self.device):
-            self.model, self.params, self.calibration, info = load_model(model, raw=raw)
+            self.model, self.params, self.calibration, info = load_model(model, raw=raw, backend=wrapper_backend)
         self.dtype = info["dtype"]
         self.spec = info["model"]
         names = self.spec.get("domains", ["default"])

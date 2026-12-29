@@ -53,7 +53,7 @@ def _is_hydra_args(args: List[str]) -> bool:
     # Values such as best_epoch=4.ckpt and adapter:resource?key=value belong
     # to the explicit option or positional argument that precedes them.
     flags = {
-        "-h", "--help", "--domain", "--properties", "--training-backend",
+        "-h", "--help", "--domain", "--properties", "--training-backend", "--wrapper-backend",
         "-d", "--data", "-m", "--model", "--device", "--out", "--no-plot",
         "--save-data", "--batch-size", "--num-workers", "--pin-memory",
         "--benchmark", "--benchmark-warmup-batches",
@@ -80,6 +80,7 @@ def _parse_args(args):
     parser.add_argument("-d", "--data", dest="datapath", nargs="+", help="Dataset path(s)")
     parser.add_argument("-m", "--model", dest="model_path", nargs="+", help="Model checkpoint or run directory path(s)")
     parser.add_argument("--training-backend", choices=["torch", "jax"], default="torch")
+    parser.add_argument("--wrapper-backend", choices=["auto", "e3nn", "cueq"], help="JAX MACE tensor products")
     parser.add_argument("--domain", help="Readout name for a multi-domain JAX model")
     parser.add_argument("--properties", nargs="+", help="JAX observables to evaluate")
     parser.add_argument("--compilation-cache-dir", help="Trusted local directory for the persistent JAX cache")
@@ -112,6 +113,8 @@ def evaluate_main(argv: Optional[List[str]] = None):
     options = _parse_args(args)
 
     def execute():
+        if options.training_backend != "jax" and options.wrapper_backend:
+            raise ValueError("--wrapper-backend requires --training-backend jax")
         if options.training_backend != "jax" and (options.domain or options.properties):
             raise ValueError("--domain and --properties require --training-backend jax")
         if options.training_backend != "jax" and (options.compilation_cache_dir is not None
@@ -120,6 +123,7 @@ def evaluate_main(argv: Optional[List[str]] = None):
                              "require --training-backend jax")
         config = {
             "training_backend": options.training_backend,
+            "wrapper": {"backend": options.wrapper_backend},
             "jax": {
                 "domain": options.domain, "properties": options.properties or [],
                 "compilation_cache_dir": options.compilation_cache_dir,

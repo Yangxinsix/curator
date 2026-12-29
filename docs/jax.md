@@ -184,7 +184,7 @@ engineering variants and [node-feature or auxiliary force distillation](torch-di
 For charge labels, JAX accepts `model=qeq task/outputs=energy_force_charge`.
 The [Torch stationarity preset](charge-supervision.md) uses a different residual definition.
 
-Use the corresponding JAX checkpoint for each model. MACE and NequIP use their own parameter layouts. The Allegro and eSEN selectors train native implementations from scratch and accept JAX weights. External Torch backbones, hooks, FairChem weights and third-party checkpoints are unsupported. Set `jax.dtype=float64` for precision checks. Leave `wrapper.backend`, `compile` and `deploy_model` at their JAX defaults.
+Use the corresponding JAX checkpoint for each model. MACE and NequIP use their own parameter layouts. The Allegro and eSEN selectors train native implementations from scratch and accept JAX weights. External Torch backbones, hooks, FairChem weights and third-party checkpoints are unsupported. Set `jax.dtype=float64` for precision checks. Leave `compile` and `deploy_model` at their JAX defaults. For MACE, [optional cuEquivariance operators](jax-mace.md) can be selected with `wrapper.backend`.
 
 ## Train stress, virial or charges
 

@@ -96,6 +96,16 @@ def restore(path, model, dtype, tx=None, *, raw=False):
         return params, ema, jax.tree.unflatten(tree, slots)
 
 
+def _model_identity(spec):
+    """MACE operator choice does not affect its parameters or optimizer slots."""
+    if not isinstance(spec, dict) or spec.get("name") != "mace":
+        return spec
+    wrapper = spec.get("wrapper")
+    if isinstance(wrapper, dict):
+        wrapper = {k: v for k, v in wrapper.items() if k != "backend"} or None
+    return dict(spec, wrapper=wrapper)
+
+
 def verify_resume(saved, identity):
     """Compare data order, model, targets and optimizer before restoring slots."""
     if saved.get("weights_only") or "progress" not in saved:
@@ -127,5 +137,8 @@ def verify_resume(saved, identity):
     if "reporting" not in saved and "min_epochs" in identity.get("settings", {}):
         saved["settings"] = {"min_epochs": identity["settings"]["min_epochs"], **saved["settings"]}
     for key, value in to_jsonable(identity).items():
-        if saved.get(key) != value:
+        previous = saved.get(key)
+        if key == "model":
+            previous, value = _model_identity(previous), _model_identity(value)
+        if previous != value:
             raise ValueError(f"Cannot resume JAX checkpoint: {key} changed")

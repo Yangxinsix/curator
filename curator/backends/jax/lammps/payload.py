@@ -173,6 +173,9 @@ def export_payload(source, path, species=None) -> dict:
         # Build the deployment spec from the actual model. This removes Hydra
         # options, training paths and adapter settings after folding the LoRA.
         rep = asdict(model)
+        if family == "mace":
+            # Select the numerical backend on the target, independent of the weights.
+            rep.pop("backend", None)
         numbers = (rep.pop("species", None) or info["model"].get("species")
                    or info.get("statistics", {}).get("species"))
         trained, requested = _species(numbers, species)

@@ -58,7 +58,8 @@ forces = atoms.get_forces()
 Select `device="cpu"` for CPU execution. GPU neighbor search keeps padded
 edge arrays on the device and checks for overflow. Only the capacity hint
 persists across steps. The calculator ignores training labels in the
-structure. It accepts `atoms.info["total_charge"]` for QEq. Stress requires a cell
-with nonzero volume. The model follows JAX's matrix multiplication
+structure. It accepts `atoms.info["total_charge"]` for QEq and a
+`wrapper_backend` option for [JAX MACE](jax-mace.md). Stress requires a
+cell with nonzero volume. The model follows JAX's matrix multiplication
 precision setting. For CPU and GPU comparisons in FP32, use
 `with jax.default_matmul_precision("highest"):` around both evaluations.
