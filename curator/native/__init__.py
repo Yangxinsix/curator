@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from curator.native._neighbors import neighbor_pairs as _neighbor_pairs
+from .neighbors import NeighborGraph, NeighborRequest, neighbor_list, single_image
 
 
 @dataclass(frozen=True)
@@ -46,27 +46,15 @@ def neighbor_pairs(
     ``num_threads=0`` selects CURATOR's bounded automatic policy. A positive
     value is treated as an upper bound; negative values are invalid.
     """
-    periodic = np.zeros(3, dtype=bool) if pbc is None else np.asarray(pbc, dtype=bool)
-    if periodic.shape != (3,):
-        raise ValueError("pbc must be a length-3 sequence")
-    lattice = None if cell is None else np.ascontiguousarray(cell, dtype=np.float64)
-    if periodic.any():
-        if lattice is None or lattice.shape != (3, 3):
-            raise ValueError("periodic positions require a cell of shape (3, 3)")
-        if not periodic.all():
-            from ase.cell import Cell
+    from ._neighbors import neighbor_pairs as _neighbor_pairs
+    from .neighbors.cpu import geometry
 
-            if np.linalg.matrix_rank(lattice[periodic]) != int(periodic.sum()):
-                raise ValueError("periodic cell vectors must be linearly independent")
-            # Unused lattice rows may be omitted in slab and wire inputs.
-            lattice = lattice.copy()
-            lattice[~periodic] = 0.0
-            lattice = np.ascontiguousarray(Cell(lattice).complete(), dtype=np.float64)
+    positions, lattice, periodic = geometry(positions, cell, pbc)
     result = _neighbor_pairs(
-        np.ascontiguousarray(positions, dtype=np.float64),
+        positions,
         float(cutoff),
         lattice,
-        periodic.tolist(),
+        periodic,
         None if atomic_numbers is None else np.ascontiguousarray(atomic_numbers, dtype=np.int32),
         None if pair_cutoffs is None else np.ascontiguousarray(pair_cutoffs, dtype=np.float64),
         int(num_threads),
@@ -85,4 +73,4 @@ def neighbor_pairs(
     )
 
 
-__all__ = ["NeighborPairs", "neighbor_pairs"]
+__all__ = ["NeighborPairs", "neighbor_pairs", "NeighborGraph", "NeighborRequest", "neighbor_list", "single_image"]

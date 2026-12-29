@@ -46,10 +46,35 @@ class UnitTransform(Transform):
         return data
 
 
+@torch.jit.unused
+def _native_masks(pairs, images, frames):
+    try:
+        from curator.native._neighbors import reverse_masks
+    except ImportError:
+        return None
+    import numpy as np
+    floating = images.is_floating_point()
+    keep, missing = reverse_masks(
+        pairs.long().contiguous().numpy(),
+        images.detach().to(torch.float64 if floating else torch.long).contiguous().numpy(),
+        frames.long().contiguous().numpy(), floating,
+    )
+    return torch.from_numpy(np.frombuffer(keep, np.bool_)), torch.from_numpy(np.frombuffer(missing, np.bool_))
+
+
 def _directed_edge_masks(
     pairs: torch.Tensor, images: torch.Tensor, frames: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Mark first occurrences and missing reverses using exact, per-frame keys."""
+    """Look up first occurrences and reverses using exact, per-frame keys.
+
+    Only external or explicitly reverse-completed graphs need this table.
+    Hashes choose slots, never identity. Both orientations probe together
+    and the smallest supplied row wins when a key appears repeatedly.
+    """
+    if not torch.jit.is_scripting() and pairs.device.type == "cpu":
+        masks = _native_masks(pairs, images, frames)
+        if masks is not None:
+            return masks
     count = pairs.shape[0]
     rows = torch.arange(count, device=pairs.device)
     endpoints = torch.cat((pairs, pairs.flip(1))).long()

@@ -119,3 +119,37 @@ eager dynamic shapes and scalar synchronization for capacity checks.
 Compare end-to-end time, including transfer, on the intended workload.
 For TorchScript or to revert, use the existing precomputed Native graph
 path and remove the optional transform.
+
+## Multiple cutoffs in one traversal
+
+Use the low-level API for a single geometry with multiple independent
+consumers. It accepts NumPy, eager Torch and JAX coordinates. For example,
+a short directed graph and a longer undirected pair list can share a search.
+
+```python
+import numpy as np
+from curator.native import NeighborRequest, neighbor_list
+
+xyz = np.array([[0., 0., 0.], [1., 0., 0.], [3., 0., 0.]])
+short, long = neighbor_list(xyz, [
+    NeighborRequest(1.5, directed=True, csr=True),
+    NeighborRequest(3.5, group_images=True),
+])
+```
+
+Each request has an independent cutoff and optional nearest-neighbor limit
+for directed edges. CSR keeps rows contiguous. Consumers should tolerate
+arbitrary within-row order. The existing CPU loaders retain their stable
+ordering. Use the original coordinates to reconstruct differentiable edge
+vectors as `positions[j] - positions[i] + shifts @ cell`.
+
+On Linux, CUDA sources build lazily with `nvcc` from `CUDA_HOME`, the
+environment or the system toolkit. Builds are cached by source and target
+architecture. Pass static PBC flags and coordinates on the target device.
+The checked GPU path grows buffers on overflow. For CUDA capture or JAX
+JIT, pass explicit positive capacities and `checked=False`. Verify that
+`counts[2]` is zero for every output before using it. Bits 1, 2 and 4
+indicate insufficient capacity, invalid geometry and integer range errors,
+respectively. Only `counts[0]` edges and `counts[1]` groups are valid.
+Keep masked tails out of the model. See `benchmarks/neighbor_graphs.py`
+for correctness checks and separate host and device timings.

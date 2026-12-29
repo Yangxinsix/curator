@@ -42,7 +42,10 @@ def expand_half_edges(i, j, offsets, positions=None, cell=None, max_neighbors=No
     edges = np.concatenate((half, half[:, ::-1])).astype(np.int64, copy=False)
     shifts = np.concatenate((offsets, -offsets)).astype(np.int64, copy=False)
     if max_neighbors is None:
-        order = np.argsort(edges[:, 0], kind="stable")
+        from curator.native.neighbors.csr import csr_layout
+
+        rows = len(positions) if positions is not None else int(edges.max(initial=-1)) + 1
+        _, order = csr_layout(edges[:, 0], rows)
     else:
         pos = positions.astype(np.float64, copy=False)
         delta = pos[half[:, 1]] - pos[half[:, 0]]

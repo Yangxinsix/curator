@@ -88,6 +88,7 @@ setup(
         Extension(
             "curator.native._neighbors",
             sources=["curator/native/neighbors/neighbors.cpp"],
+            depends=["curator/native/neighbors/cpu_search.h", "curator/native/neighbors/csr.h"],
             language="c++",
         )
     ],

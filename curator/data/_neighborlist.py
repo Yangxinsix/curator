@@ -416,7 +416,12 @@ class NativeNeighborList(NeighborListTransform):
                 pos[pair_j].to(torch.float64) - pos[pair_i].to(torch.float64) + shifts
             ).to(dtype)
         edge_diff = torch.cat((forward_diff, -forward_diff), dim=0)
-        edge_order = torch.argsort(edge_idx[:, 0], stable=True)
+        # CPU row assembly is stable, including ties at a neighbor cap.
+        if device.type == "cpu":
+            from curator.native.neighbors.csr import csr_layout
+            _, edge_order = csr_layout(edge_idx[:, 0], len(pos))
+        else:
+            edge_order = torch.argsort(edge_idx[:, 0], stable=True)
         edge_idx = edge_idx[edge_order]
         edge_diff = edge_diff[edge_order]
         outputs = {

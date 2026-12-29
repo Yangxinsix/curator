@@ -10,7 +10,7 @@ import sys
 
 import numpy as np
 
-from curator.native import neighbor_pairs
+from curator.native import NeighborRequest, neighbor_list, neighbor_pairs
 
 
 # This smoke environment has only NumPy. Both optional backends must be
@@ -26,6 +26,9 @@ for resource in (
     "configs/train.yaml", "configs/evaluate.yaml", "_revision.txt",
     "configs/simulator/lammps.yaml", "configs/simulator/engine/lammps.yaml",
     "simulate/engines/lammps/templates/default.in",
+    "native/_cuda_build.py", "native/neighbors/cpu_search.h", "native/neighbors/csr.h",
+    "native/neighbors/csr_cuda.cu", "native/neighbors/neighbor_cuda.h",
+    "native/neighbors/neighbors_cuda.cu", "native/neighbors/ffi.cpp",
     "native/mtp/mtp_cuda.h", "native/nep/nep_cuda.h",
     "native/dual.h", "native/mtp/mtp_math.h", "native/mtp/mtp_cuda.cu", "native/mtp/mtp.cpp",
     "native/nep/nep_math.h", "native/nep/nep_cuda.cu", "native/nep/nep.cpp",
@@ -55,6 +58,10 @@ assert any(module_path.endswith(suffix) for suffix in importlib.machinery.EXTENS
 
 positions = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
 assert neighbor_pairs(positions, 1.0).count == 1
+directed, half = neighbor_list(positions, [NeighborRequest(1., directed=True, csr=True),
+                                           NeighborRequest(.25)])
+np.testing.assert_array_equal(directed.row_ptr, [0, 1, 2])
+assert half.counts.tolist() == [0, 0, 0]
 
 periodic = neighbor_pairs(
     np.zeros((1, 3), dtype=np.float64),
