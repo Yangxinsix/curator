@@ -1,6 +1,8 @@
 from ase.calculators.calculator import Calculator, all_changes
 from curator.data import AseDataReader, Transform
 from curator.utils import load_models
+from curator.data.torch_neighbors import prepared_graph
+from curator.simulate._neighbors import torch_graphs, torch_inputs
 from curator.layer import find_layer_by_name_recursive
 from curator.model import EnsembleModel
 from curator.model.adapter import ASECalculatorAdapter
@@ -10,30 +12,27 @@ import torch
 from typing import Optional, List, Union
 
 class MLCalculator(Calculator):
-    """ ML model calulator used for ASE applications """
+    """Adapt a potential to ASE, selecting a live neighbor backend.
+
+    With the default graph builder, neighbor_backend="auto" uses native CUDA
+    for a supported CUDA model and CPU elsewhere. A custom graph transform
+    remains authoritative. Use "cpu" or "cuda" to request a specific builder.
+    """
     implemented_properties = ["energy", "forces", "stress"]
     def __init__(
         self,
         model: Union[torch.nn.Module, List[str], str, List[torch.nn.Module]],
         cutoff: Optional[float] = None,
         compute_neighbor_list: bool = True,
-        transforms: List[Transform] = [],
+        transforms: Optional[List[Transform]] = None,
         energy_scale: float = 1.0,
         forces_scale: float = 1.0,
         stress_scale: float = 1.0,
         device=None,
+        neighbor_backend: str = "auto",
         **kwargs
     ) -> None:
         super().__init__(**kwargs)
-        """Provide a ML model instance to calculate various atomic properties using ASE.
-        
-        Args:
-            model (torch.nn.Module): ML model 
-            cutoff (float): cutoff radius
-            energy_scale (float, optional): energy scale. Defaults to 1.0.
-            forces_scale (float, optional): forces scale. Defaults to 1.0.
-        """
-        
         model_like = load_models(model, device=device)
         self.model = EnsembleModel(model_like) if len(model_like) > 1 else model_like[0]
         self.model.eval()
@@ -50,9 +49,17 @@ class MLCalculator(Calculator):
             cutoff = find_layer_by_name_recursive(self.model, "r_max")
         if compute_neighbor_list and cutoff is None:
             raise ValueError("Set cutoff explicitly for a model without cutoff or r_max.")
+        transforms = list(transforms or ())
+        self._neighbors, self._device_neighbors = torch_graphs(
+            self.model, self.model_device, cutoff, neighbor_backend,
+            compute=compute_neighbor_list, transforms=transforms,
+        )
         self.ase_data_reader = AseDataReader(
             float(cutoff) if cutoff is not None else None,
-            compute_neighbor_list=compute_neighbor_list, transforms=transforms,
+            compute_neighbor_list=False,
+            transforms=transforms,
+            default_dtype=(parameter.dtype if parameter is not None and parameter.is_floating_point()
+                           else torch.get_default_dtype()),
         )
         self.energy_scale = energy_scale
         self.forces_scale = forces_scale
@@ -94,16 +101,15 @@ class MLCalculator(Calculator):
         # First call original calculator to set atoms attribute
         # (see https://wiki.fysik.dtu.dk/ase/_modules/ase/calculators/calculator.html#Calculator)
         if atoms is not None:
-            self.atoms = atoms.copy()       
+            self.atoms = atoms.copy()
+        self.results = {}
 
         # Convert atoms to model inputs
         model_inputs = self.ase_data_reader(self.atoms)
-        model_inputs = {
-            k: v.to(self.model_device) for (k, v) in model_inputs.items()
-        }
-        
-        # Run model
-        self.results = self._process_results(self.model(model_inputs))
+        model_inputs = torch_inputs(model_inputs, self.model_device, self._neighbors, self._device_neighbors)
+        with prepared_graph(model_inputs):
+            outputs = self.model(model_inputs)
+        self.results = self._process_results(outputs)
 
         # calculate stress if get virial
         if "virial" in self.results and "stress" not in self.results:

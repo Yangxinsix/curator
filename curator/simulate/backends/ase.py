@@ -136,6 +136,7 @@ class AseSimulationBackend(SimulationBackend):
             {
                 "_target_": "curator.simulate.callbacks.calc.CalculatorAssign",
                 "calculator": model_like,
+                "neighbor_backend": case.model.get("neighbor_backend", "auto"),
                 "warmup": True,
                 "require_forces": True,
                 "device": case.device,

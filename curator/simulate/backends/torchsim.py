@@ -181,6 +181,7 @@ class TorchSimSimulationBackend(SimulationBackend):
             "_target_": "curator.interface.torchsim.CuratorTorchSimAdapter",
             "model": model_like,
             "cutoff": case.model.get("cutoff"),
+            "neighbor_backend": case.model.get("neighbor_backend", "auto"),
             "compute_neighbor_list": bool(case.model.get("compute_neighbor_list", True)),
             "transforms": case.model.get("transforms"),
             "device": case.device,

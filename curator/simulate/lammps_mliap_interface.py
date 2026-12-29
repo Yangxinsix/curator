@@ -88,8 +88,10 @@ class _SynchronousExchange:
 
 class LAMMPS_MLIAP(MLIAPUnified):
     """CURATOR integration for LAMMPS using the MLIAP interface."""
+    _runtime_flags = ("_fold_painn", "_fold_local", "_compile_painn", "_message_passing")
+
     def __init__(
-            self, 
+            self,
             model: torch.nn.Module,
             element_types: Optional[List[str]] = None,
             head: Optional[int] = None,
@@ -151,13 +153,15 @@ class LAMMPS_MLIAP(MLIAPUnified):
         # Device choice, timing and local debug directories belong to the
         # LAMMPS process. They must not travel with an exported checkpoint.
         state = self.__dict__.copy()
-        for key in ("config", "initialized", "step", "device", "_fold_painn", "_fold_local", "_message_passing"):
+        for key in ("config", "initialized", "step", "device", *self._runtime_flags):
             state.pop(key, None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         # Also discard stale settings embedded by older exporters.
+        for key in self._runtime_flags:
+            self.__dict__.pop(key, None)
         self.config = CURATORLammpsConfig()
         self.device = torch.device("cpu")
         self.initialized = False
@@ -370,10 +374,20 @@ class LAMMPS_MLIAP(MLIAPUnified):
             # Model copies must finish before the first Kokkos-stream forward.
             torch.cuda.current_stream(device).synchronize()
         # Preserve the PaiNN opt-out for benchmarking the native self exchange.
+        backbone = getattr(self.model, "representation", None)
         self._fold_local = self._message_passing and (
-            not isinstance(getattr(self.model, "representation", None), Painn)
+            not isinstance(backbone, Painn)
             or self.config._get_env_bool("CURATOR_PAINN_SINGLE_RANK", True)
         )
+        self._compile_painn = self.config._get_env_bool("CURATOR_PAINN_COMPILE", False)
+        if self._compile_painn and (
+            type(self) is not LAMMPS_MLIAP or type(backbone) is not Painn
+            or self.scalar_uncertainty_output_keys or self.per_atom_uncertainty_output_keys
+            or any(getattr(module, "kernels", None) for module in self.model.modules())
+            or any(isinstance(module, GradientOutput) and getattr(module, "requires_higher_order", True)
+                   for module in self.model.modules())
+        ):
+            raise RuntimeError("PaiNN compilation requires a standalone PaiNN without uncertainty or Hessians.")
         logging.info(f"CURATOR model initialized on device: {device}")
         self.initialized = True
 
@@ -423,7 +437,9 @@ class LAMMPS_MLIAP(MLIAPUnified):
         tags = getattr(data, "tags", None)
         if tags is None:
             raise ValueError("ML-IAP periodic ghosts require atom tags, a single-rank owner map or halo exchange")
-        tags = torch.as_tensor(tags, dtype=torch.long)
+        tags = torch.as_tensor(tags)
+        if tags.dtype not in (torch.int32, torch.int64):
+            raise ValueError("ML-IAP atom tags must be integers")
         if tags.ndim != 1 or tags.numel() != getattr(data, "ntotal", tags.numel()):
             raise ValueError("ML-IAP requires one atom tag per local and ghost atom")
         ordered, indices = torch.sort(tags[:nlocal])
@@ -478,7 +494,7 @@ class LAMMPS_MLIAP(MLIAPUnified):
         if not natoms:
             data.energy = 0.
             self._write_uncertainties(data, {}, 0)
-            if descriptor or not exchange:
+            if descriptor or not exchange or ranks == 1:
                 return
 
         if not self.initialized:
@@ -500,6 +516,15 @@ class LAMMPS_MLIAP(MLIAPUnified):
                         use_ghost_exchange = False
                         n_ghost = 0
                 batch = self._prepare_batch(data, use_ghost_exchange, owners)
+                if self._compile_painn:
+                    if ranks != 1 or use_ghost_exchange:
+                        raise RuntimeError("PaiNN compilation requires a folded single-rank graph.")
+                    backbone = self.model.representation
+                    if not hasattr(backbone, "_lammps_blocks"):
+                        backbone.compile_lammps_blocks()
+                        for module in self.model.modules():
+                            if isinstance(module, GradientOutput):
+                                module._lammps_release_graph = True
 
             # MPI_Init may grant only the calling thread permission to use
             # the communicator. Keep CUDA autograd's reverse exchanges there.

@@ -256,7 +256,9 @@ Older bridges that provide exchange callbacks without a rank count keep
 using halo exchange. For PaiNN, `CURATOR_PAINN_SINGLE_RANK=0` forces
 self-exchange on Kokkos. The host path still uses atom IDs.
 `CURATOR_PAINN_FUSED=1` independently requests fused message passing on
-supported inputs. Check a reference trajectory before benchmarking.
+supported inputs. For standalone PaiNN, [compile the single-rank tensor
+blocks](../docs/lammps/painn-compile.md) with `CURATOR_PAINN_COMPILE=1`.
+Check a reference trajectory before benchmarking.
 See the [operator map](../docs/code-layout.md) and
 [benchmark commands](../scripts/benchmarks/README.md).
 

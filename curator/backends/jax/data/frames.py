@@ -21,6 +21,14 @@ from .cache import load_cached_frames
 PERIODIC_PACKING_VERSION = 2
 
 
+def total_charge(atoms):
+    """Read an immutable charge value from an ASE scalar or single-element array."""
+    charge = float(np.asarray(atoms.info.get("total_charge", 0.)).item())
+    if not np.isfinite(charge):
+        raise ValueError("total_charge must be finite")
+    return charge
+
+
 @dataclass
 class Frame:
     numbers: np.ndarray
@@ -41,14 +49,12 @@ class Frame:
 
     @classmethod
     def from_atoms(cls, atoms, cutoff, max_neighbors=None, *, domain_id=0, domain_weight=1.,
-                   index=-1, topology=None):
+                   index=-1, topology=None, include_labels=True):
         if topology is None:
             check_geometry(atoms)
-        targets, probes = read_labels(atoms)
-        charge = float(np.asarray(atoms.info.get("total_charge", 0.)).item())
-        if not np.isfinite(charge):
-            raise ValueError("total_charge must be finite")
-        weight = float(np.asarray(atoms.info.get("weight", 1.0)).item())
+        targets, probes = read_labels(atoms) if include_labels else ({}, None)
+        charge = total_charge(atoms)
+        weight = float(np.asarray(atoms.info.get("weight", 1.0)).item()) if include_labels else 1.
         if not np.isfinite(weight) or weight < 0:
             raise ValueError("Frame weight must be finite and nonnegative")
         if not np.isfinite(domain_weight) or domain_weight < 0:

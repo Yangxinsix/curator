@@ -44,6 +44,7 @@ energy with respect to those vectors. LAMMPS scatters the forces and tallies the
 | Operation | Start here | Implementation and boundary |
 |---|---|---|
 | CPU topology | [native_edges](../curator/core/topology.py) | `curator.native.neighbor_pairs` calls [neighbors](../curator/native/neighbors/neighbors.cpp) through the installed `_neighbors` extension. Expand half pairs to directed edges, negate reverse shifts and sort by center. |
+| Live topology | [Torch](../curator/simulate/_neighbors.py) and [JAX](../curator/backends/jax/data/live.py) | [ASE and TorchSim](simulation-neighbors.md) select a neighbor backend and check the capacity of device buffers. |
 | ACE | [Torch formula](../curator/model/ace.py) → [adapter](../curator/model/ace_backend.py) → [CUDA](../curator/native/ace) | Species and radial channels index a neighbor density. Real spherical tensor contractions feed a linear atomic readout. |
 | CACE | [Torch formula](../curator/model/cace.py) → [adapter](../curator/model/cace_backend.py) → [CUDA](../curator/native/cace) | Cartesian monomials, element embeddings and radial mixing produce scalar features. The Torch readout supplies the descriptor gradient. |
 | DPA4C | [Torch formula](../curator/model/dpa4c.py) → [adapter](../curator/model/dpa4c_backend.py) → [CUDA](../curator/native/dpa4c) | [Nano and Small](dpa4c.md) share [angular functions](../curator/model/descriptor/dpa4c.py). Nano exports a compressed radial table. [Small](../curator/model/dpa4c_small.py) uses a separate differentiable CUDA extension. |

@@ -1,5 +1,6 @@
 import torch
 from curator.data import properties, BatchNeighborList
+from curator.data.torch_neighbors import graph_is_current
 from typing import Optional
 
 
@@ -82,6 +83,10 @@ class PairwiseDistance(torch.nn.Module):
         if self.batch_nl is not None:
             default_search = getattr(self, "_default_neighbor_list", False)
             has_graph = properties.edge_idx in data and properties.edge_diff in data
+            prepared = "targets" in data and "masks" in data
+            if not torch.jit.is_scripting():
+                if default_search and has_graph and not prepared:
+                    prepared = graph_is_current(data)
             if "edge_mask" in data:
                 if not default_search:
                     raise ValueError(
@@ -90,10 +95,9 @@ class PairwiseDistance(torch.nn.Module):
                     )
                 if not has_graph:
                     raise ValueError("Padded batches require precomputed edge_idx and edge_diff")
-            elif not (default_search and has_graph and "targets" in data and "masks" in data):
-                # Curator's collator always supplies targets and masks, even
-                # without labels. Respect its graph (including max_neighbors)
-                # but rebuild raw MD inputs, which can still hold stale edges.
+            elif not (default_search and has_graph and prepared):
+                # A collated batch or live calculator owns its fresh topology.
+                # Raw MD dictionaries may retain stale edges after atoms move.
                 data = self.batch_nl(data)
             elif (self.compute_distance_from_R and properties.cell in data
                   and properties.cell_shift not in data and properties.cell_displacements not in data):
