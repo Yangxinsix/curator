@@ -18,7 +18,7 @@ def evaluate(
     model, data, *, device="cpu", out=None, batch_size=8, training_backend="torch",
     domain=None, properties=None, save_data=False, plot_figure=False, num_workers=0,
     pin_memory=False, benchmark=False, benchmark_warmup_batches=3, data_reader=None,
-    compilation_cache_dir=None, compilation_cache_min_compile_time_secs=None,
+    compilation_cache_dir=None, compilation_cache_min_compile_time_secs=None, wrapper_backend=None,
 ) -> dict:
     """Score model predictions against stored labels on one or more dataset paths.
 
@@ -26,6 +26,8 @@ def evaluate(
     a single checkpoint or run directory and an optional domain and properties.
     Omit out for metrics only. With out set, the returned artifact paths identify
     this invocation. Existing evaluation results are never overwritten.
+
+    For JAX MACE, wrapper_backend selects e3nn, cueq or auto at load time.
 
     For JAX, compilation_cache_dir enables a persistent cache in a trusted
     local directory. compilation_cache_min_compile_time_secs sets the minimum
@@ -47,6 +49,7 @@ def evaluate(
         properties = [properties]
     cfg = prepare_config("evaluate", {
         "training_backend": training_backend,
+        "wrapper": {"backend": wrapper_backend},
         "device": str(device),
         "datapath": to_jsonable(data),
         "model_path": to_jsonable(model) if training_backend == "jax" else None,
@@ -141,6 +144,8 @@ def _evaluate(config, *, model, data_reader, persist):
     backend = cfg.training_backend
     if backend not in ("torch", "jax"):
         raise ValueError("training_backend must be torch or jax")
+    if backend != "jax" and OmegaConf.select(cfg, "wrapper.backend") is not None:
+        raise ValueError("wrapper.backend requires training_backend='jax' for evaluation")
     cache_keys = ("compilation_cache_dir", "compilation_cache_min_compile_time_secs")
     if backend != "jax" and any(OmegaConf.select(cfg, f"jax.{key}") is not None for key in cache_keys):
         raise ValueError("compilation_cache_dir and compilation_cache_min_compile_time_secs "

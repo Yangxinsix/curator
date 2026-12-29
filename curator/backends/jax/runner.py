@@ -91,7 +91,12 @@ def _model(cfg):
                  "model.representation.radial_basis.num_basis", "must match num_basis")
     mode, wrapper = cfg.get("finetune", "full"), cfg.get("wrapper") or {}
     _require(mode in ("full", "head_only", "lora"), "finetune", "must be full, head_only or lora")
-    _require(not wrapper.get("backend"), "wrapper.backend", "selects Torch layer implementations")
+    # On transfer or restart the actual model may come from the checkpoint.
+    if wrapper.get("backend") is not None:
+        _require(wrapper["backend"] in ("auto", "cueq", "e3nn"), "wrapper.backend",
+                 "must be auto, cueq or e3nn")
+        _require(name == "mace" or cfg.get("model_path") or cfg.get("jax", {}).get("resume"),
+                 "wrapper.backend", "requires a MACE model")
     _require(wrapper.get("adapter") in (None, "none") or
              (mode == "lora" and wrapper.get("adapter") == "lora"),
              "wrapper.adapter", "requires finetune=lora and the lora adapter")

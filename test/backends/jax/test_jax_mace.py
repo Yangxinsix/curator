@@ -1,5 +1,5 @@
 """O(3), product-basis, padding, and mixed derivative tests for JAX MACE."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 
@@ -36,6 +36,93 @@ def _batch(atoms=9, edges=48):
 def _model():
     return MACE(species=(1, 8), avg_num_neighbors=3., cutoff=3.5, num_interactions=2,
                 num_features=4, lmax=2, num_basis=6, radial_MLP=(8,))
+
+
+def test_cueq_preserves_parameter_and_coordinate_derivatives():
+    pytest.importorskip("cuequivariance_jax")
+    with enable_x64():
+        model = replace(_model(), lmax=1, hidden_degrees=None, correlation=(3, 2))
+        accelerated = replace(model, backend="cueq")
+        assert model.parameter_groups() == accelerated.parameter_groups()
+        assert model.shapes() == accelerated.shapes()
+        params = model.initialize(242, np.float64)
+        batch = _batch()
+        x = batch["positions"]
+        direction = np.random.default_rng(83).normal(size=x.shape)
+
+        def derivatives(backbone):
+            def energy(p, pos):
+                return backbone.energy(p, batch, pos).sum()
+
+            @jax.jit
+            def evaluate(p, pos, v):
+                value, grad = jax.value_and_grad(energy, (0, 1))(p, pos)
+                hv = jax.jvp(jax.grad(lambda r: energy(p, r)), (pos,), (v,))[1]
+
+                def force_loss(weights):
+                    forces = -jax.grad(energy, 1)(weights, pos)
+                    return jax.numpy.square(forces - v).sum()
+
+                return value, grad, hv, jax.grad(force_loss)(p)
+            return evaluate(params, x, direction)
+
+        expected, actual = derivatives(model), derivatives(accelerated)
+        assert np.linalg.norm(expected[2]) > 0
+        assert set(expected[3]) == set(actual[3]) == set(params)
+        for left, right in zip(jax.tree_util.tree_leaves(expected), jax.tree_util.tree_leaves(actual), strict=True):
+            np.testing.assert_allclose(left, right, atol=2.e-10, rtol=2.e-10)
+
+
+@pytest.mark.parametrize("options", [
+    dict(lmax=0, hidden_degrees=None, correlation=1),
+    dict(lmax=2, hidden_degrees=(0, 2), parity=False, correlation=(2, 3)),
+])
+def test_cueq_respects_allowed_degrees_and_multiplicity(options):
+    pytest.importorskip("cuequivariance_jax")
+    with enable_x64():
+        model = replace(_model(), **options)
+        fast = replace(model, backend="cueq")
+        params = model.initialize(29, np.float64)
+        batch = _batch()
+        args = params, batch, batch["positions"]
+        ref = jax.jit(model.atomic_energy)(*args)
+        value = jax.jit(fast.atomic_energy)(*args)
+        np.testing.assert_allclose(ref, value, atol=1.e-11, rtol=1.e-11)
+
+
+def test_cueq_indexed_skip_keeps_atom_order_and_all_weight_rows():
+    pytest.importorskip("cuequivariance_jax")
+    from curator.backends.jax.models.mace_cueq import indexed_species
+
+    # Interleaved atoms, missing species and row zero for padded atoms.
+    with enable_x64():
+        types = jax.numpy.array([6, 3, 6, 6, 0, 3, 0])
+        rng = np.random.default_rng(227)
+        args = tuple(rng.normal(size=shape) for shape in [(8, 3), (8, 3, 5), (7, 3, 3)])
+
+        def derivatives(indexed):
+            def loss(table, weight, x):
+                if indexed:
+                    embedding, mix = indexed_species(table, types)
+                    y = mix(x + embedding[:, :, None], weight)
+                else:
+                    y = mix_channels(x + table[types, :, None], weight[types])
+                return jax.numpy.sin(y).sum(), y
+
+            def gradient(*values):
+                return jax.value_and_grad(loss, (0, 1, 2), has_aux=True)(*values)
+
+            def run(table, weight, x):
+                return jax.jvp(lambda a: gradient(table, weight, a), (x,), (x,))
+
+            return jax.jit(run)(*args)
+
+        expected, actual = derivatives(False), derivatives(True)
+        for x, y in zip(jax.tree_util.tree_leaves(expected), jax.tree_util.tree_leaves(actual), strict=True):
+            np.testing.assert_allclose(x, y, rtol=2.e-11, atol=2.e-11, equal_nan=False)
+        for _, (embedding, weight, _) in actual:
+            for grad in (embedding, weight):
+                np.testing.assert_array_equal(np.asarray(grad)[[1, 2, 4, 5, 7]], 0.)
 
 
 def test_scalar_residual_readout_keeps_atoms_independent():

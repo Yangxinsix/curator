@@ -26,6 +26,8 @@ evaluator:
 # Independent of wrapper.backend (e3nn, cuEq, OEQ). Null device and deployment
 # settings default to cuda/true on Torch and cpu/false on the JAX preset.
 training_backend: torch
+wrapper:
+  backend: null                         # JAX MACE tensor products (e3nn, cueq or auto)
 jax:
   dtype: float32
   buckets: []

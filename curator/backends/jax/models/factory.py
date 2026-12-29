@@ -76,7 +76,17 @@ class MultiDomain:
         return self.base.predict(self._select(params, batch), batch)
 
 
-def model_from_spec(spec):
+def _wrapper(cfg):
+    """Keep the numerical implementation out of weight and resume identity."""
+    wrapper = cfg.get("wrapper")
+    if wrapper and "backend" in wrapper:
+        return dict(wrapper, backend=None), wrapper["backend"]
+    return wrapper, None
+
+
+def model_from_spec(spec, *, backend=None):
+    if backend is not None and spec.get("name") != "mace":
+        raise ValueError("JAX wrapper.backend requires a MACE model")
     if "name" not in spec:  # v1 and unwrapped PaiNN
         return PaiNN(**spec)
     name = spec["name"]
@@ -86,7 +96,8 @@ def model_from_spec(spec):
     elif name in (*TARGETS.values(), "qeq"):
         module = import_module(f".{name}", __package__)
         builder = getattr(module, "build_" + name)
-        base = builder(rep, spec["species"], spec["avg_num_neighbors"])
+        options = {"backend": backend} if name == "mace" else {}
+        base = builder(rep, spec["species"], spec["avg_num_neighbors"], **options)
     else:
         raise ValueError(f"Unknown JAX model {name!r}")
     if len(spec["domains"]) > 1:
@@ -118,24 +129,25 @@ def build_model(cfg, domains):
         species = [species_number(z) for z in species]
     atoms = sum(d.statistics["n_atoms"] for d in domains.values())
     avg = sum(d.avg_num_neighbors * d.statistics["n_atoms"] for d in domains.values()) / atoms
+    wrapper, backend = _wrapper(cfg)
     spec = dict(name=name, representation=rep, species=species, avg_num_neighbors=avg or 1.,
-                domains=list(domains), finetune=cfg.get("finetune", "full"), wrapper=cfg.get("wrapper"))
+                domains=list(domains), finetune=cfg.get("finetune", "full"), wrapper=wrapper)
     for domain in domains.values():
         check_frames(spec, domain.train)
         check_frames(spec, domain.validation)
         cutoff = max(rep["cutoff"], rep.get("angular_cutoff") or 0)
         if cutoff > domain.topology["cutoff"]:
             raise ValueError(f"data.cutoff for {domain.name} must cover the model cutoff {cutoff}")
-    model = model_from_spec(spec)
+    model = model_from_spec(spec, backend=backend)
     return model, asdict(model) if type(model) is PaiNN else spec
 
 
-def load_model(path, raw=False):
+def load_model(path, raw=False, *, backend=None):
     """Load EMA by default for validation, distillation, transfer and export."""
     path = checkpoint.resolve(path)
     info = checkpoint.metadata(path)
     with enable_x64(info["dtype"] == "float64"):
-        model = model_from_spec(info["model"])
+        model = model_from_spec(info["model"], backend=backend)
         params = checkpoint.restore(path, model, info["dtype"], raw=raw)
     return model, params, Calibration(**info["calibration"]), info
 
@@ -158,11 +170,12 @@ def save_weights(path, model, params, calibration, dtype):
 def transfer(cfg, domains, calibration, seed, dtype, *, saved=None):
     """Initialize a run from weights, or retain a pretrained model's calibration."""
     source = cfg.get("model_path")
+    wrapper, backend = _wrapper(cfg)
     if saved and saved.get("pretrained_model"):
         # A resumed fine-tune must not need access to the original teacher.
         spec = dict(saved["model"], domains=list(domains), finetune=cfg.get("finetune"),
-                    wrapper=cfg.get("wrapper"))
-        return model_from_spec(spec), spec, Calibration(**saved["calibration"]), None
+                    wrapper=wrapper)
+        return model_from_spec(spec, backend=backend), spec, Calibration(**saved["calibration"]), None
     if not source:
         model, spec = build_model(cfg, domains)
         return model, spec, calibration, None
@@ -175,8 +188,8 @@ def transfer(cfg, domains, calibration, seed, dtype, *, saved=None):
         spec = dict(original)
         if "name" not in spec:
             spec = dict(name="painn", representation=spec, species=[], avg_num_neighbors=1.)
-        spec.update(domains=list(domains), finetune=cfg.get("finetune"), wrapper=cfg.get("wrapper"))
-        model = model_from_spec(spec)
+        spec.update(domains=list(domains), finetune=cfg.get("finetune"), wrapper=wrapper)
+        model = model_from_spec(spec, backend=backend)
         for domain in domains.values():
             check_frames(spec, domain.train)
             check_frames(spec, domain.validation)

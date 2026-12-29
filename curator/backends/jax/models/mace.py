@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from itertools import combinations_with_replacement
 from math import isfinite, sqrt
-from operator import index
+from operator import index, matmul
 
 import e3nn_jax as e3
 import jax
@@ -27,6 +27,17 @@ def _irreps(lmax, parity):
     return e3.Irreps.spherical_harmonics(lmax, p=-1 if parity else 1)
 
 
+def _coupling_paths(lmax, parity, inputs):
+    """Yield the radial-filter order shared by both message implementations."""
+    irreps = _irreps(lmax, parity)
+    for i, ell in enumerate(inputs):
+        incoming = irreps[ell].ir
+        for _, harmonic in irreps:
+            for _, target in irreps:
+                if target in incoming * harmonic:
+                    yield i, harmonic.l, target.l, e3.clebsch_gordan(ell, harmonic.l, target.l)
+
+
 @lru_cache(maxsize=32)
 def _couplings(lmax, parity, inputs):
     """Pack all allowed (input, spherical harmonic, output) paths by input.
@@ -36,26 +47,21 @@ def _couplings(lmax, parity, inputs):
     do not carry a channel dimension.
     """
     irreps = _irreps(lmax, parity)
-    blocks = []
+    blocks = [([], []) for _ in inputs]
     outputs = [[] for _ in irreps]
-    path = offset = 0
-    for ell in inputs:
-        incoming = irreps[ell].ir
-        basis, radial = [], []
-        for harmonic, section in zip(irreps, irreps.slices()):
-            for _, target in irreps:
-                if target not in incoming * harmonic.ir:
-                    continue
-                cg = e3.clebsch_gordan(ell, harmonic.ir.l, target.l)
-                block = np.zeros((incoming.dim, irreps.dim, target.dim))
-                block[:, section, :] = cg
-                basis.append(block)
-                radial.extend([path] * target.dim)
-                outputs[target.l].extend(range(offset, offset + target.dim))
-                offset += target.dim
-                path += 1
-        blocks.append((np.concatenate(basis, axis=-1), np.asarray(radial, np.int32)))
-    return blocks, [np.asarray(group, np.int32) for group in outputs], path
+    slices = irreps.slices()
+    offset = 0
+    paths = list(_coupling_paths(lmax, parity, inputs))
+    for path, (i, ell, target, cg) in enumerate(paths):
+        width = cg.shape[-1]
+        block = np.zeros((cg.shape[0], irreps.dim, width))
+        block[:, slices[ell], :] = cg
+        blocks[i][0].append(block)
+        blocks[i][1].extend([path] * width)
+        outputs[target].extend(range(offset, offset + width))
+        offset += width
+    packed = [(np.concatenate(b, axis=-1), np.asarray(p, np.int32)) for b, p in blocks]
+    return packed, [np.asarray(group, np.int32) for group in outputs], len(paths)
 
 
 @lru_cache(maxsize=32)
@@ -80,6 +86,24 @@ def _product_basis(lmax, parity, degree, outputs):
     parts = tuple((ir.l, mul, section) for (mul, ir), section
                   in zip(reduced.irreps, reduced.irreps.slices()))
     return indices[used].T.astype(np.int32), matrix[used], parts
+
+
+@jax.custom_jvp
+def compact_silu(x):
+    """SiLU with a single array of slopes saved for the pullback."""
+    return jax.nn.silu(x)
+
+
+@compact_silu.defjvp
+def _compact_silu_jvp(primals, tangents):
+    x, = primals
+    dx, = tangents
+    # SiLU is pointwise, so a unit tangent gives the entire diagonal.
+    # Compute it on the primal side: the transpose needs only slope, not
+    # separate input, sigmoid and sigmoid-derivative arrays. Differentiating
+    # the native JVP again also keeps force training on the same SiLU rule.
+    value, slope = jax.jvp(jax.nn.silu, (x,), (jnp.ones_like(x),))
+    return value, slope * dx
 
 
 def _radial(distance, mask, cutoff, num_basis, power):
@@ -113,6 +137,7 @@ class MACE:
     hidden_degrees: tuple[int, ...] | None = None
     mlp_features: int | None = None
     gate: str = "silu"
+    backend: str = "e3nn"
 
     def __post_init__(self):
         # JSON checkpoints round-trip tuples as lists. Keep model metadata
@@ -147,6 +172,17 @@ class MACE:
         for name, value in (("species", species), ("correlation", orders), ("radial_MLP", widths),
                             ("hidden_degrees", degrees), ("mlp_features", mlp)):
             object.__setattr__(self, name, value)
+
+        if self.backend in ("auto", "cueq"):
+            from .mace_cueq import kernels
+            operations = kernels(self)
+            object.__setattr__(self, "backend", "cueq" if operations is not None else "e3nn")
+        elif self.backend == "e3nn":
+            operations = None
+        else:
+            raise ValueError(f"Unsupported JAX MACE wrapper.backend {self.backend!r}")
+        # Keep compiled descriptors out of asdict(), hashes and checkpoints.
+        object.__setattr__(self, "_kernels", operations)
 
     def _layers(self):
         for i, order in enumerate(self.correlation):
@@ -206,35 +242,46 @@ class MACE:
             params[name] = jnp.asarray(rng.normal(0., fan_in**-.5, shape), dtype=dtype)
         return params
 
-    def _interaction(self, params, nodes, i, inputs, types, src, dst, radial, sh):
+    def _interaction(self, params, nodes, i, inputs, mix_species, src, dst, radial, sh, kernels, project=matmul):
+        """Accumulate edge messages into a channel-major neighbor density."""
         name = f"interactions.{i}"
-        n, c = len(types), self.num_features
-        blocks, components, paths = _couplings(self.lmax, self.parity, inputs)
+        n, c = len(nodes[inputs[0]]), self.num_features
+        radial_depth = len(self.radial_MLP)
         filters = radial
-        for k in range(len(self.radial_MLP)):
+        silu = jax.nn.silu if kernels is None else compact_silu
+        for k in range(radial_depth):
             # Approximately unit second moment for SiLU on a normal input.
-            filters = 1.676 * jax.nn.silu(filters @ params[f"{name}.radial.{k}.weight"])
-        filters = filters @ params[f"{name}.radial.{len(self.radial_MLP)}.weight"]
-        filters = filters.reshape(len(src), c, paths)
-
-        projected = []
-        for ell, (basis, paths_for_m) in zip(inputs, blocks):
-            features = mix_channels(nodes[ell], params[f"{name}.linear_up.{ell}.weight"])
-            angular = jnp.einsum("ej,ijk->eik", sh, jnp.asarray(basis, sh.dtype))
-            messages = jnp.einsum("eci,eik->eck", features[src], angular)
-            messages = messages * filters[:, :, paths_for_m]
-            projected.append(jax.ops.segment_sum(messages, dst, num_segments=n))
-        aggregate = jnp.concatenate(projected, axis=-1) / self.avg_num_neighbors
+            filters = 1.676 * silu(project(filters, params[f"{name}.radial.{k}.weight"]))
+        weight = params[f"{name}.radial.{radial_depth}.weight"]
+        up = [mix_channels(nodes[ell], params[f"{name}.linear_up.{ell}.weight"]) for ell in inputs]
+        if kernels is None:
+            blocks, components, paths = _couplings(self.lmax, self.parity, inputs)
+            filters = project(filters, weight).reshape(len(src), c, paths)
+            projected = []
+            for features, (basis, paths_for_m) in zip(up, blocks, strict=True):
+                angular = jnp.einsum("ej,ijk->eik", sh, jnp.asarray(basis, sh.dtype))
+                messages = jnp.einsum("eci,eik->eck", features[src], angular)
+                messages = messages * filters[:, :, paths_for_m]
+                projected.append(jax.ops.segment_sum(messages, dst, num_segments=n))
+            aggregate = jnp.concatenate(projected, axis=-1) / self.avg_num_neighbors
+            messages = [aggregate[:, :, group].reshape(n, c * (len(group) // (2 * ell + 1)), 2 * ell + 1)
+                        for ell, group in enumerate(components)]
+        else:
+            # cuEq takes [path, channel]. Permute the trainable columns before
+            # projection so neither the filters nor their cotangents need an
+            # edge-sized transpose. Checkpoints still use [channel, path].
+            ordered = weight.reshape(len(weight), c, -1).swapaxes(1, 2).reshape(weight.shape)
+            messages = kernels.projected_messages(up, src, dst, sh, filters, ordered, project,
+                                                  avg_num_neighbors=self.avg_num_neighbors)
         density = []
-        for ell, group in enumerate(components):
-            block = aggregate[:, :, group].reshape(n, c * (len(group) // (2 * ell + 1)), 2 * ell + 1)
+        for ell, block in enumerate(messages):
             block = mix_channels(block, params[f"{name}.linear.{ell}.weight"])
             if i == 0:
-                block = mix_channels(block, params[f"{name}.skip_tp.{ell}.weight"][types])
+                block = mix_species(block, params[f"{name}.skip_tp.{ell}.weight"])
             density.append(block)
         return jnp.concatenate(density, axis=-1)
 
-    def _product(self, params, nodes, i, outputs, order, types, density):
+    def _powers(self, params, i, outputs, order, types, density):
         result = dict.fromkeys(outputs, 0.)
         for degree in range(1, order + 1):
             indices, matrix, parts = _product_basis(self.lmax, self.parity, degree, outputs)
@@ -246,11 +293,17 @@ class MACE:
                 equivariant = reduced[:, :, section].reshape(*density.shape[:2], mul, 2 * ell + 1)
                 weight = params[f"products.{i}.order{degree}.{ell}.weight"][types]
                 result[ell] = result[ell] + jnp.einsum("ncmd,ncm->ncd", equivariant, weight)
+        return result
+
+    def _product(self, params, nodes, i, outputs, order, types, density, mix_species, kernels):
+        if kernels is None:
+            result = self._powers(params, i, outputs, order, types, density)
+        else:
+            result = dict(zip(outputs, kernels.contract(params, types, density), strict=True))
         for ell in outputs:
             result[ell] = mix_channels(result[ell], params[f"products.{i}.linear.{ell}.weight"])
             if i:
-                skip = params[f"interactions.{i}.skip_tp.{ell}.weight"][types]
-                result[ell] += mix_channels(nodes[ell], skip)
+                result[ell] += mix_species(nodes[ell], params[f"interactions.{i}.skip_tp.{ell}.weight"])
         return result
 
     def atomic_energy(self, params, batch, positions):
@@ -262,21 +315,33 @@ class MACE:
             normalize=False, normalization="component", algorithm=("recursive", "dense"),
         ).array
 
+        project = batch.get("_projection", matmul)
         matches = batch["atomic_numbers"][:, None] == jnp.asarray(self.species)
         types = jnp.argmax(matches, axis=1)
-        nodes = {0: params["embeddings.chemical_embedding.weight"][types, :, None]}
+        table = params["embeddings.chemical_embedding.weight"]
+        if self._kernels and len(types) > 1 and len(table) > 1:
+            from .mace_cueq import indexed_species
+            embedding, mix_species = indexed_species(table, types)
+        else:
+            embedding = table[types]
+
+            def mix_species(features, weight):
+                return mix_channels(features, weight[0] if self._kernels and len(weight) == 1 else weight[types])
+
+        nodes = {0: embedding[:, :, None]}
         energy = jnp.zeros(len(types), dtype=positions.dtype)
         for i, inputs, outputs, order in self._layers():
             if i:
                 nodes = exchange_nodes(batch, nodes)
-            density = self._interaction(params, nodes, i, inputs, types, src, dst, radial, sh)
-            nodes = self._product(params, nodes, i, outputs, order, types, density)
+            kernels = None if self._kernels is None else self._kernels[i]
+            density = self._interaction(params, nodes, i, inputs, mix_species, src, dst, radial, sh, kernels, project)
+            nodes = self._product(params, nodes, i, outputs, order, types, density, mix_species, kernels)
             scalar = nodes[0][:, :, 0]
             if i == self.num_interactions - 1:
-                scalar = scalar @ params[f"readout.{i}.hidden.weight"]
+                scalar = project(scalar, params[f"readout.{i}.hidden.weight"])
                 scalar = {"silu": jax.nn.silu, "abs": jnp.abs, "tanh": jnp.tanh,
                           "none": lambda x: x}[self.gate](scalar)
-            energy += (scalar @ params[f"readout.{i}.linear.weight"])[:, 0]
+            energy += project(scalar, params[f"readout.{i}.linear.weight"])[:, 0]
         # Unknown real elements must never silently become the first species.
         energy = jnp.where(matches.any(axis=1) | ~batch["node_mask"], energy, jnp.nan)
         return jnp.where(batch["node_mask"], energy, 0.)
@@ -289,7 +354,7 @@ class MACE:
         return ops.energy_and_forces(self.energy, params, batch)
 
 
-def build_mace(rep, species, avg_num_neighbors):
+def build_mace(rep, species, avg_num_neighbors, *, backend=None):
     """Translate the built-in Hydra preset into immutable, serializable options."""
     rep = dict(rep)
     rep.pop("_target_", None)
@@ -320,7 +385,9 @@ def build_mace(rep, species, avg_num_neighbors):
     if rep.get("radial_MLP") is None:
         rep.pop("radial_MLP", None)
     rep["gate"] = str(rep.get("gate", "silu")).lower()
+    if "backend" in rep:
+        raise ValueError("Select JAX MACE operators with wrapper.backend")
     unsupported = set(rep) - set(MACE.__dataclass_fields__)
     if unsupported:
         raise ValueError(f"Unsupported JAX MACE settings: {sorted(unsupported)}")
-    return MACE(species=tuple(species), **rep)
+    return MACE(species=tuple(species), backend="e3nn" if backend is None else backend, **rep)

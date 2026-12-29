@@ -303,7 +303,8 @@ def _evaluation_targets(info, properties):
 
 def evaluate(cfg):
     path = checkpoint.resolve(cfg["model_path"])
-    model, params, calibration, info = models.load_model(path)
+    backend = (cfg.get("wrapper") or {}).get("backend")
+    model, params, calibration, info = models.load_model(path, backend=backend)
     dtype, options = info["dtype"], cfg["evaluator"]
     root = ensure_dir(cfg.get("run_path", "."))
     names = info["model"].get("domains", ["default"])
